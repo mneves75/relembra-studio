@@ -55,7 +55,7 @@
 
       <main id="main-content" class="main-shell" tabindex="-1">
         <div id="live-status" class="status-banner" role="status" aria-live="polite">
-          Conecte seu token Bearer para sincronizar o hub local.
+          Conecte o token Bearer de <code>relembra-studio serve --print-token</code> (ou via <code>#token=...</code>).
         </div>
 
         <ui-tabs-panel value="inbox" id="panel-inbox" class="workspace-panel">
@@ -179,6 +179,12 @@
                 <span id="err-search-query" class="field-error" hidden></span>
               </div>
               <div class="field">
+                <label for="search-scope">Escopo</label>
+                <select id="search-scope" name="scope">
+                  <option value="">Todos os escopos autorizados</option>
+                </select>
+              </div>
+              <div class="field">
                 <label for="search-mode">Modo</label>
                 <select id="search-mode" name="mode">
                   <option value="lexical">Lexical (BM25)</option>
@@ -200,6 +206,11 @@
           <section class="card" aria-labelledby="h-search-results">
             <h2 id="h-search-results">Trechos recuperados</h2>
             <div id="search-results-list" class="evidence-list"></div>
+          </section>
+
+          <section class="card" aria-labelledby="h-relembra-results">
+            <h2 id="h-relembra-results">Memórias recuperadas (relembra Layer 3)</h2>
+            <div id="relembra-results-list" class="evidence-list"></div>
           </section>
         </ui-tabs-panel>
 

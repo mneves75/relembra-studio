@@ -110,8 +110,11 @@ a {
 
 .brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .brand-name {
@@ -141,6 +144,7 @@ a {
   align-items: center;
   gap: 10px;
   min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 input,
@@ -158,9 +162,11 @@ textarea {
 
 .auth-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .auth-form input {
@@ -259,14 +265,17 @@ ui-tabs {
 
 .status-banner {
   min-block-size: 44px;
-  display: flex;
-  align-items: center;
-  padding: 9px 14px;
+  padding: 10px 14px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
   font-size: 0.89rem;
   overflow-wrap: anywhere;
+}
+
+.status-banner code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
 }
 
 .workspace-panel[hidden]:not([hidden="until-found"]) {
@@ -637,13 +646,13 @@ ui-alert-dialog-title {
   }
 
   .status-banner {
-    min-block-size: 68px;
+    min-block-size: 76px;
   }
 }
 
 @media (max-width: 380px) {
   .status-banner {
-    min-block-size: 92px;
+    min-block-size: 98px;
   }
 }
 

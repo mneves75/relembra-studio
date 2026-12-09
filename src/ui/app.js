@@ -428,6 +428,38 @@ async function loadSessionsAndDescribe() {
   document.getElementById("sessions-tbody")?.replaceChildren(...sRows);
 }
 
+function renderRelembraHits(memRes) {
+  const container = document.getElementById("relembra-results-list");
+  if (!container) return;
+  const results = Array.isArray(memRes?.results) ? memRes.results : [];
+  if (results.length === 0) {
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "evidence-card";
+    const msg = document.createElement("p");
+    msg.className = "evidence-text";
+    msg.textContent = "Nenhuma memória Layer 3 encontrada no relembra para esta consulta.";
+    emptyCard.replaceChildren(msg);
+    container.replaceChildren(emptyCard);
+    return;
+  }
+
+  const cards = results.map((m) => {
+    const card = document.createElement("article");
+    card.className = "evidence-card";
+    const meta = document.createElement("div");
+    meta.className = "evidence-meta";
+    const dateStr = m.notedAt ? new Date(m.notedAt).toISOString().slice(0, 10) : "-";
+    const pinStr = m.pinned ? " · fixada" : "";
+    meta.textContent = `relembra://${m.scope}/${m.id} | score=${Number(m.score ?? 0).toFixed(3)} | trust=${m.trust} | data=${dateStr}${pinStr}`;
+    const body = document.createElement("p");
+    body.className = "evidence-text";
+    body.textContent = m.text;
+    card.replaceChildren(meta, body);
+    return card;
+  });
+  container.replaceChildren(...cards);
+}
+
 async function loadDossiersAndMatrices() {
   const [dRes, mRes] = await Promise.all([apiFetch("/api/dossiers"), apiFetch("/api/matrices")]);
 
@@ -629,6 +661,27 @@ async function loadEvalAndCemetery() {
   document.getElementById("cemetery-tbody")?.replaceChildren(...cRows);
 }
 
+function syncScopeOptions(me) {
+  const select = document.getElementById("search-scope");
+  if (!select) return;
+  const prev = select.value;
+  const firstOpt = document.createElement("option");
+  firstOpt.value = "";
+  firstOpt.textContent = "Todos os escopos autorizados";
+  const opts = [firstOpt];
+  const readable = Array.isArray(me?.readable) ? me.readable : [];
+  for (const s of readable) {
+    const opt = document.createElement("option");
+    opt.value = s;
+    opt.textContent = s;
+    opts.push(opt);
+  }
+  select.replaceChildren(...opts);
+  if (prev && readable.includes(prev)) {
+    select.value = prev;
+  }
+}
+
 async function refreshAll() {
   if (!getToken()) return;
   await Promise.all([
@@ -636,9 +689,24 @@ async function refreshAll() {
     loadSessionsAndDescribe(),
     loadDossiersAndMatrices(),
     loadFacts(),
+    loadWake(),
     loadGovernance(),
     loadEvalAndCemetery(),
   ]);
+}
+
+async function connectSession() {
+  const [me, stats] = await Promise.all([
+    apiFetch("/api/me"),
+    apiFetch("/api/relembra/stats").catch(() => null),
+  ]);
+  syncScopeOptions(me);
+  const memSummary = stats
+    ? ` · ${stats.liveMemories} memórias Layer 3 (${stats.scopesCount} escopos)`
+    : "";
+  announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}${memSummary}).`);
+  await refreshAll();
+  void connectSse();
 }
 
 // ---------------------------------------------------------------- SSE Stream via Fetch
@@ -659,6 +727,7 @@ function clearProtectedViews() {
     "sessions-tbody",
     "session-hits-list",
     "search-results-list",
+    "relembra-results-list",
     "dossiers-list",
     "matrices-list",
     "facts-list",
@@ -669,6 +738,7 @@ function clearProtectedViews() {
   ]) {
     document.getElementById(id)?.replaceChildren();
   }
+  syncScopeOptions({ readable: [] });
   document.getElementById("eval-summary")?.replaceChildren();
   document.getElementById("l0-describe-strip")?.replaceChildren();
   const wakeBox = document.getElementById("wake-output");
@@ -826,21 +896,33 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
     return;
   }
   setFieldError("search-query", "err-search-query", null);
+  const scopeVal = document.getElementById("search-scope")?.value || "";
   try {
-    const res = await apiFetch("/api/search", {
-      method: "POST",
-      body: JSON.stringify({
-        query,
-        mode: document.getElementById("search-mode").value,
-        freshness: document.getElementById("search-freshness").value,
+    const [res, memRes] = await Promise.all([
+      apiFetch("/api/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query,
+          ...(scopeVal ? { scopes: [scopeVal] } : {}),
+          mode: document.getElementById("search-mode").value,
+          freshness: document.getElementById("search-freshness").value,
+        }),
       }),
-    });
+      apiFetch("/api/relembra/find", {
+        method: "POST",
+        body: JSON.stringify({
+          query,
+          ...(scopeVal ? { scope: scopeVal } : {}),
+        }),
+      }),
+    ]);
     renderSearchHits(res);
-    announceStatus(
-      res.abstained
-        ? "Busca concluída com abstenção segura."
-        : `${res.hits.length} evidências recuperadas.`,
-    );
+    renderRelembraHits(memRes);
+    const hubMsg = res.abstained
+      ? "Hub absteve (sem evidência suficiente no Studio)"
+      : `${res.hits.length} evidências do Hub`;
+    const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
+    announceStatus(`${hubMsg} · ${memCount} memórias Layer 3 no relembra.`);
   } catch (err) {
     announceStatus(`Erro na pesquisa: ${err.message}`);
   }
@@ -914,10 +996,7 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
     return;
   }
   try {
-    const me = await apiFetch("/api/me");
-    announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}).`);
-    await refreshAll();
-    void connectSse();
+    await connectSession();
   } catch (err) {
     setToken("");
     clearProtectedViews();
@@ -949,15 +1028,9 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
 });
 
 if (getToken()) {
-  void apiFetch("/api/me")
-    .then(async (me) => {
-      announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}).`);
-      await refreshAll();
-      void connectSse();
-    })
-    .catch((err) => {
-      setToken("");
-      clearProtectedViews();
-      announceStatus(`Token inválido ou expirado: ${err.message}`);
-    });
+  void connectSession().catch((err) => {
+    setToken("");
+    clearProtectedViews();
+    announceStatus(`Token inválido ou expirado: ${err.message}`);
+  });
 }

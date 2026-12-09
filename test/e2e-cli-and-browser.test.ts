@@ -4,7 +4,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openStudioDatabase } from "../src/db/database.js";
+import { StudioHub } from "../src/db/hub.js";
 import { generateCsprngToken } from "../src/security/policy.js";
+import type { StudioPrincipal } from "../src/types.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distCli = join(root, "dist", "cli", "main.js");
@@ -91,8 +94,41 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
         });
       }
 
+      // Seed pre-existing Layer 3 relembra memories across "global" and a custom scope ("project/alpha")
+      const seedDb = openStudioDatabase({ dbPath, vaultDir });
+      try {
+        const seedHub = new StudioHub({ studioDb: seedDb });
+        const seedPrincipal: StudioPrincipal = {
+          id: "seed-owner",
+          readable: ["global", "project/alpha"],
+          writable: ["global", "project/alpha"],
+          promotable: ["global", "project/alpha"],
+          owned: ["global", "project/alpha"],
+          pinnable: ["global", "project/alpha"],
+          trustCeiling: "owner",
+          cleanRoomMode: "standard",
+          actorKind: "human",
+          provenance: { agent: "cli", harness: "e2e", model: "local", host: "localhost" },
+        };
+        await seedHub.relembra.note(seedPrincipal, {
+          scope: "global",
+          text: "Global memory sentinel Alpha99 for Studio compatibility check.",
+          opId: "seed-global-1",
+          provenance: seedPrincipal.provenance,
+        });
+        await seedHub.relembra.note(seedPrincipal, {
+          scope: "project/alpha",
+          text: "Project alpha memory sentinel Beta88 stored natively in relembra.",
+          opId: "seed-alpha-1",
+          provenance: seedPrincipal.provenance,
+        });
+      } finally {
+        await seedDb.close();
+      }
+
       // 2. Real subprocess HTTP server + UI + live API/Eval roundtrip
       const token = generateCsprngToken();
+      const agentToken = generateCsprngToken();
       const testPort = 43800 + Math.floor(Math.random() * 1000);
       const httpChild = spawn(
         nodeBin,
@@ -107,6 +143,8 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
           String(testPort),
           "--token",
           token,
+          "--agent-token",
+          agentToken,
         ],
         { cwd: root, env: cleanNodeEnv(), stdio: ["ignore", "pipe", "pipe"] },
       );
@@ -145,6 +183,53 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
         expect(artRes.status).toBe(200);
         const artJson = (await artRes.json()) as { artifacts: { title: string }[] };
         expect(artJson.artifacts.some((a) => a.title === "Subprocess MCP Check")).toBe(true);
+
+        // Verify automatic owner scope discovery for pre-existing relembra memories vs strict agent scope isolation
+        const meRes = await fetch(`${baseUrl}/api/me`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(meRes.status).toBe(200);
+        const meJson = (await meRes.json()) as { readable: string[] };
+        expect(meJson.readable).toContain("global");
+        expect(meJson.readable).toContain("project/alpha");
+        expect(meJson.readable).toContain("research/global");
+
+        const agentMeRes = await fetch(`${baseUrl}/api/me`, {
+          headers: { Authorization: `Bearer ${agentToken}` },
+        });
+        expect(agentMeRes.status).toBe(200);
+        const agentMeJson = (await agentMeRes.json()) as { readable: string[] };
+        expect(agentMeJson.readable).toEqual(["research/global"]);
+
+        const statsRes = await fetch(`${baseUrl}/api/relembra/stats`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(statsRes.status).toBe(200);
+        const statsJson = (await statsRes.json()) as { liveMemories: number; scopesCount: number };
+        expect(statsJson.liveMemories).toBe(2);
+        expect(statsJson.scopesCount).toBe(2);
+
+        const findRes = await fetch(`${baseUrl}/api/relembra/find`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "sentinel Beta88" }),
+        });
+        expect(findRes.status).toBe(200);
+        const findJson = (await findRes.json()) as {
+          text: string;
+          results: { id: string; scope: string; text: string }[];
+        };
+        expect(findJson.text).toContain("Beta88");
+        expect(findJson.results.some((r) => r.scope === "project/alpha")).toBe(true);
+
+        const agentFindRes = await fetch(`${baseUrl}/api/relembra/find`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "sentinel Beta88" }),
+        });
+        expect(agentFindRes.status).toBe(200);
+        const agentFindJson = (await agentFindRes.json()) as { results: unknown[] };
+        expect(agentFindJson.results.length).toBe(0);
       } finally {
         await new Promise<void>((resolveStop) => {
           httpChild.once("exit", () => resolveStop());

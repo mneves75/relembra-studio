@@ -2,6 +2,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase } from "../db/database.js";
 import { StudioHub } from "../db/hub.js";
@@ -72,6 +73,33 @@ function buildAgentPrincipal(scopes: readonly string[]): StudioPrincipal {
   };
 }
 
+function discoverOwnerScopes(db: DatabaseSync, requestedScope: string): string[] {
+  const scopes = new Set<string>([
+    "research/global",
+    requestedScope,
+    process.env["RELEMBRA_GLOBAL_SCOPE"]?.trim() || "global",
+  ]);
+  const memRows = db.prepare("SELECT DISTINCT scope FROM memories ORDER BY scope ASC").all() as {
+    scope: string;
+  }[];
+  for (const row of memRows) {
+    if (row.scope) scopes.add(row.scope);
+  }
+  const artRows = db
+    .prepare("SELECT DISTINCT scope FROM artifact WHERE deleted_at IS NULL ORDER BY scope ASC")
+    .all() as { scope: string }[];
+  for (const row of artRows) {
+    if (row.scope) scopes.add(row.scope);
+  }
+  const sessionRows = db
+    .prepare("SELECT DISTINCT scope FROM session_log ORDER BY scope ASC")
+    .all() as { scope: string }[];
+  for (const row of sessionRows) {
+    if (row.scope) scopes.add(row.scope);
+  }
+  return [...scopes];
+}
+
 function printHelp(): void {
   console.log(`Relembra Studio v0.1.0 — Segundo cérebro local-first & Hub de pesquisa
 
@@ -104,8 +132,7 @@ async function main(): Promise<void> {
 
   const { dbPath, vaultDir } = resolvePaths(argv);
   const scope = getFlag(argv, "scope") ?? "research/global";
-  const allScopes = [...new Set(["research/global", scope])];
-  const owner = buildOwnerPrincipal(allScopes);
+  const agentScopes = [...new Set(["research/global", scope])];
 
   if (cmd === "mcp-config") {
     const port = getFlag(argv, "port") ?? "4318";
@@ -128,6 +155,7 @@ async function main(): Promise<void> {
 
   const studioDb = openStudioDatabase({ dbPath, vaultDir });
   const hub = new StudioHub({ studioDb });
+  const owner = buildOwnerPrincipal(discoverOwnerScopes(studioDb.db, scope));
 
   try {
     switch (cmd) {
@@ -204,7 +232,7 @@ async function main(): Promise<void> {
         const limit = Number.parseInt(getFlag(argv, "limit") ?? "10", 10);
         const res = await hub.search(owner, {
           query,
-          scopes: allScopes,
+          scopes: owner.readable,
           limit: Number.isFinite(limit) ? limit : 10,
         });
         console.log(JSON.stringify(res, null, 2));
@@ -215,7 +243,11 @@ async function main(): Promise<void> {
         const topic = argv.slice(1).find((a) => !a.startsWith("--"));
         if (!topic) throw new Error("brief <topic> requires topic string");
         const budget = Number.parseInt(getFlag(argv, "budget") ?? "9500", 10);
-        const searchRes = await hub.search(owner, { query: topic, scopes: allScopes, limit: 10 });
+        const searchRes = await hub.search(owner, {
+          query: topic,
+          scopes: owner.readable,
+          limit: 10,
+        });
         const rendered = await hub.renderEvidence(
           owner,
           searchRes.hits,
@@ -258,7 +290,7 @@ async function main(): Promise<void> {
       case "mcp": {
         const runner = new IngestJobRunner({ hub });
         const dispatcher = new StudioMcpDispatcher({ hub, runner });
-        const principal = hasFlag(argv, "owner") ? owner : buildAgentPrincipal(allScopes);
+        const principal = hasFlag(argv, "owner") ? owner : buildAgentPrincipal(agentScopes);
         await new Promise<void>((resolveDone) => {
           startMcpStdioTransport({
             dispatcher,
@@ -282,7 +314,7 @@ async function main(): Promise<void> {
         }
         const tokenStore = new TokenPolicyStore();
         tokenStore.register(ownerToken, owner);
-        tokenStore.register(mcpAgentToken, buildAgentPrincipal(allScopes));
+        tokenStore.register(mcpAgentToken, buildAgentPrincipal(agentScopes));
         const handle = await startStudioHttpServer({
           hub,
           tokenStore,

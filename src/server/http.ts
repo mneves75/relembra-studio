@@ -707,6 +707,30 @@ export async function startStudioHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/relembra/stats") {
+        if (principal.readable.length === 0) {
+          sendJson(res, 200, { liveMemories: 0, scopesCount: 0, scopes: [] });
+          return;
+        }
+        const placeholders = principal.readable.map(() => "?").join(", ");
+        const scopeRows = options.hub.db
+          .prepare(
+            `SELECT scope, COUNT(*) AS count
+             FROM memories
+             WHERE status = 'live' AND scope IN (${placeholders})
+             GROUP BY scope
+             ORDER BY count DESC, scope ASC`,
+          )
+          .all(...principal.readable) as { scope: string; count: number }[];
+        const liveMemories = scopeRows.reduce((acc, row) => acc + Number(row.count), 0);
+        sendJson(res, 200, {
+          liveMemories,
+          scopesCount: scopeRows.length,
+          scopes: scopeRows.map((row) => ({ scope: row.scope, count: Number(row.count) })),
+        });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/relembra/wake") {
         const scope = urlObj.searchParams.get("scope") ?? undefined;
         const rendered = await options.hub.relembra.wake(principal, scope ? { scope } : {});
@@ -716,11 +740,39 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/relembra/find") {
         const body = await readJsonBody(req);
-        const rendered = await options.hub.relembra.findRendering(principal, {
-          query: String(body["query"] ?? ""),
-          ...(typeof body["scope"] === "string" && body["scope"] ? { scope: body["scope"] } : {}),
+        const query = String(body["query"] ?? "");
+        const scope =
+          typeof body["scope"] === "string" && body["scope"].trim() !== ""
+            ? body["scope"].trim()
+            : undefined;
+        const limit =
+          typeof body["limit"] === "number" && Number.isFinite(body["limit"])
+            ? Math.max(1, Math.min(100, Math.trunc(body["limit"])))
+            : 15;
+        const [ranked, rendered] = await Promise.all([
+          options.hub.relembra.find(principal, {
+            query,
+            ...(scope !== undefined ? { scope } : {}),
+            limit,
+          }),
+          options.hub.relembra.findRendering(principal, {
+            query,
+            ...(scope !== undefined ? { scope } : {}),
+            limit,
+          }),
+        ]);
+        sendJson(res, 200, {
+          ...rendered,
+          results: ranked.map((r) => ({
+            id: r.memory.id,
+            scope: r.memory.scope,
+            text: r.memory.revision.text,
+            pinned: r.memory.pinned,
+            notedAt: r.memory.notedAt,
+            trust: r.memory.revision.provenance.trust,
+            score: r.score,
+          })),
         });
-        sendJson(res, 200, rendered);
         return;
       }
 
