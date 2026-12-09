@@ -5,6 +5,7 @@ import { ScopeDeniedError } from "relembra";
 import type { StudioHub } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import { LicenseFirewallError, strictestCleanRoomMode } from "../security/policy.js";
+import { isTerminalIngestState, transitionIngestJob } from "../state/ingest-job.js";
 import type { Artifact, IngestJob, JobState, Modality, StudioPrincipal } from "../types.js";
 import { checkArtifactFreshness, extractGitHubRepo } from "./github.js";
 import { buildLocalNotePayload } from "./note.js";
@@ -97,22 +98,19 @@ export class IngestJobRunner {
     if (existing.principalId !== principal.id && !principal.owned.includes(existing.scope)) {
       throw new ScopeDeniedError("write");
     }
-    if (
-      existing.state === "completed" ||
-      existing.state === "failed" ||
-      existing.state === "cancelled"
-    ) {
+    if (isTerminalIngestState(existing.state)) {
       return existing;
     }
     this.activeControllers.get(taskId)?.abort();
+    const cancelled = transitionIngestJob({ state: existing.state, aborted: false }, "Cancel");
     const now = Date.now();
     this.hub.db
       .prepare(
         `UPDATE ingest_job
-         SET state = 'cancelled', stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
-         WHERE task_id = ?`,
+         SET state = ?, stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
+         WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
       )
-      .run(now, taskId);
+      .run(cancelled.state, now, taskId);
     this.onEvent?.({ kind: "job_upsert", scope: existing.scope, id: taskId });
     return this.getJob(principal, taskId) as IngestJob;
   }
@@ -247,7 +245,7 @@ export class IngestJobRunner {
   }> {
     const existing = this.getJob(principal, taskId);
     if (!existing) throw new Error(`job ${taskId} missing`);
-    if (existing.state === "cancelled" || existing.state === "completed") {
+    if (isTerminalIngestState(existing.state)) {
       return { job: existing };
     }
 
@@ -258,7 +256,13 @@ export class IngestJobRunner {
     this.activeControllers.set(taskId, controller);
 
     try {
-      this.updateProgress(taskId, "working", 25, "extracting");
+      const started = transitionIngestJob(
+        { state: existing.state, aborted: controller.signal.aborted },
+        "Start",
+      );
+      if (!this.updateProgressIfActive(taskId, started.state, 25, "extracting")) {
+        return { job: this.getJob(principal, taskId) as IngestJob };
+      }
       if (controller.signal.aborted) {
         return { job: this.getJob(principal, taskId) as IngestJob };
       }
@@ -339,14 +343,27 @@ export class IngestJobRunner {
       }
 
       if (extracted.kind === "input_required") {
+        const latestBeforeInput = this.getJob(principal, taskId);
+        if (
+          !latestBeforeInput ||
+          isTerminalIngestState(latestBeforeInput.state) ||
+          controller.signal.aborted
+        ) {
+          return { job: latestBeforeInput ?? existing };
+        }
+        const nextInput = transitionIngestJob(
+          { state: latestBeforeInput.state, aborted: controller.signal.aborted },
+          "RequireInput",
+        );
         this.hub.db
           .prepare(
             `UPDATE ingest_job
-             SET state = 'input_required', progress_pct = 50, stage = ?,
+             SET state = ?, progress_pct = 50, stage = ?,
                  ssrf_policy_ok = ?, error_code = ?, error_detail = ?, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state = 'working'`,
           )
           .run(
+            nextInput.state,
             extracted.reason,
             extracted.ssrfPolicyOk ? 1 : 0,
             extracted.reason,
@@ -359,15 +376,28 @@ export class IngestJobRunner {
       }
 
       if (extracted.kind === "not_modified") {
+        const latestBeforeComplete = this.getJob(principal, taskId);
+        if (
+          !latestBeforeComplete ||
+          isTerminalIngestState(latestBeforeComplete.state) ||
+          controller.signal.aborted
+        ) {
+          return { job: latestBeforeComplete ?? existing };
+        }
+        const nextDone = transitionIngestJob(
+          { state: latestBeforeComplete.state, aborted: controller.signal.aborted },
+          "Complete",
+        );
         this.hub.db
           .prepare(
             `UPDATE ingest_job
-             SET state = 'completed', progress_pct = 100, stage = 'not_modified_304',
+             SET state = ?, progress_pct = 100, stage = 'not_modified_304',
                  extractor_used = 'local_refresh', ssrf_policy_ok = ?,
                  result_json = ?, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state = 'working'`,
           )
           .run(
+            nextDone.state,
             extracted.ssrfPolicyOk ? 1 : 0,
             JSON.stringify({ status: 304, notModified: true }),
             Date.now(),
@@ -399,15 +429,28 @@ export class IngestJobRunner {
         ssrfPolicyOk: extracted.ssrfPolicyOk,
       });
 
-      this.hub.db
+      const latestAfterIngest = this.getJob(principal, taskId);
+      if (
+        !latestAfterIngest ||
+        isTerminalIngestState(latestAfterIngest.state) ||
+        controller.signal.aborted
+      ) {
+        return { job: latestAfterIngest ?? existing };
+      }
+      const completedState = transitionIngestJob(
+        { state: latestAfterIngest.state, aborted: controller.signal.aborted },
+        "Complete",
+      );
+      const completeInfo = this.hub.db
         .prepare(
           `UPDATE ingest_job
-           SET state = 'completed', progress_pct = 100, stage = 'indexed',
+           SET state = ?, progress_pct = 100, stage = 'indexed',
                artifact_id = ?, capture_event_id = ?, extractor_used = ?,
                ssrf_policy_ok = ?, result_json = ?, updated_at = ?
-           WHERE task_id = ?`,
+           WHERE task_id = ? AND state = 'working'`,
         )
         .run(
+          completedState.state,
           ingested.artifact.id,
           ingested.captureEvent.id,
           extracted.extractorUsed,
@@ -421,6 +464,9 @@ export class IngestJobRunner {
           Date.now(),
           taskId,
         );
+      if (Number(completeInfo.changes) === 0) {
+        return { job: this.getJob(principal, taskId) as IngestJob };
+      }
 
       this.onEvent?.({ kind: "artifact_upsert", scope: req.scope, id: ingested.artifact.id });
       this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
@@ -431,7 +477,11 @@ export class IngestJobRunner {
       };
     } catch (err) {
       const current = this.getJob(principal, taskId);
-      if (current && current.state !== "cancelled" && current.state !== "completed") {
+      if (current && !isTerminalIngestState(current.state)) {
+        const failedState = transitionIngestJob(
+          { state: current.state, aborted: controller.signal.aborted },
+          "Fail",
+        );
         const message = err instanceof Error ? err.message : String(err);
         const code =
           err instanceof LicenseFirewallError
@@ -444,11 +494,11 @@ export class IngestJobRunner {
         this.hub.db
           .prepare(
             `UPDATE ingest_job
-             SET state = 'failed', stage = 'error', error_code = ?, error_detail = ?,
+             SET state = ?, stage = 'error', error_code = ?, error_detail = ?,
                  retriable = 0, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
           )
-          .run(code, message.slice(0, 500), Date.now(), taskId);
+          .run(failedState.state, code, message.slice(0, 500), Date.now(), taskId);
         this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
       }
       throw err;
@@ -481,12 +531,18 @@ export class IngestJobRunner {
     return result;
   }
 
-  private updateProgress(taskId: string, state: JobState, pct: number, stage: string): void {
-    this.hub.db
+  private updateProgressIfActive(
+    taskId: string,
+    state: JobState,
+    pct: number,
+    stage: string,
+  ): boolean {
+    const info = this.hub.db
       .prepare(
-        "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ?",
+        "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')",
       )
       .run(state, pct, stage, Date.now(), taskId);
+    return Number(info.changes) > 0;
   }
 
   private mapJob(r: Record<string, unknown>): IngestJob {

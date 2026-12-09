@@ -346,6 +346,8 @@ export function validateUrlSyntax(
     }
   }
 
+  const rawHostNoDots = rawHost.trim().replace(/[.。\uff0e\uff61]+$/u, "");
+  rejectObscureIpv4Host(rawHostNoDots);
   const host = normalizeIdnaHost(rawHost);
   rejectObscureIpv4Host(host);
 

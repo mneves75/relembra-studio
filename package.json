@@ -23,6 +23,7 @@
     "lint": "biome check --error-on-warnings .",
     "test": "bun test",
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
+    "check:formal": "bun run scripts/check-formal.ts",
     "dev": "bun run src/cli/main.ts"
   },
   "dependencies": {

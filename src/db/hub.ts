@@ -24,6 +24,15 @@ import {
 import { scanAndRedactSecrets } from "../security/secrets.js";
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js";
 import {
+  consumeAttachmentTicketState,
+  initialAttachmentTicketState,
+} from "../state/attachment-ticket.js";
+import { initialCryptoPurgeState, transitionCryptoPurge } from "../state/crypto-purge.js";
+import {
+  initialDossierFreshnessState,
+  transitionDossierFreshness,
+} from "../state/dossier-freshness.js";
+import {
   type Artifact,
   type AttachmentTicketRecord,
   type AuditReadEntry,
@@ -1504,6 +1513,10 @@ export class StudioHub {
         | { attachment_id: string; scope: string }
         | undefined;
       if (!updated) return undefined;
+      consumeAttachmentTicketState(initialAttachmentTicketState(), {
+        ownerMatches: true,
+        expired: false,
+      });
 
       const att = this.db
         .prepare(
@@ -1554,19 +1567,26 @@ export class StudioHub {
         .prepare("SELECT id FROM dossier WHERE scope = ? AND slug = ?")
         .get(input.scope, input.slug) as { id: string } | undefined;
 
+      const dossierMachine = transitionDossierFreshness(
+        existing
+          ? { ...initialDossierFreshnessState(), status: "stale" }
+          : initialDossierFreshnessState(),
+        "StartRebuild",
+      );
       const dossierId = existing ? existing.id : `dos_${randomUUID()}`;
       if (existing) {
         this.db.prepare("DELETE FROM dossier_claim WHERE dossier_id = ?").run(dossierId);
         this.db
           .prepare(
             `UPDATE dossier
-             SET title = ?, topic_kind = ?, status = 'rebuilding', stale_reason = NULL,
+             SET title = ?, topic_kind = ?, status = ?, stale_reason = NULL,
                  body_markdown = ?, compiled_at = ?, compiler_model = ?, updated_at = ?
              WHERE id = ?`,
           )
           .run(
             input.title,
             input.topicKind,
+            dossierMachine.status,
             input.bodyMarkdown,
             now,
             input.compilerModel ?? principal.provenance.model,
@@ -1579,7 +1599,7 @@ export class StudioHub {
             `INSERT INTO dossier(
                id, scope, slug, title, topic_kind, status, body_markdown,
                compiled_at, compiler_model, compiler_prompt_version, updated_at
-             ) VALUES (?, ?, ?, ?, ?, 'rebuilding', ?, ?, ?, 'rev3.1', ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rev3.1', ?)`,
           )
           .run(
             dossierId,
@@ -1587,6 +1607,7 @@ export class StudioHub {
             input.slug,
             input.title,
             input.topicKind,
+            dossierMachine.status,
             input.bodyMarkdown,
             now,
             input.compilerModel ?? principal.provenance.model,
@@ -1658,9 +1679,10 @@ export class StudioHub {
           .run(claim.status, now, claimId);
       }
 
+      const finalDossier = transitionDossierFreshness(dossierMachine, "FinishRebuild");
       this.db
-        .prepare("UPDATE dossier SET status = 'fresh', updated_at = ? WHERE id = ?")
-        .run(now, dossierId);
+        .prepare("UPDATE dossier SET status = ?, updated_at = ? WHERE id = ?")
+        .run(finalDossier.status, now, dossierId);
       this.recordAudit({
         actor: principal.id,
         action: "dossier_compile",
@@ -2193,6 +2215,7 @@ export class StudioHub {
     if (!matchedPlanId) {
       throw new ScopeDeniedError("own");
     }
+    let purgeMachine = transitionCryptoPurge(initialCryptoPurgeState(), { type: "Plan" });
 
     // Collect dependencies BEFORE deleting anything in SQLite.
     const itemRows = this.db
@@ -2299,6 +2322,7 @@ export class StudioHub {
       }
 
       // Step 1: hidden (soft delete)
+      purgeMachine = transitionCryptoPurge(purgeMachine, { type: "Hide", validToken: true });
       this.db.prepare("UPDATE artifact SET deleted_at = ? WHERE id = ?").run(now, artifactId);
       this.db.prepare("UPDATE item SET deleted_at = ? WHERE artifact_id = ?").run(now, artifactId);
       this.db
@@ -2308,6 +2332,7 @@ export class StudioHub {
         .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
 
       // Step 2: unindexed (hard delete cascades items/spans/FTS5/trigram & records derived_purge_trail)
+      purgeMachine = transitionCryptoPurge(purgeMachine, { type: "Unindex" });
       this.db.prepare("DELETE FROM artifact WHERE id = ?").run(artifactId);
       this.db
         .prepare(
@@ -2337,6 +2362,10 @@ export class StudioHub {
     }
 
     const memFailed = memResults.filter((m) => !m.ok).length;
+    purgeMachine = transitionCryptoPurge(purgeMachine, {
+      type: "ShredEnvelopes",
+      failedCount: envFailed + memFailed,
+    });
     const redactedCount = (
       this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
     ).redacted;
@@ -2349,14 +2378,18 @@ export class StudioHub {
     const walCheck1 = this.studioDb.walCheckpointTruncate();
     const integrity = this.studioDb.checkIntegrity();
 
-    const walPurged =
-      envFailed === 0 &&
-      memFailed === 0 &&
-      walCheck1[0] === 0 &&
-      walCheck1[1] === 0 &&
-      walCheck1[2] === 0 &&
-      integrity.dbOk &&
-      integrity.ftsOk;
+    purgeMachine = transitionCryptoPurge(purgeMachine, {
+      type: "CheckWal",
+      walZero: walCheck1[0] === 0 && walCheck1[1] === 0 && walCheck1[2] === 0,
+      integrityOk: integrity.dbOk && integrity.ftsOk,
+    });
+    purgeMachine = transitionCryptoPurge(
+      purgeMachine,
+      purgeMachine.walZero && purgeMachine.integrityOk && purgeMachine.envFailed === 0
+        ? { type: "WalPurge" }
+        : { type: "MarkPartial" },
+    );
+    const walPurged = purgeMachine.phase === "wal_purged";
 
     const finishedAt = this.clock.now();
     this.db

@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { StudioHub } from "../db/hub.js";
+import {
+  initialSseParityState,
+  type SseParityMachineState,
+  transitionSseClose,
+  transitionSsePublish,
+  transitionSseSendSnapshot,
+  transitionSseSubscribe,
+} from "../state/sse-parity.js";
 import type { StudioPrincipal } from "../types.js";
 
 export interface SseEventMessage {
@@ -14,6 +22,7 @@ interface SseClient {
   readonly id: string;
   readonly res: ServerResponse;
   readonly principal: StudioPrincipal;
+  machine: SseParityMachineState;
 }
 
 export class SseBroker {
@@ -42,7 +51,12 @@ export class SseBroker {
       "X-Accel-Buffering": "no",
     });
 
-    const client: SseClient = { id, res, principal };
+    const client: SseClient = {
+      id,
+      res,
+      principal,
+      machine: transitionSseSubscribe(initialSseParityState()),
+    };
     this.clients.set(id, client);
 
     const snapshot = {
@@ -54,18 +68,22 @@ export class SseBroker {
       policies: hub.listScopePolicies(principal),
     };
     this.sendRaw(client, "snapshot", snapshot);
+    client.machine = transitionSseSendSnapshot(client.machine);
 
     res.on("close", () => {
+      if (client.machine.conn === "subscribed" || client.machine.conn === "streaming") {
+        client.machine = transitionSseClose(client.machine);
+      }
       this.clients.delete(id);
     });
   }
 
   publish(msg: SseEventMessage): void {
     for (const client of this.clients.values()) {
-      if (
-        client.principal.readable.includes(msg.scope) ||
-        client.principal.owned.includes(msg.scope)
-      ) {
+      const allowed =
+        client.principal.readable.includes(msg.scope) || client.principal.owned.includes(msg.scope);
+      if (allowed) {
+        client.machine = transitionSsePublish(client.machine, msg.scope, true);
         this.sendRaw(client, msg.event, {
           scope: msg.scope,
           entityKind: msg.entityKind,
@@ -91,6 +109,9 @@ export class SseBroker {
     clearInterval(this.heartbeat);
     for (const client of this.clients.values()) {
       try {
+        if (client.machine.conn === "subscribed" || client.machine.conn === "streaming") {
+          client.machine = transitionSseClose(client.machine);
+        }
         client.res.end();
       } catch {
         // ignore closed stream
