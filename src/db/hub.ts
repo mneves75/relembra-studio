@@ -218,6 +218,16 @@ export class StudioHub {
   private readonly studioDb: StudioDatabase;
   private readonly clock: Clock;
   private readonly defaultEgress: EgressFilter;
+  private readonly stmtCache = new Map<string, ReturnType<StudioDatabase["db"]["prepare"]>>();
+
+  private prep(sql: string): ReturnType<StudioDatabase["db"]["prepare"]> {
+    let stmt = this.stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
 
   constructor(options: StudioHubOptions) {
     this.studioDb = options.studioDb;
@@ -281,7 +291,7 @@ export class StudioHub {
   }
 
   private resolveScopePolicyRow(scope: string): ScopePolicy {
-    const row = this.db.prepare("SELECT * FROM scope_policy WHERE scope = ?").get(scope) as
+    const row = this.prep("SELECT * FROM scope_policy WHERE scope = ?").get(scope) as
       | Record<string, unknown>
       | undefined;
     if (!row) {
@@ -375,22 +385,20 @@ export class StudioHub {
     readonly egress?: boolean | undefined;
     readonly detail?: string | null | undefined;
   }): void {
-    this.db
-      .prepare(
-        `INSERT INTO audit_read(id, at, actor, action, scope, query_hash, result_count, egress, detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        `aud_${randomUUID()}`,
-        this.clock.now(),
-        entry.actor,
-        entry.action,
-        entry.scope,
-        entry.queryHash ?? null,
-        entry.resultCount ?? null,
-        entry.egress ? 1 : 0,
-        entry.detail ?? null,
-      );
+    this.prep(
+      `INSERT INTO audit_read(id, at, actor, action, scope, query_hash, result_count, egress, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      `aud_${randomUUID()}`,
+      this.clock.now(),
+      entry.actor,
+      entry.action,
+      entry.scope,
+      entry.queryHash ?? null,
+      entry.resultCount ?? null,
+      entry.egress ? 1 : 0,
+      entry.detail ?? null,
+    );
   }
 
   listAuditReads(principal: StudioPrincipal, limit = 100): AuditReadEntry[] {
@@ -573,73 +581,69 @@ export class StudioHub {
           artifactId = existingArtifactRow["id"] as string;
         } else {
           artifactId = `art_${randomUUID()}`;
-          this.db
-            .prepare(
-              `INSERT INTO artifact(
-                 id, scope, modality, canonical_key, canonical_url, title, author_or_channel,
-                 published_at, first_ingested_at, last_fetched_at, last_checked_at,
-                 freshness_ttl_days, freshness_status, http_status, http_etag, http_last_modified,
-                 snapshot_envelope_id, snapshot_sha256, snapshot_format,
-                 repo_full_name, repo_default_branch, repo_commit_sha, repo_archived,
-                 license_spdx, clean_room_tier, duration_ms, doi_or_arxiv, trust, metadata_json
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              artifactId,
-              input.scope,
-              input.modality,
-              input.canonicalKey,
-              input.canonicalUrl ?? null,
-              safeTitle,
-              safeAuthor ?? null,
-              input.publishedAt ?? null,
-              now,
-              now,
-              now,
-              ttlDays,
-              input.httpStatus ?? null,
-              input.httpEtag ?? null,
-              input.httpLastModified ?? null,
-              envelopeId,
-              snapshotSha256,
-              input.snapshotFormat ?? null,
-              input.repoFullName ?? null,
-              input.repoDefaultBranch ?? null,
-              input.repoCommitSha ?? null,
-              input.repoArchived === undefined ? null : input.repoArchived ? 1 : 0,
-              licenseSpdx,
-              cleanRoomTier,
-              input.durationMs ?? null,
-              input.doiOrArxiv ?? null,
-              effectiveTrust,
-              input.metadata === undefined ? null : JSON.stringify(input.metadata),
-            );
+          this.prep(
+            `INSERT INTO artifact(
+               id, scope, modality, canonical_key, canonical_url, title, author_or_channel,
+               published_at, first_ingested_at, last_fetched_at, last_checked_at,
+               freshness_ttl_days, freshness_status, http_status, http_etag, http_last_modified,
+               snapshot_envelope_id, snapshot_sha256, snapshot_format,
+               repo_full_name, repo_default_branch, repo_commit_sha, repo_archived,
+               license_spdx, clean_room_tier, duration_ms, doi_or_arxiv, trust, metadata_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            artifactId,
+            input.scope,
+            input.modality,
+            input.canonicalKey,
+            input.canonicalUrl ?? null,
+            safeTitle,
+            safeAuthor ?? null,
+            input.publishedAt ?? null,
+            now,
+            now,
+            now,
+            ttlDays,
+            input.httpStatus ?? null,
+            input.httpEtag ?? null,
+            input.httpLastModified ?? null,
+            envelopeId,
+            snapshotSha256,
+            input.snapshotFormat ?? null,
+            input.repoFullName ?? null,
+            input.repoDefaultBranch ?? null,
+            input.repoCommitSha ?? null,
+            input.repoArchived === undefined ? null : input.repoArchived ? 1 : 0,
+            licenseSpdx,
+            cleanRoomTier,
+            input.durationMs ?? null,
+            input.doiOrArxiv ?? null,
+            effectiveTrust,
+            input.metadata === undefined ? null : JSON.stringify(input.metadata),
+          );
         }
 
         const captureId = `cap_${randomUUID()}`;
-        this.db
-          .prepare(
-            `INSERT INTO capture_event(
-               id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
-               why_saved, task_context, tags_json, agent, harness, model, host, captured_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            captureId,
-            input.scope,
-            artifactId,
-            principal.id,
-            input.opId,
-            safeRawRef,
-            scanTextField(whySaved),
-            safeTaskCtx ?? null,
-            input.tags === undefined ? null : JSON.stringify(input.tags),
-            principal.provenance.agent,
-            principal.provenance.harness,
-            principal.provenance.model,
-            principal.provenance.host,
-            now,
-          );
+        this.prep(
+          `INSERT INTO capture_event(
+             id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
+             why_saved, task_context, tags_json, agent, harness, model, host, captured_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          captureId,
+          input.scope,
+          artifactId,
+          principal.id,
+          input.opId,
+          safeRawRef,
+          scanTextField(whySaved),
+          safeTaskCtx ?? null,
+          input.tags === undefined ? null : JSON.stringify(input.tags),
+          principal.provenance.agent,
+          principal.provenance.harness,
+          principal.provenance.model,
+          principal.provenance.host,
+          now,
+        );
 
         let maxRevision = 1;
         let totalSpans = 0;
@@ -647,63 +651,59 @@ export class StudioHub {
 
         for (const subItem of cleanedItems) {
           const logicalId = `${input.scope}::${input.canonicalKey}::${subItem.itemKind}`;
-          const prevItem = this.db
-            .prepare(
-              `SELECT id, revision FROM item
+          const prevItem = this.prep(
+            `SELECT id, revision FROM item
              WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL
              ORDER BY revision DESC LIMIT 1`,
-            )
-            .get(logicalId) as { id: string; revision: number } | undefined;
+          ).get(logicalId) as { id: string; revision: number } | undefined;
 
           const nextRevision = prevItem ? prevItem.revision + 1 : 1;
           if (nextRevision > maxRevision) maxRevision = nextRevision;
 
           if (prevItem) {
-            this.db
-              .prepare("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?")
-              .run(prevItem.id);
+            this.prep("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?").run(
+              prevItem.id,
+            );
           }
 
           const itemId = `itm_${randomUUID()}`;
           if (primaryItemId === null) primaryItemId = itemId;
           const itemTextHash = sha256Hex(subItem.text);
-          this.db
-            .prepare(
-              `INSERT INTO item(
+          this.prep(
+            `INSERT INTO item(
                id, scope, artifact_id, logical_id, revision, supersedes_id, branch_status,
                source, account_id, envelope_id, synthetic_key, id_quality, kind,
                author_raw, source_url, git_commit_sha, sent_at, ingested_at,
                text, context_header, text_hash, raw_ref, raw_sha256, parser_version,
                license_spdx, clean_room_tier, trust
              ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              itemId,
-              input.scope,
-              artifactId,
-              logicalId,
-              nextRevision,
-              prevItem ? prevItem.id : null,
-              input.modality,
-              this.studioDb.defaultAccountId,
-              envelopeId,
-              `${input.canonicalKey}:${subItem.itemKind}:${itemId}`,
-              subItem.itemKind,
-              safeAuthor ?? null,
-              input.canonicalUrl ?? null,
-              input.repoCommitSha ?? null,
-              input.publishedAt ?? now,
-              now,
-              subItem.text,
-              subItem.contextHeader ?? safeTitle,
-              itemTextHash,
-              safeRawRef,
-              snapshotSha256 ?? itemTextHash,
-              subItem.parserVersion ?? input.extractorUsed,
-              licenseSpdx,
-              cleanRoomTier,
-              effectiveTrust,
-            );
+          ).run(
+            itemId,
+            input.scope,
+            artifactId,
+            logicalId,
+            nextRevision,
+            prevItem ? prevItem.id : null,
+            input.modality,
+            this.studioDb.defaultAccountId,
+            envelopeId,
+            `${input.canonicalKey}:${subItem.itemKind}:${itemId}`,
+            subItem.itemKind,
+            safeAuthor ?? null,
+            input.canonicalUrl ?? null,
+            input.repoCommitSha ?? null,
+            input.publishedAt ?? now,
+            now,
+            subItem.text,
+            subItem.contextHeader ?? safeTitle,
+            itemTextHash,
+            safeRawRef,
+            snapshotSha256 ?? itemTextHash,
+            subItem.parserVersion ?? input.extractorUsed,
+            licenseSpdx,
+            cleanRoomTier,
+            effectiveTrust,
+          );
 
           const attMap = new Map<string, string>();
           for (const att of subItem.attachments ?? []) {
@@ -762,7 +762,7 @@ export class StudioHub {
                   text: subItem.text,
                 });
 
-          const insertSpan = this.db.prepare(
+          const insertSpan = this.prep(
             `INSERT INTO span(
              id, scope, item_id, ordinal, start_offset, end_offset, text, context_header,
              text_hash, section_path, time_start_ms, time_end_ms, page_number,
@@ -865,9 +865,10 @@ export class StudioHub {
               artifactId,
             );
         } else if (primaryItemId !== null) {
-          this.db
-            .prepare("UPDATE artifact SET current_item_id = ? WHERE id = ?")
-            .run(primaryItemId, artifactId);
+          this.prep("UPDATE artifact SET current_item_id = ? WHERE id = ?").run(
+            primaryItemId,
+            artifactId,
+          );
         }
 
         if (secretsBlocked > 0) {
@@ -1093,11 +1094,9 @@ export class StudioHub {
         metaWhere += " AND m.freshness_status = 'fresh'";
       }
       metaWhere += ` AND ${cleanRoomMetaSql}`;
-      aggRow = this.db
-        .prepare(
-          `SELECT COUNT(*) AS n, COALESCE(SUM(m.dl), 0) AS sum_dl FROM span_doc_meta m WHERE ${metaWhere}`,
-        )
-        .get(...metaParams) as { n: number; sum_dl: number };
+      aggRow = this.prep(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(m.dl), 0) AS sum_dl FROM span_doc_meta m WHERE ${metaWhere}`,
+      ).get(...metaParams) as { n: number; sum_dl: number };
       postingFilterSql = `p.scope IN (${phScopes}) AND ${metaWhere}`;
       postingParams.push(...metaParams);
     }
@@ -1132,37 +1131,34 @@ export class StudioHub {
     const uniqueStem = [...new Set(queryParsed.map((q) => q.stem))];
     const uniqueExactSet = new Set(uniqueExact);
     const uniqueStemSet = new Set(uniqueStem);
-    const termPreds: string[] = [];
-    const termParams: string[] = [];
-    if (uniqueExact.length > 0) {
-      termPreds.push(
-        `(p.kind IN ('e','b') AND p.term IN (${uniqueExact.map(() => "?").join(", ")}))`,
-      );
-      termParams.push(...uniqueExact);
-    }
-    if (uniqueStem.length > 0) {
-      termPreds.push(
-        `(p.kind IN ('s','b') AND p.term IN (${uniqueStem.map(() => "?").join(", ")}))`,
-      );
-      termParams.push(...uniqueStem);
-    }
+    const stemOnly = uniqueStem.filter((t) => !uniqueExactSet.has(t));
 
     const fromPostings =
       input.asOf !== undefined
         ? "FROM span_term_posting p JOIN span_doc_meta m ON m.span_seq = p.span_seq JOIN item i ON i.id = m.item_id"
         : "FROM span_term_posting p JOIN span_doc_meta m ON m.span_seq = p.span_seq";
 
+    const branches: string[] = [];
+    const branchParams: (string | number)[] = [];
+    const addBranch = (kind: "e" | "s" | "b", terms: readonly string[]) => {
+      if (terms.length === 0) return;
+      branches.push(
+        `SELECT m.span_id, m.artifact_id, m.dl, p.kind, p.term, p.tf
+         ${fromPostings}
+         WHERE ${postingFilterSql} AND p.kind = '${kind}' AND p.term IN (${terms.map(() => "?").join(", ")})`,
+      );
+      branchParams.push(...postingParams, ...terms);
+    };
+
+    addBranch("e", uniqueExact);
+    addBranch("b", uniqueExact);
+    addBranch("s", uniqueStem);
+    addBranch("b", stemOnly);
+
     const postingRows =
-      termPreds.length === 0
+      branches.length === 0
         ? []
-        : (this.db
-            .prepare(
-              `SELECT m.span_id, m.artifact_id, m.dl, p.kind, p.term, p.tf
-               ${fromPostings}
-               WHERE ${postingFilterSql}
-                 AND (${termPreds.join(" OR ")})`,
-            )
-            .all(...postingParams, ...termParams) as {
+        : (this.prep(branches.join("\nUNION ALL\n")).all(...branchParams) as {
             span_id: string;
             artifact_id: string;
             dl: number;
@@ -1257,40 +1253,38 @@ export class StudioHub {
       const winPh = toHydrate.map(() => "?").join(", ");
       const tierExprHyd =
         "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
-      const winRows = this.db
-        .prepare(
-          `SELECT
-             s.id AS span_id,
-             s.item_id,
-             a.id AS artifact_id,
-             s.scope,
-             a.modality,
-             i.kind AS item_kind,
-             COALESCE(a.title, a.canonical_key) AS title,
-             a.canonical_url,
-             a.canonical_key,
-             a.repo_full_name,
-             a.repo_commit_sha,
-             COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
-             ${tierExprHyd} AS clean_room_tier,
-             a.freshness_status,
-             i.trust,
-             i.revision,
-             s.ordinal,
-             s.section_path,
-             s.page_number,
-             s.time_start_ms,
-             s.time_end_ms,
-             s.file_path,
-             s.symbol_name,
-             s.keyframe_attachment_id,
-             s.text
-           FROM span s
-           JOIN item i ON i.id = s.item_id AND i.scope = s.scope
-           JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
-           WHERE s.id IN (${winPh})`,
-        )
-        .all(...toHydrate.map((c) => c.spanId)) as Record<string, unknown>[];
+      const winRows = this.prep(
+        `SELECT
+           s.id AS span_id,
+           s.item_id,
+           a.id AS artifact_id,
+           s.scope,
+           a.modality,
+           i.kind AS item_kind,
+           COALESCE(a.title, a.canonical_key) AS title,
+           a.canonical_url,
+           a.canonical_key,
+           a.repo_full_name,
+           a.repo_commit_sha,
+           COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
+           ${tierExprHyd} AS clean_room_tier,
+           a.freshness_status,
+           i.trust,
+           i.revision,
+           s.ordinal,
+           s.section_path,
+           s.page_number,
+           s.time_start_ms,
+           s.time_end_ms,
+           s.file_path,
+           s.symbol_name,
+           s.keyframe_attachment_id,
+           s.text
+         FROM span s
+         JOIN item i ON i.id = s.item_id AND i.scope = s.scope
+         JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
+         WHERE s.id IN (${winPh})`,
+      ).all(...toHydrate.map((c) => c.spanId)) as Record<string, unknown>[];
       for (const r of winRows) hydratedMap.set(r["span_id"] as string, r);
     }
 
@@ -1344,24 +1338,26 @@ export class StudioHub {
         ? nearMissRanked.map(toSpanHit).filter((h): h is SpanHit => h !== null)
         : [];
     const now = this.clock.now();
-    const usedArtifacts = new Set<string>();
-    for (const h of hits) {
-      if (!usedArtifacts.has(h.artifactId)) {
-        usedArtifacts.add(h.artifactId);
-        this.db
-          .prepare(
-            "INSERT INTO artifact_usage(id, scope, artifact_id, action, actor_kind, at) VALUES (?, ?, ?, 'search_hit', ?, ?)",
-          )
-          .run(`use_${randomUUID()}`, h.scope, h.artifactId, principal.actorKind, now);
+    this.runImmediate(() => {
+      if (hits.length > 0) {
+        const usedArtifacts = new Set<string>();
+        const usageStmt = this.prep(
+          "INSERT INTO artifact_usage(id, scope, artifact_id, action, actor_kind, at) VALUES (?, ?, ?, 'search_hit', ?, ?)",
+        );
+        for (const h of hits) {
+          if (!usedArtifacts.has(h.artifactId)) {
+            usedArtifacts.add(h.artifactId);
+            usageStmt.run(`use_${randomUUID()}`, h.scope, h.artifactId, principal.actorKind, now);
+          }
+        }
       }
-    }
-
-    this.recordAudit({
-      actor: principal.id,
-      action: "search",
-      scope: scopes[0] as string,
-      queryHash: sha256Hex(input.query),
-      resultCount: hits.length,
+      this.recordAudit({
+        actor: principal.id,
+        action: "search",
+        scope: scopes[0] as string,
+        queryHash: sha256Hex(input.query),
+        resultCount: hits.length,
+      });
     });
 
     if (hits.length === 0) {

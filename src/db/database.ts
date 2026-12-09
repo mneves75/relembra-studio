@@ -413,6 +413,9 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
     db.exec("PRAGMA secure_delete = ON");
     db.exec("PRAGMA foreign_keys = ON");
     db.exec("PRAGMA recursive_triggers = ON");
+    db.exec("PRAGMA temp_store = MEMORY");
+    db.exec("PRAGMA cache_size = -16384");
+    db.exec("PRAGMA mmap_size = 67108864");
 
     assertPragma(db, "journal_mode", "wal");
     assertPragma(db, "synchronous", 2);
