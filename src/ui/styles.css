@@ -35,7 +35,7 @@ body {
   line-height: 1.5;
   color: var(--ink);
   background: var(--surface);
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 .sr-only {
@@ -84,8 +84,10 @@ body {
 
 .brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 
 .brand-name {
@@ -113,6 +115,8 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 input,
@@ -129,8 +133,11 @@ textarea {
 
 .auth-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .auth-form input {
