@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.scratch/
+*.db
+*.db-wal
+*.db-shm
+*.sparsebundle/
+.env
+.env.*
+coverage/

@@ -1,0 +1,621 @@
+import { existsSync, readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { MemoryNotFoundError, ScopeDeniedError } from "relembra";
+import { ExternalFetchBlockedError, IngestJobRunner } from "../connectors/runner.js";
+import type { ConnectorRuntimeOptions } from "../connectors/types.js";
+import type { StudioHub } from "../db/hub.js";
+import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
+import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import {
+  LicenseFirewallError,
+  type TokenPolicyStore,
+  validateHostAndOrigin,
+} from "../security/policy.js";
+import type { EvalRunReport, StudioPrincipal } from "../types.js";
+import { SseBroker } from "./sse.js";
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+function resolveUiDir(): string | null {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [join(here, "..", "ui"), join(here, "..", "..", "src", "ui")];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "index.html"))) return dir;
+  }
+  return null;
+}
+
+const STATIC_MIME: Readonly<Record<string, string>> = {
+  "/index.html": "text/html; charset=utf-8",
+  "/styles.css": "text/css; charset=utf-8",
+  "/app.js": "application/javascript; charset=utf-8",
+  "/theme-init.js": "application/javascript; charset=utf-8",
+};
+
+function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  if (isHtmlOrUi) {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    );
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  applySecurityHeaders(res);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(body));
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      throw Object.assign(new Error("Request body exceeds 4 MiB limit"), { statusCode: 413 });
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw === "") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Expected JSON object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw Object.assign(new Error("Malformed JSON request body"), { statusCode: 400 });
+  }
+}
+
+export interface StudioHttpServerOptions {
+  readonly hub: StudioHub;
+  readonly tokenStore: TokenPolicyStore;
+  readonly host?: string | undefined;
+  readonly port?: number | undefined;
+  readonly connectorRuntime?: ConnectorRuntimeOptions | undefined;
+  readonly evalHandlers?:
+    | {
+        readonly runEvalSuite: (
+          hub: StudioHub,
+          principal: StudioPrincipal,
+        ) => Promise<EvalRunReport>;
+        readonly listEvalRuns: (
+          hub: StudioHub,
+          limit?: number,
+        ) => readonly Record<string, unknown>[];
+      }
+    | undefined;
+}
+
+export interface StudioHttpServerHandle {
+  readonly url: string;
+  readonly host: string;
+  readonly port: number;
+  readonly sse: SseBroker;
+  readonly runner: IngestJobRunner;
+  readonly dispatcher: StudioMcpDispatcher;
+  close(): Promise<void>;
+}
+
+export async function startStudioHttpServer(
+  options: StudioHttpServerOptions,
+): Promise<StudioHttpServerHandle> {
+  const bindHost = options.host ?? "127.0.0.1";
+  if (bindHost !== "127.0.0.1" && bindHost !== "::1" && bindHost !== "localhost") {
+    throw new Error(`Refusing non-loopback HTTP bind host "${bindHost}" (CVE-2025-66414)`);
+  }
+
+  const sse = new SseBroker();
+  const runner = new IngestJobRunner({
+    hub: options.hub,
+    defaultRuntime: options.connectorRuntime,
+    onEvent(ev) {
+      sse.publish({
+        event: "upsert",
+        scope: ev.scope,
+        entityKind: ev.kind,
+        data: { id: ev.id },
+      });
+    },
+  });
+  const dispatcher = new StudioMcpDispatcher({ hub: options.hub, runner });
+
+  let boundPort = options.port ?? 0;
+
+  const getAllowedHostsAndOrigins = () => {
+    const hosts = [
+      `127.0.0.1:${boundPort}`,
+      `localhost:${boundPort}`,
+      `[::1]:${boundPort}`,
+      "127.0.0.1",
+      "localhost",
+    ];
+    const origins = [
+      `http://127.0.0.1:${boundPort}`,
+      `http://localhost:${boundPort}`,
+      `http://[::1]:${boundPort}`,
+    ];
+    return { hosts, origins };
+  };
+
+  const server = createServer(async (req, res) => {
+    try {
+      const { hosts, origins } = getAllowedHostsAndOrigins();
+      const hostCheck = validateHostAndOrigin(req.headers, new Set(hosts), new Set(origins));
+      if (!hostCheck.ok) {
+        sendJson(res, 403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
+        return;
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
+      const urlObj = new URL(req.url ?? "/", `http://127.0.0.1:${boundPort}`);
+      const pathname = urlObj.pathname;
+
+      // Serve static UI routes on /
+      if (method === "GET" && (pathname === "/" || pathname in STATIC_MIME)) {
+        const assetPath = pathname === "/" ? "/index.html" : pathname;
+        const uiDir = resolveUiDir();
+        applySecurityHeaders(res, true);
+        if (!uiDir) {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Relembra Studio</title></head><body><h1>Relembra Studio</h1></body></html>",
+          );
+          return;
+        }
+        const diskFile = join(uiDir, assetPath.slice(1));
+        if (!existsSync(diskFile)) {
+          sendJson(res, 404, { error: "not_found" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": STATIC_MIME[assetPath] ?? "application/octet-stream",
+          "Cache-Control": "no-store",
+        });
+        res.end(readFileSync(diskFile));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/health") {
+        sendJson(res, 200, { ok: true, service: "relembra-studio", protocolVersion: "2026-07-28" });
+        return;
+      }
+
+      // Authenticate all API, MCP, and ticket requests via CSPRNG Bearer token.
+      const principal = options.tokenStore.authenticate(req.headers["authorization"]);
+      if (!principal) {
+        applySecurityHeaders(res);
+        res.writeHead(401, {
+          "Content-Type": "application/json; charset=utf-8",
+          "WWW-Authenticate": 'Bearer realm="relembra-studio"',
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/mcp") {
+        const body = await readJsonBody(req);
+        const rpcResp = await dispatcher.dispatch(body, principal);
+        if (rpcResp === null) {
+          applySecurityHeaders(res);
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, rpcResp);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/events") {
+        applySecurityHeaders(res);
+        sse.subscribe(res, principal, options.hub);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/tickets/")) {
+        const ticketId = decodeURIComponent(pathname.slice("/tickets/".length));
+        const att = options.hub.consumeAttachmentTicket(principal.id, ticketId);
+        if (!att) {
+          sendJson(res, 404, { error: "ticket_missing_or_consumed" });
+          return;
+        }
+        applySecurityHeaders(res);
+        res.writeHead(200, {
+          "Content-Type": att.mime,
+          "Cache-Control": "no-store",
+          "Content-Disposition": `attachment; filename="${att.filename.replace(/["\r\n]/g, "_")}"`,
+          "Content-Length": att.bytes.length,
+        });
+        res.end(att.bytes);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/me") {
+        sendJson(res, 200, {
+          id: principal.id,
+          actorKind: principal.actorKind,
+          trustCeiling: principal.trustCeiling,
+          cleanRoomMode: principal.cleanRoomMode,
+          readable: principal.readable,
+          writable: principal.writable,
+          owned: principal.owned,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/artifacts") {
+        const scope = urlObj.searchParams.get("scope");
+        const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
+        const artifacts = options.hub.listArtifacts(principal, {
+          scopes: scope ? [scope] : undefined,
+          limit: Number.isFinite(limit) ? limit : 100,
+        });
+        sendJson(res, 200, { artifacts });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/ingest") {
+        const body = await readJsonBody(req);
+        const reqScope = String(body["scope"] ?? principal.writable[0] ?? "research/global");
+        const opId = String(
+          body["opId"] ?? `webop_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        );
+        const out = await runner.submitAndWait(principal, {
+          scope: reqScope,
+          opId,
+          modality: typeof body["modality"] === "string" ? (body["modality"] as never) : undefined,
+          url:
+            typeof body["url"] === "string" && body["url"].trim() ? body["url"].trim() : undefined,
+          filePath:
+            typeof body["filePath"] === "string" && body["filePath"].trim()
+              ? body["filePath"].trim()
+              : undefined,
+          title:
+            typeof body["title"] === "string" && body["title"].trim()
+              ? body["title"].trim()
+              : undefined,
+          text: typeof body["text"] === "string" ? body["text"] : undefined,
+          whySaved: String(body["whySaved"] ?? ""),
+          taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
+          tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
+        });
+        sendJson(res, out.job.state === "input_required" ? 202 : 201, out);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/jobs") {
+        sendJson(res, 200, { jobs: options.hub.listJobs(principal, 100) });
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/jobs/")) {
+        const taskId = decodeURIComponent(pathname.slice("/api/jobs/".length));
+        const job = runner.getJob(principal, taskId);
+        if (!job) {
+          sendJson(res, 404, { error: "job_not_found" });
+          return;
+        }
+        sendJson(res, 200, { job });
+        return;
+      }
+
+      if (method === "POST" && pathname.startsWith("/api/jobs/") && pathname.endsWith("/cancel")) {
+        const taskId = decodeURIComponent(
+          pathname.slice("/api/jobs/".length, pathname.length - "/cancel".length),
+        );
+        const job = runner.cancelJob(principal, taskId);
+        sendJson(res, 200, { job });
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname.startsWith("/api/artifacts/") &&
+        pathname.endsWith("/refresh")
+      ) {
+        const artifactId = decodeURIComponent(
+          pathname.slice("/api/artifacts/".length, pathname.length - "/refresh".length),
+        );
+        const refreshed = await runner.refreshArtifact(principal, artifactId);
+        sendJson(res, 200, { refresh: refreshed });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/search") {
+        const body = await readJsonBody(req);
+        const searchRes = await options.hub.search(principal, {
+          query: String(body["query"] ?? ""),
+          scopes: Array.isArray(body["scopes"]) ? (body["scopes"] as string[]) : undefined,
+          modality:
+            typeof body["modality"] === "string" && body["modality"]
+              ? (body["modality"] as never)
+              : undefined,
+          freshness: body["freshness"] === "fresh_only" ? "fresh_only" : "all",
+          mode:
+            typeof body["mode"] === "string" && body["mode"] ? (body["mode"] as never) : "lexical",
+          limit: typeof body["limit"] === "number" ? body["limit"] : 15,
+        });
+        sendJson(res, 200, searchRes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/brief") {
+        const body = await readJsonBody(req);
+        const searchRes = await options.hub.search(principal, {
+          query: String(body["topic"] ?? body["query"] ?? ""),
+          scopes: Array.isArray(body["scopes"]) ? (body["scopes"] as string[]) : undefined,
+          limit: 8,
+        });
+        const rendered = await options.hub.renderEvidence(
+          principal,
+          searchRes.hits,
+          typeof body["budgetBytes"] === "number" ? body["budgetBytes"] : 9_500,
+        );
+        sendJson(res, 200, { ...rendered, abstained: searchRes.abstained });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/zoom") {
+        const artifactId = urlObj.searchParams.get("artifactId") ?? undefined;
+        const spanId = urlObj.searchParams.get("spanId") ?? undefined;
+        const requestTicket =
+          urlObj.searchParams.get("requestTicket") === "1" ||
+          urlObj.searchParams.get("requestTicket") === "true";
+        const zoom = options.hub.zoomArtifactOrSpan(principal, {
+          artifactId,
+          spanId,
+          requestTicket,
+        });
+        sendJson(res, 200, zoom);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/dossiers") {
+        sendJson(res, 200, { dossiers: options.hub.listDossiers(principal) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/dossiers") {
+        const body = await readJsonBody(req);
+        const compiled = options.hub.compileDossier(principal, {
+          scope: String(body["scope"] ?? ""),
+          slug: String(body["slug"] ?? ""),
+          title: String(body["title"] ?? ""),
+          topicKind: (body["topicKind"] as never) ?? "topic",
+          bodyMarkdown: String(body["bodyMarkdown"] ?? ""),
+          claims: Array.isArray(body["claims"]) ? (body["claims"] as never) : [],
+        });
+        sse.publish({
+          event: "upsert",
+          scope: compiled.scope,
+          entityKind: "dossier",
+          data: compiled,
+        });
+        sendJson(res, 201, { dossier: compiled });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/matrices") {
+        sendJson(res, 200, { matrices: options.hub.listComparisonMatrices(principal) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/matrices") {
+        const body = await readJsonBody(req);
+        const saved = options.hub.upsertComparisonMatrix(principal, {
+          scope: String(body["scope"] ?? ""),
+          slug: String(body["slug"] ?? ""),
+          title: String(body["title"] ?? ""),
+          criteria: Array.isArray(body["criteria"]) ? (body["criteria"] as string[]) : [],
+          cells: Array.isArray(body["cells"]) ? (body["cells"] as never) : [],
+        });
+        sse.publish({ event: "upsert", scope: saved.scope, entityKind: "matrix", data: saved });
+        sendJson(res, 201, { matrix: saved });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/facts") {
+        sendJson(res, 200, { facts: options.hub.listProposedFacts(principal) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/facts") {
+        const body = await readJsonBody(req);
+        const fact = options.hub.proposeFactCandidate(principal, {
+          scope: String(body["scope"] ?? ""),
+          itemId: String(body["itemId"] ?? ""),
+          spanId: String(body["spanId"] ?? ""),
+          proposedText: String(body["proposedText"] ?? ""),
+          subjectName: typeof body["subjectName"] === "string" ? body["subjectName"] : undefined,
+        });
+        sse.publish({ event: "upsert", scope: fact.scope, entityKind: "fact", data: fact });
+        sendJson(res, 201, { fact });
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname.startsWith("/api/facts/") &&
+        pathname.endsWith("/approve")
+      ) {
+        const factId = decodeURIComponent(
+          pathname.slice("/api/facts/".length, pathname.length - "/approve".length),
+        );
+        const body = await readJsonBody(req);
+        const promoted = await options.hub.approveFactToRelembra(principal, {
+          factId,
+          editedText: typeof body["editedText"] === "string" ? body["editedText"] : undefined,
+        });
+        sse.publish({
+          event: "upsert",
+          scope: promoted.scope,
+          entityKind: "fact_promoted",
+          data: promoted,
+        });
+        sendJson(res, 200, { promoted });
+        return;
+      }
+
+      if (method === "POST" && pathname.startsWith("/api/facts/") && pathname.endsWith("/reject")) {
+        const factId = decodeURIComponent(
+          pathname.slice("/api/facts/".length, pathname.length - "/reject".length),
+        );
+        options.hub.rejectFactCandidate(principal, factId);
+        sendJson(res, 200, { rejected: factId });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/policies") {
+        sendJson(res, 200, { policies: options.hub.listScopePolicies(principal) });
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/policies/")) {
+        const targetScope = decodeURIComponent(pathname.slice("/api/policies/".length));
+        const body = await readJsonBody(req);
+        const updated = options.hub.setScopePolicy(principal, {
+          scope: targetScope,
+          allowExternalFetch:
+            typeof body["allowExternalFetch"] === "boolean"
+              ? body["allowExternalFetch"]
+              : undefined,
+          allowExternalApis:
+            typeof body["allowExternalApis"] === "boolean" ? body["allowExternalApis"] : undefined,
+          cleanRoomMode:
+            typeof body["cleanRoomMode"] === "string"
+              ? (body["cleanRoomMode"] as never)
+              : undefined,
+          defaultFreshnessDays:
+            typeof body["defaultFreshnessDays"] === "number"
+              ? body["defaultFreshnessDays"]
+              : undefined,
+        });
+        sse.publish({ event: "upsert", scope: targetScope, entityKind: "policy", data: updated });
+        sendJson(res, 200, { policy: updated });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit") {
+        sendJson(res, 200, { audit: options.hub.listAuditReads(principal, 100) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/purge/plan") {
+        const body = await readJsonBody(req);
+        const plan = options.hub.planPurge(principal, String(body["artifactId"] ?? ""));
+        sendJson(res, 200, { plan });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/purge/execute") {
+        const body = await readJsonBody(req);
+        const receipt = options.hub.executePurge(
+          principal,
+          String(body["artifactId"] ?? ""),
+          String(body["confirmToken"] ?? ""),
+        );
+        sse.publish({
+          event: "purge",
+          scope: receipt.scope,
+          entityKind: "artifact",
+          data: { artifactId: receipt.artifactId },
+        });
+        sendJson(res, 200, { receipt });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/cemetery") {
+        sendJson(res, 200, {
+          stats: options.hub.getCemeteryStats(principal),
+          purgeTrail: options.hub.getDerivedPurgeTrail(principal),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/eval/runs") {
+        const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
+        sendJson(res, 200, { runs: lister(options.hub) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/eval/run") {
+        const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
+        const report = await runnerFn(options.hub, principal);
+        sendJson(res, 200, { report });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/relembra/wake") {
+        const scope = urlObj.searchParams.get("scope") ?? undefined;
+        const rendered = await options.hub.relembra.wake(principal, scope ? { scope } : {});
+        sendJson(res, 200, rendered);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/relembra/find") {
+        const body = await readJsonBody(req);
+        const rendered = await options.hub.relembra.findRendering(principal, {
+          query: String(body["query"] ?? ""),
+          ...(typeof body["scope"] === "string" && body["scope"] ? { scope: body["scope"] } : {}),
+        });
+        sendJson(res, 200, rendered);
+        return;
+      }
+
+      sendJson(res, 404, { error: "not_found" });
+    } catch (err) {
+      const status =
+        err instanceof ScopeDeniedError ||
+        err instanceof LicenseFirewallError ||
+        err instanceof ExternalFetchBlockedError
+          ? 403
+          : err instanceof MemoryNotFoundError
+            ? 404
+            : err instanceof RangeError || err instanceof TypeError
+              ? 400
+              : typeof (err as { statusCode?: unknown }).statusCode === "number"
+                ? (err as { statusCode: number }).statusCode
+                : 500;
+      sendJson(res, status, {
+        error: err instanceof Error ? err.name : "server_error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(boundPort, bindHost, () => {
+      server.off("error", reject);
+      const addr = server.address();
+      if (addr && typeof addr !== "string") boundPort = addr.port;
+      resolve();
+    });
+  });
+
+  return {
+    url: `http://${bindHost}:${boundPort}`,
+    host: bindHost,
+    port: boundPort,
+    sse,
+    runner,
+    dispatcher,
+    async close() {
+      sse.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}

@@ -1,0 +1,554 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { promisify } from "node:util";
+import {
+  chunkRepoSymbols,
+  chunkStructuredMarkdown,
+  type RepoSymbolInput,
+  sha256Hex,
+} from "../db/chunker.js";
+import type { StudioHub, SubItemInput } from "../db/hub.js";
+import { canonicalizeRef } from "../security/canonicalize.js";
+import {
+  isCleanRoomVisible,
+  LicenseFirewallError,
+  resolveSpdxAndTier,
+} from "../security/policy.js";
+import { resolveAndPin, resolveAndPinFetch } from "../security/ssrf.js";
+import type { CleanRoomMode, StudioPrincipal } from "../types.js";
+import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_REPO_FILE_BYTES = 1_048_576; // 1 MiB cap per sparse file
+const LOCKFILE_NAMES = new Set([
+  "package-lock.json",
+  "bun.lock",
+  "bun.lockb",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "cargo.lock",
+  "poetry.lock",
+  "uv.lock",
+]);
+const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", "target", ".next"]);
+
+const defaultGitRunner: CliRunner = async (cmd, args, options) => {
+  try {
+    const out = await execFileAsync(cmd, [...args], {
+      cwd: options?.cwd,
+      timeout: options?.timeoutMs ?? 60_000,
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    return { code: 0, stdout: out.stdout, stderr: out.stderr };
+  } catch (err) {
+    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+    return {
+      code: typeof e.code === "number" ? e.code : 1,
+      stdout: e.stdout ?? "",
+      stderr: e.stderr ?? e.message ?? "",
+    };
+  }
+};
+
+function directoryPriorityBucket(relPath: string): number {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  if (/^(?:src|lib|packages|crates|app)\//.test(norm)) return 0;
+  if (/^(?:bench|benchmark|benchmarks|example|examples|fixture|fixtures|tests?)\//.test(norm)) {
+    return 2;
+  }
+  return 1;
+}
+
+function isSourceCodeFile(relPath: string): boolean {
+  return /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|rs|go|swift)$/i.test(relPath);
+}
+
+function isDocFile(relPath: string): boolean {
+  const base = relPath.split("/").pop()?.toLowerCase() ?? "";
+  if (base.startsWith("readme") || base === "agents.md" || base === "architecture.md") return true;
+  if (relPath.toLowerCase().startsWith("docs/") && /\.mdx?$/i.test(base)) return true;
+  return false;
+}
+
+function walkRepoFiles(rootDir: string): string[] {
+  const out: string[] = [];
+  const stack: string[] = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop() as string;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) stack.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (LOCKFILE_NAMES.has(entry.name.toLowerCase())) continue;
+      const st = statSync(full);
+      if (st.size === 0 || st.size > MAX_REPO_FILE_BYTES) continue;
+      out.push(relative(rootDir, full).replace(/\\/g, "/"));
+    }
+  }
+  out.sort((a, b) => {
+    const ba = directoryPriorityBucket(a);
+    const bb = directoryPriorityBucket(b);
+    if (ba !== bb) return ba - bb;
+    return a.localeCompare(b);
+  });
+  return out;
+}
+
+export function extractSymbolsFromSource(relPath: string, content: string): RepoSymbolInput[] {
+  const symbols: RepoSymbolInput[] = [];
+  const lines = content.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    const mTs =
+      /^(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
+        trimmed,
+      );
+    if (mTs?.[1]) {
+      symbols.push({
+        filePath: relPath,
+        symbolName: mTs[1],
+        signature: trimmed.slice(0, 140),
+        kind: "symbol",
+        lineNumber: i + 1,
+      });
+      continue;
+    }
+    const mConstFn =
+      /^(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?(?:\(|[A-Za-z_]+\s*=>)/.exec(
+        trimmed,
+      );
+    if (mConstFn?.[1]) {
+      symbols.push({
+        filePath: relPath,
+        symbolName: mConstFn[1],
+        signature: trimmed.slice(0, 140),
+        kind: "function",
+        lineNumber: i + 1,
+      });
+      continue;
+    }
+    const mRustGoPy =
+      /^(?:pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|func|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
+        trimmed,
+      );
+    if (mRustGoPy?.[1]) {
+      symbols.push({
+        filePath: relPath,
+        symbolName: mRustGoPy[1],
+        signature: trimmed.slice(0, 140),
+        kind: "symbol",
+        lineNumber: i + 1,
+      });
+    }
+  }
+  return symbols;
+}
+
+function detectSpdxLicenseFromFiles(repoDir: string, relFiles: readonly string[]): string | null {
+  const licensePath = relFiles.find((f) => /^license(?:\.(?:md|txt))?$/i.test(f));
+  if (licensePath) {
+    const txt = readFileSync(join(repoDir, licensePath), "utf8");
+    const upper = txt.toUpperCase();
+    if (upper.includes("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE") && upper.includes("MIT")) {
+      return "MIT";
+    }
+    if (upper.includes("APACHE LICENSE") && upper.includes("VERSION 2.0")) return "Apache-2.0";
+    if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
+    if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 3")) {
+      return "GPL-3.0-only";
+    }
+    if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 2")) {
+      return "GPL-2.0-only";
+    }
+    if (
+      upper.includes("BSD 3-CLAUSE") ||
+      upper.includes("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
+    ) {
+      return "BSD-3-Clause";
+    }
+    if (upper.includes("ISC LICENSE")) return "ISC";
+  }
+
+  const pkgPath = join(repoDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { license?: unknown };
+      if (typeof parsed.license === "string" && parsed.license.trim() !== "") {
+        return parsed.license.trim();
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  return null;
+}
+
+export async function extractGitHubRepo(input: {
+  readonly rawUrl: string;
+  readonly cleanRoomMode?: CleanRoomMode | undefined;
+  readonly titleOverride?: string | undefined;
+  readonly runtime?: ConnectorRuntimeOptions | undefined;
+}): Promise<ConnectorExtractResult> {
+  const isLocalFile =
+    input.runtime?.allowLocalRepoForTests === true &&
+    (input.rawUrl.startsWith("file://") || input.rawUrl.startsWith("/"));
+
+  let canonicalKey: string;
+  let canonicalUrl: string | null;
+  let repoFullName: string;
+  let cloneTarget: string;
+
+  if (isLocalFile) {
+    const repoPath = input.rawUrl.startsWith("file://")
+      ? new URL(input.rawUrl).pathname
+      : input.rawUrl;
+    const baseName = repoPath
+      .replace(/\.git$/, "")
+      .split("/")
+      .filter(Boolean)
+      .slice(-2)
+      .join("/");
+    repoFullName = baseName || "local/repo";
+    canonicalKey = `gh:${repoFullName.toLowerCase()}`;
+    canonicalUrl = `https://github.com/${repoFullName.toLowerCase()}`;
+    cloneTarget = input.rawUrl.startsWith("file://") ? input.rawUrl : `file://${repoPath}`;
+  } else {
+    const canon = canonicalizeRef(input.rawUrl);
+    if (canon.modality !== "github_repo" || !canon.repoFullName || !canon.canonicalUrl) {
+      throw new Error(`github connector expects a GitHub repo URL (got ${input.rawUrl})`);
+    }
+    await resolveAndPin(canon.canonicalUrl, {
+      allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
+      allowedPorts: input.runtime?.allowedPortsForTests,
+    });
+    repoFullName = canon.repoFullName;
+    canonicalKey = canon.canonicalKey;
+    canonicalUrl = canon.canonicalUrl;
+    cloneTarget = `${canon.canonicalUrl}.git`;
+  }
+
+  // Pre-clone SPDX firewall when caller/metadata declares an unapproved license under strict_mit
+  if (input.runtime?.expectedLicenseSpdx !== undefined) {
+    const preCheck = resolveSpdxAndTier(
+      input.runtime.expectedLicenseSpdx,
+      input.runtime.declaredCleanRoomTier,
+    );
+    if (
+      input.cleanRoomMode === "strict_mit" &&
+      !isCleanRoomVisible("strict_mit", preCheck.cleanRoomTier, "github_ast_map", true)
+    ) {
+      throw new LicenseFirewallError(
+        `pre-clone clean-room firewall blocked ${repoFullName} (${preCheck.licenseSpdx ?? preCheck.cleanRoomTier}) under strict_mit`,
+      );
+    }
+  }
+
+  const tmpParent = mkdtempSync(join(tmpdir(), "rst-gh-"));
+  const cloneDir = join(tmpParent, "repo");
+  const cli = input.runtime?.cliRunner ?? defaultGitRunner;
+  try {
+    const cloneRes = await cli(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "advice.detachedHead=false",
+        "clone",
+        "--depth",
+        "1",
+        "--filter=blob:none",
+        "--sparse",
+        cloneTarget,
+        cloneDir,
+      ],
+      { timeoutMs: 60_000 },
+    );
+    if (cloneRes.code !== 0) {
+      throw new Error(`git sparse clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
+    }
+
+    // Configure non-cone sparse checkout ignoring lockfiles & heavy assets where possible,
+    // and materialize default tree cleanly.
+    await cli(
+      "git",
+      [
+        "-C",
+        cloneDir,
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        "/*",
+        "!node_modules/",
+        "!*.lock",
+        "!package-lock.json",
+        "!bun.lockb",
+      ],
+      {
+        timeoutMs: 30_000,
+      },
+    );
+
+    const headRes = await cli("git", ["-C", cloneDir, "rev-parse", "HEAD"], { timeoutMs: 10_000 });
+    const commitSha = headRes.stdout.trim() || "0000000";
+
+    const branchRes = await cli("git", ["-C", cloneDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+      timeoutMs: 10_000,
+    });
+    const defaultBranch =
+      branchRes.stdout.trim() && branchRes.stdout.trim() !== "HEAD"
+        ? branchRes.stdout.trim()
+        : "main";
+
+    const files = walkRepoFiles(cloneDir);
+    const detectedSpdx =
+      input.runtime?.expectedLicenseSpdx ??
+      detectSpdxLicenseFromFiles(cloneDir, files) ??
+      "NOASSERTION";
+    const resolvedLicense = resolveSpdxAndTier(
+      detectedSpdx === "NOASSERTION" ? null : detectedSpdx,
+      input.runtime?.declaredCleanRoomTier ??
+        (detectedSpdx === "NOASSERTION" ? "unlicensed" : undefined),
+    );
+
+    const items: SubItemInput[] = [];
+    const title = input.titleOverride ?? repoFullName;
+
+    // Layer 1: github_doc (README / docs / ARCHITECTURE / AGENTS.md)
+    const docFiles = files.filter((f) => isDocFile(f)).slice(0, 20);
+    if (docFiles.length > 0) {
+      const combinedDocs = docFiles
+        .map((f) => `# ${f}\n\n${readFileSync(join(cloneDir, f), "utf8").trim()}`)
+        .join("\n\n");
+      const docSpans = chunkStructuredMarkdown({
+        title: `${repoFullName} docs`,
+        text: combinedDocs,
+      });
+      if (docSpans.length > 0) {
+        items.push({
+          itemKind: "github_doc",
+          text: combinedDocs,
+          contextHeader: `${repoFullName} docs`,
+          spans: docSpans,
+          parserVersion: "git_sparse",
+        });
+      }
+    }
+
+    // Layer 2: github_ast_map (prioritizing src/, lib/, packages/, crates/, app/ before bench/)
+    const codeFiles = files.filter((f) => isSourceCodeFile(f)).slice(0, 60);
+    const symbols: RepoSymbolInput[] = [];
+    for (const cf of codeFiles) {
+      const content = readFileSync(join(cloneDir, cf), "utf8");
+      symbols.push(...extractSymbolsFromSource(cf, content));
+    }
+    if (symbols.length > 0) {
+      const astSpans = chunkRepoSymbols({
+        repoFullName,
+        commitSha,
+        symbols,
+      });
+      const astSummary = astSpans.map((s) => `${s.contextHeader}\n${s.text}`).join("\n\n");
+      items.push({
+        itemKind: "github_ast_map",
+        text: astSummary,
+        contextHeader: `${repoFullName}@${commitSha.slice(0, 7)} AST map`,
+        spans: astSpans,
+        parserVersion: "tree_sitter",
+      });
+    }
+
+    // Layer 3: github_release (ONLY genuine annotated git tags — NEVER synthesize fake releases!)
+    const tagRes = await cli(
+      "git",
+      [
+        "-C",
+        cloneDir,
+        "for-each-ref",
+        "refs/tags",
+        "--sort=-creatordate",
+        "--format=%(refname:short)\t%(objecttype)\t%(contents:subject)",
+      ],
+      { timeoutMs: 10_000 },
+    );
+    const realReleases = tagRes.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [tagName, objType, subject] = line.split("\t");
+        return { tagName: tagName ?? "", objType: objType ?? "", subject: subject ?? "" };
+      })
+      .filter((t) => t.objType === "tag" && t.tagName !== "" && t.subject !== "");
+
+    if (realReleases.length > 0) {
+      const relMarkdown = realReleases
+        .slice(0, 10)
+        .map((r) => `## Release ${r.tagName}\n\n${r.subject}`)
+        .join("\n\n");
+      const relSpans = chunkStructuredMarkdown({
+        title: `${repoFullName} releases`,
+        text: relMarkdown,
+      });
+      items.push({
+        itemKind: "github_release",
+        text: relMarkdown,
+        contextHeader: `${repoFullName} releases`,
+        spans: relSpans,
+        parserVersion: "git_sparse",
+      });
+    }
+
+    // Ensure at least one github_doc summary item when a repo has neither doc nor parsed symbols
+    if (items.length === 0) {
+      const listing = files.slice(0, 50).join("\n") || "(empty repository)";
+      const fallbackText = `# ${repoFullName}\n\nFiles:\n${listing}`;
+      items.push({
+        itemKind: "github_doc",
+        text: fallbackText,
+        contextHeader: `${repoFullName} summary`,
+        spans: chunkStructuredMarkdown({ title: `${repoFullName} summary`, text: fallbackText }),
+        parserVersion: "git_sparse",
+      });
+    }
+
+    return {
+      kind: "ok",
+      extractorUsed: "git_sparse",
+      ssrfPolicyOk: true,
+      data: {
+        modality: "github_repo",
+        canonicalKey,
+        canonicalUrl,
+        title,
+        ...(repoFullName.split("/")[0] ? { authorOrChannel: repoFullName.split("/")[0] } : {}),
+        repoFullName,
+        repoDefaultBranch: defaultBranch,
+        repoCommitSha: commitSha,
+        repoArchived: false,
+        licenseSpdx: resolvedLicense.licenseSpdx ?? detectedSpdx,
+        declaredCleanRoomTier: resolvedLicense.cleanRoomTier,
+        snapshotContent: Buffer.from(items.map((i) => i.text).join("\n\n---\n\n"), "utf8"),
+        snapshotFormat: "markdown",
+        items,
+        metadata: {
+          filesScanned: files.length,
+          symbolsExtracted: symbols.length,
+          releasesFound: realReleases.length,
+          cloneTarget: isLocalFile ? "[local-test-repo]" : cloneTarget,
+        },
+      },
+    };
+  } finally {
+    rmSync(tmpParent, { recursive: true, force: true });
+  }
+}
+
+export async function checkArtifactFreshness(
+  hub: StudioHub,
+  principal: StudioPrincipal,
+  artifactId: string,
+  runtime?: ConnectorRuntimeOptions | undefined,
+): Promise<{
+  readonly artifactId: string;
+  readonly freshnessStatus: string;
+  readonly changed: boolean;
+  readonly newCommitSha?: string | undefined;
+}> {
+  const zoom = hub.zoomArtifactOrSpan(principal, { artifactId });
+  const art = zoom.artifact;
+  const db = hub.db;
+  const now = Date.now();
+
+  if (art.modality === "github_repo") {
+    const lsRemoteUrl =
+      runtime?.allowLocalRepoForTests &&
+      art.metadata &&
+      typeof art.metadata["localRepoPath"] === "string"
+        ? (art.metadata["localRepoPath"] as string)
+        : art.canonicalUrl
+          ? `${art.canonicalUrl}.git`
+          : null;
+    if (!lsRemoteUrl) {
+      throw new Error(`artifact ${artifactId} lacks remote URL for git ls-remote`);
+    }
+    if (!lsRemoteUrl.startsWith("file://") && !lsRemoteUrl.startsWith("/")) {
+      await resolveAndPin(lsRemoteUrl, {
+        allowLoopbackForTests: runtime?.allowLoopbackForTests,
+        allowedPorts: runtime?.allowedPortsForTests,
+      });
+    }
+    const cli = runtime?.cliRunner ?? defaultGitRunner;
+    const res = await cli("git", ["ls-remote", lsRemoteUrl, "HEAD"], { timeoutMs: 20_000 });
+    if (res.code !== 0) {
+      db.prepare(
+        "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",
+      ).run(now, art.id);
+      return { artifactId: art.id, freshnessStatus: "unreachable", changed: false };
+    }
+    const headSha = res.stdout.trim().split(/\s+/)[0] ?? "";
+    const changed = Boolean(headSha && art.repoCommitSha && headSha !== art.repoCommitSha);
+    const nextStatus = changed ? "stale" : "fresh";
+    db.prepare("UPDATE artifact SET last_checked_at = ?, freshness_status = ? WHERE id = ?").run(
+      now,
+      nextStatus,
+      art.id,
+    );
+    return {
+      artifactId: art.id,
+      freshnessStatus: nextStatus,
+      changed,
+      ...(headSha ? { newCommitSha: headSha } : {}),
+    };
+  }
+
+  if (art.canonicalUrl) {
+    const reqHeaders: Record<string, string> = {};
+    if (art.httpEtag) reqHeaders["If-None-Match"] = art.httpEtag;
+    if (art.httpLastModified) reqHeaders["If-Modified-Since"] = art.httpLastModified;
+    try {
+      const res = await resolveAndPinFetch(art.canonicalUrl, {
+        allowLoopbackForTests: runtime?.allowLoopbackForTests,
+        allowedPorts: runtime?.allowedPortsForTests,
+        customFetcher: runtime?.customFetcher,
+        headers: reqHeaders,
+      });
+      if (res.status === 304) {
+        db.prepare(
+          "UPDATE artifact SET last_checked_at = ?, freshness_status = 'fresh' WHERE id = ?",
+        ).run(now, art.id);
+        return { artifactId: art.id, freshnessStatus: "fresh", changed: false };
+      }
+      if (res.status === 404 || res.status === 410) {
+        db.prepare(
+          "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = 'unreachable' WHERE id = ?",
+        ).run(now, res.status, art.id);
+        return { artifactId: art.id, freshnessStatus: "unreachable", changed: true };
+      }
+      const nextSha = sha256Hex(res.body);
+      const changed = art.snapshotSha256 !== null ? nextSha !== art.snapshotSha256 : true;
+      const nextStatus = changed ? "stale" : "fresh";
+      db.prepare(
+        "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = ? WHERE id = ?",
+      ).run(now, res.status, nextStatus, art.id);
+      return { artifactId: art.id, freshnessStatus: nextStatus, changed };
+    } catch {
+      db.prepare(
+        "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",
+      ).run(now, art.id);
+      return { artifactId: art.id, freshnessStatus: "unreachable", changed: false };
+    }
+  }
+
+  db.prepare("UPDATE artifact SET last_checked_at = ? WHERE id = ?").run(now, art.id);
+  return { artifactId: art.id, freshnessStatus: art.freshnessStatus, changed: false };
+}

@@ -1,0 +1,255 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { IncomingHttpHeaders } from "node:http";
+import type { CleanRoomMode, CleanRoomTier, ItemKind, StudioPrincipal } from "../types.js";
+
+const CLEAN_ROOM_RANK: Readonly<Record<CleanRoomMode, number>> = {
+  strict_mit: 0,
+  standard: 1,
+  unrestricted: 2,
+};
+
+export function strictestCleanRoomMode(modes: readonly CleanRoomMode[]): CleanRoomMode {
+  if (modes.length === 0) return "strict_mit";
+  let best = modes[0] as CleanRoomMode;
+  for (let i = 1; i < modes.length; i++) {
+    const m = modes[i] as CleanRoomMode;
+    if (CLEAN_ROOM_RANK[m] < CLEAN_ROOM_RANK[best]) best = m;
+  }
+  return best;
+}
+
+const STRONG_COPYLEFT_RE = /^(?:AGPL|GPL|SSPL|OSL|EUPL|CAL|CC-BY-SA)(?:[-v.\d]|$)/i;
+const WEAK_COPYLEFT_RE = /^(?:LGPL|MPL|EPL|CDDL|CPL)(?:[-v.\d]|$)/i;
+const UNKNOWN_TOKENS = new Set(["NOASSERTION", "NONE", "UNKNOWN", ""]);
+const UNLICENSED_TOKENS = new Set([
+  "UNLICENSED",
+  "PROPRIETARY",
+  "COMMERCIAL",
+  "ALL RIGHTS RESERVED",
+]);
+
+const TIER_RANK: Readonly<Record<CleanRoomTier, number>> = {
+  owner_authored: 0,
+  permissive: 0,
+  weak_copyleft: 1,
+  strong_copyleft: 2,
+  proprietary: 3,
+  unlicensed: 3,
+  unknown: 3,
+};
+
+function stripOuterParens(expr: string): string {
+  let current = expr.trim();
+  while (current.startsWith("(") && current.endsWith(")")) {
+    let depth = 0;
+    let wraps = true;
+    for (let i = 0; i < current.length; i++) {
+      const ch = current[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      if ((depth === 0 && i < current.length - 1) || depth < 0) {
+        wraps = false;
+        break;
+      }
+    }
+    if (!wraps || depth !== 0) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let i = 0;
+  const upper = expr.toUpperCase();
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === "(") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(ch as string)) {
+      const m = new RegExp(`^\\s+${op}\\s+`).exec(upper.slice(i));
+      if (m) {
+        parts.push(expr.slice(start, i).trim());
+        i += m[0].length;
+        start = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  parts.push(expr.slice(start).trim());
+  return parts.filter(Boolean);
+}
+
+function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: CleanRoomTier } {
+  const stripped = stripOuterParens(expr);
+  if (stripped === "") return { rank: 3, tier: "unknown" };
+
+  const orParts = splitTopLevelSpdx(stripped, "OR");
+  if (orParts.length > 1) {
+    let best = { rank: 3, tier: "unknown" as CleanRoomTier };
+    for (const part of orParts) {
+      const res = minRankForSpdx(part);
+      if (res.rank < best.rank) best = res;
+    }
+    return best;
+  }
+
+  const andParts = splitTopLevelSpdx(stripped, "AND");
+  if (andParts.length > 1) {
+    let worst = { rank: 0, tier: "permissive" as CleanRoomTier };
+    for (const part of andParts) {
+      const res = minRankForSpdx(part);
+      if (res.rank > worst.rank) worst = res;
+    }
+    return worst;
+  }
+
+  const atom = stripped.toUpperCase();
+  if (UNLICENSED_TOKENS.has(atom)) {
+    return {
+      rank: 3,
+      tier: atom === "PROPRIETARY" || atom === "COMMERCIAL" ? "proprietary" : "unlicensed",
+    };
+  }
+  if (UNKNOWN_TOKENS.has(atom)) return { rank: 3, tier: "unknown" };
+  if (STRONG_COPYLEFT_RE.test(atom)) return { rank: 2, tier: "strong_copyleft" };
+  if (WEAK_COPYLEFT_RE.test(atom)) return { rank: 1, tier: "weak_copyleft" };
+  return { rank: 0, tier: "permissive" };
+}
+
+export class LicenseFirewallError extends Error {
+  override readonly name = "LicenseFirewallError";
+}
+
+export function resolveSpdxAndTier(
+  rawSpdx: string | null | undefined,
+  declaredTier?: CleanRoomTier | undefined,
+): { readonly licenseSpdx: string | null; readonly cleanRoomTier: CleanRoomTier } {
+  const spdx =
+    rawSpdx === undefined || rawSpdx === null || rawSpdx.trim() === "" ? null : rawSpdx.trim();
+  if (spdx === null) {
+    if (
+      declaredTier === "permissive" ||
+      declaredTier === "weak_copyleft" ||
+      declaredTier === "strong_copyleft"
+    ) {
+      throw new LicenseFirewallError(
+        `open-source tier "${declaredTier}" requires an explicit SPDX license`,
+      );
+    }
+    return { licenseSpdx: null, cleanRoomTier: declaredTier ?? "unknown" };
+  }
+
+  const derived = minRankForSpdx(spdx);
+  if (declaredTier !== undefined && TIER_RANK[declaredTier] < derived.rank) {
+    throw new LicenseFirewallError(`SPDX "${spdx}" cannot claim tier "${declaredTier}"`);
+  }
+  return {
+    licenseSpdx: spdx,
+    cleanRoomTier: declaredTier ?? derived.tier,
+  };
+}
+
+export function isCleanRoomVisible(
+  mode: CleanRoomMode,
+  tier: CleanRoomTier,
+  itemKind: ItemKind,
+  isRepoLike: boolean,
+): boolean {
+  if (mode === "unrestricted") return true;
+  if (!isRepoLike) return true;
+  if (mode === "standard") {
+    return (
+      tier === "permissive" ||
+      tier === "owner_authored" ||
+      tier === "weak_copyleft" ||
+      tier === "strong_copyleft"
+    );
+  }
+  // strict_mit:
+  if (tier === "permissive" || tier === "owner_authored") return true;
+  if (tier === "unlicensed" || tier === "proprietary" || tier === "unknown") return false;
+  return itemKind === "github_release";
+}
+
+export function generateCsprngToken(prefix = "rst"): string {
+  return `${prefix}_${randomBytes(32).toString("base64url")}`;
+}
+
+export function hashBearerToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+export class TokenPolicyStore {
+  private readonly entries = new Map<
+    string,
+    { readonly hashBuf: Buffer; readonly principal: StudioPrincipal }
+  >();
+
+  register(token: string, principal: StudioPrincipal): void {
+    const hashHex = hashBearerToken(token);
+    this.entries.set(hashHex, {
+      hashBuf: Buffer.from(hashHex, "hex"),
+      principal,
+    });
+  }
+
+  authenticate(authorizationHeader: string | undefined): StudioPrincipal | undefined {
+    if (!authorizationHeader?.startsWith("Bearer ")) return undefined;
+    const token = authorizationHeader.slice("Bearer ".length).trim();
+    if (token === "") return undefined;
+    const candidateBuf = Buffer.from(hashBearerToken(token), "hex");
+    for (const entry of this.entries.values()) {
+      if (
+        candidateBuf.length === entry.hashBuf.length &&
+        timingSafeEqual(candidateBuf, entry.hashBuf)
+      ) {
+        return entry.principal;
+      }
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Mitigates CVE-2025-66414 DNS rebinding / CSRF against local HTTP/MCP servers by enforcing
+ * an explicit Host allowlist and rejecting untrusted browser Origin headers.
+ */
+export function validateHostAndOrigin(
+  headers: IncomingHttpHeaders,
+  allowedHosts: ReadonlySet<string>,
+  allowedOrigins: ReadonlySet<string>,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const rawHost = headers["host"];
+  if (typeof rawHost !== "string" || rawHost.trim() === "") {
+    return { ok: false, reason: "missing Host header" };
+  }
+  const hostNormalized = rawHost.trim().toLowerCase();
+  const hostNoPort = hostNormalized.startsWith("[")
+    ? hostNormalized.replace(/:\d+$/, "")
+    : (hostNormalized.split(":")[0] as string);
+
+  if (!allowedHosts.has(hostNormalized) && !allowedHosts.has(hostNoPort)) {
+    return { ok: false, reason: `disallowed Host header: ${hostNormalized}` };
+  }
+
+  const rawOrigin = headers["origin"];
+  if (typeof rawOrigin === "string" && rawOrigin.trim() !== "") {
+    const originNormalized = rawOrigin.trim().toLowerCase();
+    if (!allowedOrigins.has(originNormalized)) {
+      return { ok: false, reason: `disallowed Origin header: ${originNormalized}` };
+    }
+  }
+  return { ok: true };
+}
