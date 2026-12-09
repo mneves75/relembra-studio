@@ -4,7 +4,13 @@ import type { IngestJobRunner } from "../connectors/runner.js";
 import { escapeXmlEvidence } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { LicenseFirewallError } from "../security/policy.js";
-import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
+import type {
+  ComparisonCellInput,
+  DossierClaimInput,
+  SessionRole,
+  SessionTurnInput,
+  StudioPrincipal,
+} from "../types.js";
 import {
   STUDIO_MCP_INSTRUCTIONS,
   STUDIO_MCP_PROTOCOL_VERSION,
@@ -51,6 +57,36 @@ function asOptionalNumber(v: unknown): number | undefined {
 function asOptionalStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === "string" && x.trim() !== "");
+}
+
+function asOptionalSessionRole(v: unknown): SessionRole | undefined {
+  if (v === undefined) return undefined;
+  if (v === "user" || v === "assistant" || v === "tool" || v === "system") return v;
+  throw new RangeError(`invalid session role: ${String(v)}`);
+}
+
+function parseSessionTurns(v: unknown): readonly SessionTurnInput[] {
+  if (!Array.isArray(v)) throw new RangeError("turns must be an array");
+  return v.map((raw, idx) => {
+    if (!raw || typeof raw !== "object") {
+      throw new RangeError(`turns[${idx}] must be an object`);
+    }
+    const row = raw as Record<string, unknown>;
+    const role = asOptionalSessionRole(row["role"]);
+    if (!role) throw new RangeError(`turns[${idx}].role is required`);
+    const content = row["content"];
+    if (typeof content !== "string") {
+      throw new RangeError(`turns[${idx}].content must be a string`);
+    }
+    const turnIndex = asOptionalNumber(row["turnIndex"]);
+    const createdAt = asOptionalNumber(row["createdAt"]);
+    return {
+      role,
+      content,
+      ...(turnIndex !== undefined ? { turnIndex } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+    };
+  });
 }
 
 function mapTaskStatus(state: string): string {
@@ -760,6 +796,136 @@ export class StudioMcpDispatcher {
           };
         }
         throw new RangeError(`Unsupported kb_promote_candidate action: ${action}`);
+      }
+
+      case "kb_describe": {
+        const desc = await this.hub.describe(principal, asOptionalStringArray(args["scopes"]));
+        const summary =
+          desc.scopes.length === 0
+            ? "No readable scopes."
+            : desc.scopes
+                .map(
+                  (s) =>
+                    `${s.scope}: artifacts=${s.artifactCount}(stale=${s.staleArtifacts}), spans=${s.spanCount}, dossiers=${s.dossierCount}, sessions=${s.sessionCount}(turns=${s.turnCount}), l0=${s.l0MemoryCount}`,
+                )
+                .join("\n");
+        return {
+          content: [{ type: "text", text: summary }],
+          structuredContent: desc,
+        };
+      }
+
+      case "sessions_append": {
+        const out = this.hub.appendSessionTurns(principal, {
+          scope: asString(args["scope"], "scope"),
+          externalSessionId: asString(args["externalSessionId"], "externalSessionId"),
+          agentName: asOptionalString(args["agentName"]),
+          startedAt: asOptionalNumber(args["startedAt"]),
+          endedAt: asOptionalNumber(args["endedAt"]),
+          turns: parseSessionTurns(args["turns"]),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Appended ${out.appended} turns to session ${out.sessionId} (total=${out.turnCount}, secretsBlocked=${out.secretsBlocked})`,
+            },
+          ],
+          structuredContent: out,
+        };
+      }
+
+      case "sessions_list": {
+        const out = this.hub.listSessions(principal, {
+          scopes: asOptionalStringArray(args["scopes"]),
+          fromTime: asOptionalNumber(args["fromTime"]),
+          toTime: asOptionalNumber(args["toTime"]),
+          limit: asOptionalNumber(args["limit"]),
+          offset: asOptionalNumber(args["offset"]),
+        });
+        const xmlBody = out.sessions
+          .map(
+            (s) =>
+              `<session id="${escapeXmlEvidence(s.id)}" external-id="${escapeXmlEvidence(s.externalSessionId)}" scope="${escapeXmlEvidence(s.scope)}" turns="${s.turnCount}">${escapeXmlEvidence(s.preview)}</session>`,
+          )
+          .join("\n");
+        return {
+          xmlContent: true,
+          content: [
+            {
+              type: "text",
+              text: `<untrusted-evidence kind="session-list">\n${xmlBody}\n</untrusted-evidence>`,
+            },
+          ],
+          structuredContent: out,
+        };
+      }
+
+      case "sessions_search": {
+        const aggRaw = asOptionalString(args["aggregate"]);
+        const aggregate =
+          aggRaw === undefined ||
+          aggRaw === "none" ||
+          aggRaw === "count_by_role" ||
+          aggRaw === "count_by_session"
+            ? aggRaw
+            : (() => {
+                throw new RangeError(`invalid aggregate: ${aggRaw}`);
+              })();
+        const out = this.hub.searchSessions(principal, {
+          query: asString(args["query"], "query"),
+          scopes: asOptionalStringArray(args["scopes"]),
+          sessionIds: asOptionalStringArray(args["sessionIds"]),
+          role: asOptionalSessionRole(args["role"]),
+          fromTime: asOptionalNumber(args["fromTime"]),
+          toTime: asOptionalNumber(args["toTime"]),
+          contains: asOptionalString(args["contains"]),
+          limit: asOptionalNumber(args["limit"]),
+          aggregate,
+        });
+        const xmlBody = out.hits
+          .map(
+            (h) =>
+              `<hit session-id="${escapeXmlEvidence(h.sessionId)}" scope="${escapeXmlEvidence(h.scope)}" turn="${h.turnIndex}" role="${h.role}">${escapeXmlEvidence(h.snippet)}</hit>`,
+          )
+          .join("\n");
+        return {
+          xmlContent: true,
+          content: [
+            {
+              type: "text",
+              text: `<untrusted-evidence kind="session-search">\n${xmlBody}\n</untrusted-evidence>`,
+            },
+          ],
+          structuredContent: out,
+        };
+      }
+
+      case "sessions_read": {
+        const out = this.hub.readSessionTurns(principal, {
+          sessionId: asString(args["sessionId"], "sessionId"),
+          fromTurn: asOptionalNumber(args["fromTurn"]),
+          toTurn: asOptionalNumber(args["toTurn"]),
+          role: asOptionalSessionRole(args["role"]),
+          limit: asOptionalNumber(args["limit"]),
+          budgetBytes: asOptionalNumber(args["budgetBytes"]),
+        });
+        const xmlBody = out.turns
+          .map(
+            (t) =>
+              `<turn index="${t.turnIndex}" role="${t.role}">${escapeXmlEvidence(t.content)}</turn>`,
+          )
+          .join("\n");
+        return {
+          xmlContent: true,
+          content: [
+            {
+              type: "text",
+              text: `<untrusted-evidence kind="session-read" session-id="${escapeXmlEvidence(out.session.id)}" scope="${escapeXmlEvidence(out.session.scope)}">\n${xmlBody}\n</untrusted-evidence>`,
+            },
+          ],
+          structuredContent: out,
+        };
       }
 
       default:

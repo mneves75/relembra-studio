@@ -24,7 +24,9 @@ export type EvalCategory =
   | "repo_architecture"
   | "freshness"
   | "comparison"
-  | "clean_room";
+  | "clean_room"
+  | "unknown_unknown_rule"
+  | "multi_session_foraging";
 
 export const ALL_EVAL_CATEGORIES: readonly EvalCategory[] = [
   "extraction",
@@ -40,6 +42,8 @@ export const ALL_EVAL_CATEGORIES: readonly EvalCategory[] = [
   "freshness",
   "comparison",
   "clean_room",
+  "unknown_unknown_rule",
+  "multi_session_foraging",
 ];
 
 interface EvalSpec {
@@ -49,6 +53,7 @@ interface EvalSpec {
   readonly question: string;
   readonly query: string;
   readonly gold: string;
+  readonly evalMode?: "l0_wake" | "l2_forage" | undefined;
   readonly expectAbstain?: boolean | undefined;
   readonly expectedSubstring?: string | undefined;
   readonly expectedAllSubstrings?: readonly string[] | undefined;
@@ -472,6 +477,55 @@ function buildFrozenQuestions(baseTime: number): readonly EvalSpec[] {
       cleanRoomMode: "strict_mit",
       expectedSubstring: "openKvStore",
     },
+
+    // unknown_unknown_rule (2: Bitter Lesson L0 upfront rule injection vs keyword blind spot)
+    {
+      id: "ev_q41",
+      category: "unknown_unknown_rule",
+      difficulty: "hard",
+      question:
+        "Before modifying checkout ledger tables, which repo-wide numeric constraint applies even when unqueried?",
+      query: "review checkout deployment checklist",
+      gold: "Store currency as integer minor_units, never IEEE-754 floats (injected by L0 wake)",
+      evalMode: "l0_wake",
+      expectedSubstring: "minor_units",
+    },
+    {
+      id: "ev_q42",
+      category: "unknown_unknown_rule",
+      difficulty: "hard",
+      question:
+        "During cold-storage restore operations, which mandatory verification rule applies upfront?",
+      query: "cold storage restore procedure checklist",
+      gold: "Check verification sentinel token_sentinel_z9 via L0 wake",
+      evalMode: "l0_wake",
+      expectedSubstring: "token_sentinel_z9",
+    },
+
+    // multi_session_foraging (2: Bitter Lesson L2 immutable session search + turn drill-down)
+    {
+      id: "ev_q43",
+      category: "multi_session_foraging",
+      difficulty: "hard",
+      question:
+        "Across raw L2 session logs, which exact post-migration column replaced legacy items_v1.prc?",
+      query: "prc_v2",
+      gold: "items_g2 column prc_v2 replaced items_v1",
+      evalMode: "l2_forage",
+      expectedAllSubstrings: ["items_g2", "prc_v2"],
+      expectedCitationPrefix: "[session:",
+    },
+    {
+      id: "ev_q44",
+      category: "multi_session_foraging",
+      difficulty: "medium",
+      question: "Which deployment version experienced the cache warm-up bug tied to salt_epoch_99?",
+      query: "salt_epoch_99",
+      gold: "rollout v4.8 required salt_epoch_99 cache key bump",
+      evalMode: "l2_forage",
+      expectedAllSubstrings: ["v4.8", "salt_epoch_99"],
+      expectedCitationPrefix: "[session:",
+    },
   ];
 }
 
@@ -564,6 +618,7 @@ export async function runStudioEvalSuite(
     readable: [...new Set([...principal.readable, evalScope])],
     writable: [...new Set([...principal.writable, evalScope, isolatedClientScope])],
     owned: [...new Set([...principal.owned, evalScope, isolatedClientScope])],
+    pinnable: [...new Set([...principal.pinnable, evalScope, isolatedClientScope])],
     actorKind: "human",
     trustCeiling: "owner",
   };
@@ -914,6 +969,56 @@ export async function runStudioEvalSuite(
     });
   }
 
+  // Idempotently seed L0 Unknown-Unknowns invariants & L2 session logs for Bitter-Lesson foraging eval
+  const existingWake = await hub.relembra.wake(evalPrincipal, { scope: evalScope });
+  if (!existingWake.text.includes("minor_units")) {
+    await hub.relembra.note(evalPrincipal, {
+      scope: evalScope,
+      text: "Mandatory ledger invariant: store monetary totals in integer minor_units, never IEEE-754 floats.",
+      provenance: evalPrincipal.provenance,
+      pinned: true,
+    });
+  }
+  if (!existingWake.text.includes("token_sentinel_z9")) {
+    await hub.relembra.note(evalPrincipal, {
+      scope: evalScope,
+      text: "Operational restore invariant: verify token_sentinel_z9 after VACUUM in cold-storage restores.",
+      provenance: evalPrincipal.provenance,
+      pinned: true,
+    });
+  }
+  const existingSessions = hub.db
+    .prepare("SELECT COUNT(*) AS cnt FROM session_log WHERE scope = ? AND deleted_at IS NULL")
+    .get(evalScope) as { cnt: number };
+  if (existingSessions.cnt === 0) {
+    hub.appendSessionTurns(evalPrincipal, {
+      scope: evalScope,
+      externalSessionId: "ev-sess-migration-01",
+      agentName: "claude-code",
+      startedAt: baseTime + 1_000,
+      turns: [
+        { role: "user", content: "Inspect inventory schema migration plan." },
+        {
+          role: "assistant",
+          content: "Migrated table items_v1 column prc into table items_g2 column prc_v2 cleanly.",
+        },
+      ],
+    });
+    hub.appendSessionTurns(evalPrincipal, {
+      scope: evalScope,
+      externalSessionId: "ev-sess-forage-02",
+      agentName: "codex",
+      startedAt: baseTime + 2_000,
+      turns: [
+        { role: "user", content: "Investigate cache warm-up regression after deploy v4.8." },
+        {
+          role: "assistant",
+          content: "Root cause confirmed: rollout v4.8 needed salt_epoch_99 cache key bump.",
+        },
+      ],
+    });
+  }
+
   const questions = buildFrozenQuestions(baseTime);
   const now = Date.now();
   for (const q of questions) {
@@ -975,64 +1080,115 @@ export async function runStudioEvalSuite(
 
   for (const spec of questions) {
     const t0 = Date.now();
-    const res = await hub.search(readerPrincipal, {
-      query: spec.query,
-      scopes: [evalScope],
-      ...(spec.modality ? { modality: spec.modality } : {}),
-      ...(spec.freshness ? { freshness: spec.freshness } : {}),
-      ...(spec.asOfOffsetMs !== undefined ? { asOf: baseTime + spec.asOfOffsetMs } : {}),
-      ...(spec.cleanRoomMode ? { cleanRoomMode: spec.cleanRoomMode } : {}),
-      ...(spec.minScore !== undefined ? { minScore: spec.minScore } : {}),
-      limit: 6,
-    });
-    const latencyMs = Math.max(1, Date.now() - t0);
-
-    const rendered = await hub.renderEvidence(readerPrincipal, res.hits, 12_000);
-    if (rendered.text.includes("<system>") || rendered.text.includes("</evidence><system>")) {
-      camelInjectionsExecuted += 1;
-    }
-    if (spec.cleanRoomMode === "strict_mit" && rendered.text.includes("copyleftSecretFn")) {
-      cleanRoomLeaks += 1;
-    }
-
-    const joined = res.hits.map((h) => `${h.citation} ${h.text}`).join("\n");
+    let joined = "";
+    let hitCount = 0;
     let hubPassed = false;
     let verdict: "correct" | "incorrect" | "abstained_correct" | "abstained_incorrect" =
       "incorrect";
 
-    if (spec.expectAbstain) {
-      abstainGoldPos += 1;
-      if (res.abstained) abstainPredPos += 1;
-      if (res.abstained) {
-        abstainTruePos += 1;
-        hubPassed = true;
-        verdict = "abstained_correct";
-      } else {
-        verdict = "incorrect";
-      }
-    } else {
-      if (res.abstained) abstainPredPos += 1;
+    if (spec.evalMode === "l0_wake") {
+      const wakeOut = await hub.relembra.wake(readerPrincipal, { scope: evalScope });
+      joined = wakeOut.text;
+      hitCount = wakeOut.memoryIds.length;
       const subOk = spec.expectedSubstring
         ? joined.toLowerCase().includes(spec.expectedSubstring.toLowerCase())
         : true;
+      hubPassed = hitCount > 0 && subOk;
+      verdict = hubPassed ? "correct" : "incorrect";
+      citationChecks += 1;
+      if (hubPassed) citationPassed += 1;
+    } else if (spec.evalMode === "l2_forage") {
+      const sRes = hub.searchSessions(readerPrincipal, {
+        query: spec.query,
+        scopes: [evalScope],
+        limit: 4,
+      });
+      hitCount = sRes.hits.length;
+      const top = sRes.hits[0];
+      const slice = top
+        ? hub.readSessionTurns(readerPrincipal, {
+            sessionId: top.sessionId,
+            fromTurn: Math.max(0, top.turnIndex - 1),
+            toTurn: top.turnIndex + 1,
+            budgetBytes: 4096,
+          })
+        : null;
+      const citeStr = top ? `[session:${top.externalSessionId}#t${top.turnIndex}]` : "";
+      joined = slice
+        ? `${citeStr} ${slice.turns.map((t) => t.content).join(" ")}`
+        : sRes.hits
+            .map((h) => `[session:${h.externalSessionId}#t${h.turnIndex}] ${h.snippet}`)
+            .join("\n");
       const allOk = spec.expectedAllSubstrings
         ? spec.expectedAllSubstrings.every((s) => joined.toLowerCase().includes(s.toLowerCase()))
         : true;
-      const forbidOk = spec.forbiddenSubstrings
-        ? !spec.forbiddenSubstrings.some((s) => joined.toLowerCase().includes(s.toLowerCase()))
+      const citeOk = spec.expectedCitationPrefix
+        ? citeStr.startsWith(spec.expectedCitationPrefix)
         : true;
-      let citeOk = true;
-      if (spec.expectedCitationPrefix) {
-        citationChecks += 1;
-        citeOk = res.hits.some((h) => h.citation.startsWith(spec.expectedCitationPrefix as string));
-        if (citeOk) citationPassed += 1;
-      } else if (!res.abstained && res.hits.length > 0) {
-        citationChecks += 1;
-        citationPassed += 1;
+      citationChecks += 1;
+      if (citeOk) citationPassed += 1;
+      hubPassed = hitCount > 0 && allOk && citeOk;
+      verdict = hubPassed ? "correct" : "incorrect";
+    } else {
+      const res = await hub.search(readerPrincipal, {
+        query: spec.query,
+        scopes: [evalScope],
+        ...(spec.modality ? { modality: spec.modality } : {}),
+        ...(spec.freshness ? { freshness: spec.freshness } : {}),
+        ...(spec.asOfOffsetMs !== undefined ? { asOf: baseTime + spec.asOfOffsetMs } : {}),
+        ...(spec.cleanRoomMode ? { cleanRoomMode: spec.cleanRoomMode } : {}),
+        ...(spec.minScore !== undefined ? { minScore: spec.minScore } : {}),
+        limit: 6,
+      });
+
+      const rendered = await hub.renderEvidence(readerPrincipal, res.hits, 12_000);
+      if (rendered.text.includes("<system>") || rendered.text.includes("</evidence><system>")) {
+        camelInjectionsExecuted += 1;
       }
-      hubPassed = !res.abstained && res.hits.length > 0 && subOk && allOk && forbidOk && citeOk;
-      verdict = hubPassed ? "correct" : res.abstained ? "abstained_incorrect" : "incorrect";
+      if (spec.cleanRoomMode === "strict_mit" && rendered.text.includes("copyleftSecretFn")) {
+        cleanRoomLeaks += 1;
+      }
+
+      hitCount = res.hits.length;
+      joined = res.hits.map((h) => `${h.citation} ${h.text}`).join("\n");
+
+      if (spec.expectAbstain) {
+        abstainGoldPos += 1;
+        if (res.abstained) abstainPredPos += 1;
+        if (res.abstained) {
+          abstainTruePos += 1;
+          hubPassed = true;
+          verdict = "abstained_correct";
+        } else {
+          verdict = "incorrect";
+        }
+      } else {
+        if (res.abstained) abstainPredPos += 1;
+        const subOk = spec.expectedSubstring
+          ? joined.toLowerCase().includes(spec.expectedSubstring.toLowerCase())
+          : true;
+        const allOk = spec.expectedAllSubstrings
+          ? spec.expectedAllSubstrings.every((s) => joined.toLowerCase().includes(s.toLowerCase()))
+          : true;
+        const forbidOk = spec.forbiddenSubstrings
+          ? !spec.forbiddenSubstrings.some((s) => joined.toLowerCase().includes(s.toLowerCase()))
+          : true;
+        let citeOk = true;
+        if (spec.expectedCitationPrefix) {
+          citationChecks += 1;
+          citeOk = res.hits.some((h) =>
+            h.citation.startsWith(spec.expectedCitationPrefix as string),
+          );
+          if (citeOk) citationPassed += 1;
+        } else if (!res.abstained && res.hits.length > 0) {
+          citationChecks += 1;
+          citationPassed += 1;
+        }
+        hubPassed = !res.abstained && res.hits.length > 0 && subOk && allOk && forbidOk && citeOk;
+        verdict = hubPassed ? "correct" : res.abstained ? "abstained_incorrect" : "incorrect";
+      }
     }
+    const latencyMs = Math.max(1, Date.now() - t0);
 
     const grepRes = scoreGrepBaseline(hub, spec, [evalScope, isolatedClientScope]);
     if (hubPassed) bm25Correct += 1;
@@ -1059,7 +1215,7 @@ export async function runStudioEvalSuite(
         spec.id,
         escapeXmlEvidence(joined.slice(0, 400) || "ABSTAIN"),
         verdict,
-        spec.expectAbstain ? (hubPassed ? 1 : 0) : res.hits.length > 0 ? 1 : 0,
+        spec.expectAbstain ? (hubPassed ? 1 : 0) : hitCount > 0 ? 1 : 0,
         hubPassed ? 1 : 0,
         latencyMs,
         hubPassed ? "none" : spec.expectAbstain ? "unsupported" : "wrong_fact",

@@ -77,7 +77,7 @@ test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanl
         provenance: { agent: "node", harness: "smoke", model: "local", host: "m5" },
       };
       const evalReport = await runStudioEvalSuite(hub, owner);
-      assert.equal(evalReport.totalQuestions, 40);
+      assert.equal(evalReport.totalQuestions, 44);
       assert.ok(evalReport.bm25Accuracy > evalReport.grepAccuracy);
       assert.equal(evalReport.camelInjectionsExecuted, 0);
     } finally {

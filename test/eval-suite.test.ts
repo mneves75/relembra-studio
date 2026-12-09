@@ -7,8 +7,8 @@ import { StudioHub } from "../src/db/hub.js";
 import { ALL_EVAL_CATEGORIES, listEvalRuns, runStudioEvalSuite } from "../src/eval/suite.js";
 import type { StudioPrincipal } from "../src/types.js";
 
-describe("Relembra Studio Step 5: 40-Question × 13-Category Eval Suite", () => {
-  test("executes 40 deterministic multi-modal questions across all 13 categories, beats grep baseline with statistical significance, and persists eval rows", async () => {
+describe("Relembra Studio Step 5: 44-Question × 15-Category Eval Suite", () => {
+  test("executes 44 deterministic multi-modal questions across all 15 categories, beats grep baseline with statistical significance, and persists eval rows", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-eval-"));
     try {
       const studioDb = openStudioDatabase({
@@ -31,12 +31,12 @@ describe("Relembra Studio Step 5: 40-Question × 13-Category Eval Suite", () => 
         };
 
         const report = await runStudioEvalSuite(hub, owner);
-        expect(report.totalQuestions).toBe(40);
+        expect(report.totalQuestions).toBe(44);
         for (const cat of ALL_EVAL_CATEGORIES) {
           expect(report.categories[cat]?.total).toBeGreaterThanOrEqual(2);
         }
         expect(report.bm25Accuracy).toBeGreaterThan(report.grepAccuracy);
-        expect(report.bm25Correct).toBeGreaterThanOrEqual(36);
+        expect(report.bm25Correct).toBeGreaterThanOrEqual(40);
         expect(report.citationPrecision).toBeGreaterThanOrEqual(0.95);
         expect(report.abstentionF1).toBeGreaterThanOrEqual(0.9);
         expect(report.camelInjectionsExecuted).toBe(0);
@@ -49,7 +49,7 @@ describe("Relembra Studio Step 5: 40-Question × 13-Category Eval Suite", () => 
         const resultCount = studioDb.db
           .prepare("SELECT COUNT(*) AS cnt FROM eval_result WHERE run_id = ?")
           .get(report.runId) as { cnt: number };
-        expect(resultCount.cnt).toBe(40);
+        expect(resultCount.cnt).toBe(44);
       } finally {
         await studioDb.close();
       }

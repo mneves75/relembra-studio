@@ -262,6 +262,114 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     },
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "kb_describe",
+    title: "High-scent KB and session overview across scopes",
+    description:
+      "Inspect per-scope artifact/span/dossier counts, session log counts, oldest/newest turn timestamps, and Layer-0 memory counts without reading payloads.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scopes: { type: "array", items: { type: "string" } },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "sessions_append",
+    title: "Append turns to immutable Layer-2 session log",
+    description:
+      "Idempotently append raw conversation turns to Layer 2 with zero curation friction, automatic secret scrubbing, and scope ACL enforcement.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        externalSessionId: { type: "string" },
+        agentName: { type: "string" },
+        startedAt: { type: "number" },
+        endedAt: { type: "number" },
+        turns: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              turnIndex: { type: "integer" },
+              role: { type: "string", enum: ["user", "assistant", "tool", "system"] },
+              content: { type: "string" },
+              createdAt: { type: "number" },
+            },
+            required: ["role", "content"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["scope", "externalSessionId", "turns"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "sessions_list",
+    title: "List Layer-2 session logs by scope and time",
+    description:
+      "Forage compact Layer-2 session metadata (id, agent, time range, turnCount, preview) with optional time/scope filters and pagination.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scopes: { type: "array", items: { type: "string" } },
+        fromTime: { type: "number" },
+        toTime: { type: "number" },
+        limit: { type: "integer" },
+        offset: { type: "integer" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "sessions_search",
+    title: "Full-text BM25 search and aggregation over Layer-2 session turns",
+    description:
+      "Forage across immutable session logs using FTS5 BM25, optional role/time/sessionId/substring filters, and count_by_role or count_by_session aggregation, CaMeL-escaped.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        scopes: { type: "array", items: { type: "string" } },
+        sessionIds: { type: "array", items: { type: "string" } },
+        role: { type: "string", enum: ["user", "assistant", "tool", "system"] },
+        fromTime: { type: "number" },
+        toTime: { type: "number" },
+        contains: { type: "string" },
+        limit: { type: "integer" },
+        aggregate: { type: "string", enum: ["none", "count_by_role", "count_by_session"] },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "sessions_read",
+    title: "Read bounded turns from a Layer-2 session log",
+    description:
+      "Read a turn range or byte-budgeted slice of an immutable Layer-2 session, wrapped in untrusted CaMeL XML delimiters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        fromTurn: { type: "integer" },
+        toTurn: { type: "integer" },
+        role: { type: "string", enum: ["user", "assistant", "tool", "system"] },
+        limit: { type: "integer" },
+        budgetBytes: { type: "integer" },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
 ];
 
 export const STUDIO_TOOL_MANIFEST: readonly (McpToolDefinition | StudioToolSchema)[] = [

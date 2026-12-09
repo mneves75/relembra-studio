@@ -11,6 +11,7 @@ import {
   OpConflictError,
   type Relembra,
   ScopeDeniedError,
+  sliceUtf8,
   systemClock,
   type Trust,
 } from "relembra";
@@ -22,31 +23,39 @@ import {
 } from "../security/policy.js";
 import { scanAndRedactSecrets } from "../security/secrets.js";
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js";
-import type {
-  Artifact,
-  AttachmentTicketRecord,
-  AuditReadEntry,
-  CaptureEvent,
-  CemeteryStat,
-  CleanRoomMode,
-  CleanRoomTier,
-  ComparisonCellInput,
-  ComparisonMatrixRecord,
-  DossierClaimInput,
-  DossierRecord,
-  Embedder,
-  FreshnessStatus,
-  IngestJob,
-  ItemKind,
-  Modality,
-  PurgePlan,
-  PurgeReceipt,
-  ScopePolicy,
-  SearchResult,
-  SetScopePolicyInput,
-  SnapshotFormat,
-  SpanHit,
-  StudioPrincipal,
+import {
+  type Artifact,
+  type AttachmentTicketRecord,
+  type AuditReadEntry,
+  type CaptureEvent,
+  type CemeteryStat,
+  type CleanRoomMode,
+  type CleanRoomTier,
+  type ComparisonCellInput,
+  type ComparisonMatrixRecord,
+  type DescribeResult,
+  type DossierClaimInput,
+  type DossierRecord,
+  type FreshnessStatus,
+  type IngestJob,
+  type ItemKind,
+  type Modality,
+  type PurgePlan,
+  type PurgeReceipt,
+  type ScopeDescribeSummary,
+  type ScopePolicy,
+  type SearchResult,
+  SemanticUnavailableError,
+  type SessionLogSummary,
+  type SessionRole,
+  type SessionSearchHit,
+  type SessionSearchResult,
+  type SessionTurnInput,
+  type SessionTurnRecord,
+  type SetScopePolicyInput,
+  type SnapshotFormat,
+  type SpanHit,
+  type StudioPrincipal,
 } from "../types.js";
 import { type BuiltSpan, chunkStructuredMarkdown, formatMmSs, sha256Hex } from "./chunker.js";
 import {
@@ -60,7 +69,6 @@ import {
 const TRUST_RANK: Readonly<Record<Trust, number>> = { untrusted: 0, agent: 1, owner: 2 };
 const K1 = 1.2;
 const B = 0.75;
-const RRF_K = 60;
 
 export function assertValidWhySaved(raw: string): string {
   if (typeof raw !== "string" || !raw.isWellFormed()) {
@@ -163,25 +171,7 @@ export interface ProposedFactRow {
 export interface StudioHubOptions {
   readonly studioDb: StudioDatabase;
   readonly clock?: Clock | undefined;
-  readonly embedder?: Embedder | undefined;
   readonly defaultEgressFilter?: EgressFilter | undefined;
-}
-
-function quantizeInt8(vec: Int8Array, other: Int8Array): number {
-  const len = Math.min(vec.length, other.length);
-  if (len === 0) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < len; i++) {
-    const a = vec[i] ?? 0;
-    const b = other[i] ?? 0;
-    dot += a * b;
-    na += a * a;
-    nb += b * b;
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom === 0 ? 0 : dot / denom;
 }
 
 export function buildSpanCitation(row: {
@@ -217,14 +207,12 @@ export class StudioHub {
   readonly relembra: Relembra<StudioPrincipal>;
   private readonly studioDb: StudioDatabase;
   private readonly clock: Clock;
-  private readonly embedder: Embedder | undefined;
   private readonly defaultEgress: EgressFilter;
 
   constructor(options: StudioHubOptions) {
     this.studioDb = options.studioDb;
     this.db = options.studioDb.db;
     this.clock = options.clock ?? systemClock;
-    this.embedder = options.embedder;
     this.defaultEgress = options.defaultEgressFilter ?? identityEgress;
     this.relembra = createRelembra<StudioPrincipal>({
       store: options.studioDb.relembraStore,
@@ -1012,8 +1000,8 @@ export class StudioHub {
       ...(input.cleanRoomMode === undefined ? [] : [input.cleanRoomMode]),
     ]);
 
-    if (input.mode === "semantic" && !this.embedder) {
-      throw new Error("semantic_unavailable: no local Embedder is configured");
+    if (input.mode === "semantic") {
+      throw new SemanticUnavailableError("semantic_unavailable: no local Embedder is configured");
     }
 
     const queryTokens = tokenizeSearchQuery(input.query);
@@ -1204,61 +1192,10 @@ export class StudioHub {
       d.bm25 = s;
     }
 
-    // Optional quantized int8 semantic similarity + RRF fusion
-    const semanticScores = new Map<string, number>();
-    if ((input.mode === "semantic" || input.mode === "hybrid") && this.embedder) {
-      const [qVec] = await this.embedder.embed([input.query]);
-      if (qVec) {
-        const spanIds = docs.map((d) => d.row["span_id"] as string);
-        const vecRows = this.db
-          .prepare(
-            `SELECT span_id, vector_blob FROM span_embedding
-             WHERE model_id = ? AND span_id IN (${spanIds.map(() => "?").join(", ")})`,
-          )
-          .all(this.embedder.modelId, ...spanIds) as { span_id: string; vector_blob: Uint8Array }[];
-        for (const vr of vecRows) {
-          const vec = new Int8Array(
-            vr.vector_blob.buffer,
-            vr.vector_blob.byteOffset,
-            vr.vector_blob.byteLength,
-          );
-          semanticScores.set(vr.span_id, quantizeInt8(qVec, vec));
-        }
-      }
-    }
-
-    const lexPositive = docs.filter((d) => d.bm25 > 0).sort((a, b) => b.bm25 - a.bm25);
-    const lexRank = new Map<string, number>();
-    for (const [idx, d] of lexPositive.entries()) {
-      lexRank.set(d.row["span_id"] as string, idx + 1);
-    }
-
-    const semPositive =
-      semanticScores.size > 0
-        ? [...docs]
-            .filter((d) => (semanticScores.get(d.row["span_id"] as string) ?? 0) > 0)
-            .sort(
-              (a, b) =>
-                (semanticScores.get(b.row["span_id"] as string) ?? 0) -
-                (semanticScores.get(a.row["span_id"] as string) ?? 0),
-            )
-        : [];
-    const semRank = new Map<string, number>();
-    for (const [idx, d] of semPositive.entries()) {
-      semRank.set(d.row["span_id"] as string, idx + 1);
-    }
-
     const scoredHits: SpanHit[] = docs
       .map((d) => {
         const spanId = d.row["span_id"] as string;
-        const lr = lexRank.get(spanId);
-        const sr = semRank.get(spanId);
-        const score =
-          input.mode === "semantic"
-            ? (semanticScores.get(spanId) ?? 0)
-            : sr !== undefined && lr !== undefined
-              ? 1 / (RRF_K + lr) + 1 / (RRF_K + sr)
-              : d.bm25;
+        const score = d.bm25;
 
         return {
           spanId,
@@ -1959,26 +1896,16 @@ export class StudioHub {
     }
     const now = this.clock.now();
     return this.runImmediate(() => {
-      const subjName = (input.subjectName ?? "knowledge-fact").trim();
-      let ent = this.db
-        .prepare("SELECT id FROM entity WHERE scope = ? AND kind = 'topic' AND name = ?")
-        .get(input.scope, subjName) as { id: string } | undefined;
-      if (!ent) {
-        const entId = `ent_${randomUUID()}`;
-        this.db
-          .prepare("INSERT INTO entity(id, scope, kind, name) VALUES (?, ?, 'topic', ?)")
-          .run(entId, input.scope, subjName);
-        ent = { id: entId };
-      }
+      const subjName = (input.subjectName ?? "knowledge-fact").trim() || "knowledge-fact";
       const factId = `fct_${randomUUID()}`;
       this.db
         .prepare(
           `INSERT INTO fact(
-             id, scope, subject_entity_id, predicate, object_text, asserted_at, ingested_at,
+             id, scope, subject_name, predicate, object_text, asserted_at, ingested_at,
              confidence, status, source_item_id, source_span_id, created_at
            ) VALUES (?, ?, ?, 'curated_fact', ?, ?, ?, 0.9, 'proposed', ?, ?, ?)`,
         )
-        .run(factId, input.scope, ent.id, trimmed, now, now, input.itemId, input.spanId, now);
+        .run(factId, input.scope, subjName, trimmed, now, now, input.itemId, input.spanId, now);
 
       this.db
         .prepare(
@@ -2014,11 +1941,9 @@ export class StudioHub {
     const ph = allowed.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT f.*, e.name AS subject_name
-         FROM fact f
-         JOIN entity e ON e.id = f.subject_entity_id
-         WHERE f.scope IN (${ph}) AND f.status IN ('proposed', 'accepted', 'rejected')
-         ORDER BY f.created_at DESC LIMIT 100`,
+        `SELECT * FROM fact
+         WHERE scope IN (${ph}) AND status IN ('proposed', 'accepted', 'rejected')
+         ORDER BY created_at DESC LIMIT 100`,
       )
       .all(...allowed) as Record<string, unknown>[];
     return rows.map((r) => ({
@@ -2539,5 +2464,517 @@ export class StudioHub {
       purgedItemId: r["purged_item_id"] as string,
       recordedAt: r["recorded_at"] as number,
     }));
+  }
+
+  // ---------------------------------------------------------------- Bitter Lesson L2 & Foraging
+
+  async describe(
+    principal: StudioPrincipal,
+    requestedScopes?: readonly string[] | undefined,
+  ): Promise<DescribeResult> {
+    const scopes = this.requireReadableScopes(principal, requestedScopes);
+    const summaries: ScopeDescribeSummary[] = [];
+    for (const scope of scopes) {
+      const art = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN freshness_status = 'fresh' THEN 1 ELSE 0 END), 0) AS fresh_cnt,
+             COALESCE(SUM(CASE WHEN freshness_status = 'stale' THEN 1 ELSE 0 END), 0) AS stale_cnt
+           FROM artifact WHERE scope = ? AND deleted_at IS NULL`,
+        )
+        .get(scope) as { total: number; fresh_cnt: number; stale_cnt: number };
+      const spn = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM span s
+           JOIN item i ON i.id = s.item_id
+           LEFT JOIN artifact a ON a.id = i.artifact_id
+           WHERE s.scope = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
+             AND (a.id IS NULL OR a.deleted_at IS NULL)`,
+        )
+        .get(scope) as { cnt: number };
+      const dos = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN status = 'fresh' THEN 1 ELSE 0 END), 0) AS fresh_cnt,
+             COALESCE(SUM(CASE WHEN status = 'stale' THEN 1 ELSE 0 END), 0) AS stale_cnt
+           FROM dossier WHERE scope = ?`,
+        )
+        .get(scope) as { total: number; fresh_cnt: number; stale_cnt: number };
+      const ses = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(turn_count), 0) AS turns
+           FROM session_log WHERE scope = ? AND deleted_at IS NULL`,
+        )
+        .get(scope) as { cnt: number; turns: number };
+      const turnRange = this.db
+        .prepare(
+          `SELECT MIN(t.created_at) AS min_at, MAX(t.created_at) AS max_at
+           FROM session_turn t
+           JOIN session_log sl ON sl.id = t.session_id
+           WHERE t.scope = ? AND sl.deleted_at IS NULL`,
+        )
+        .get(scope) as { min_at: number | null; max_at: number | null };
+      const l0List = await this.relembra.recall(principal, { scope, limit: 200 });
+      summaries.push({
+        scope,
+        artifactCount: art.total,
+        freshArtifacts: art.fresh_cnt,
+        staleArtifacts: art.stale_cnt,
+        spanCount: spn.cnt,
+        dossierCount: dos.total,
+        freshDossiers: dos.fresh_cnt,
+        staleDossiers: dos.stale_cnt,
+        sessionCount: ses.cnt,
+        turnCount: ses.turns,
+        oldestTurnAt: turnRange.min_at,
+        newestTurnAt: turnRange.max_at,
+        l0MemoryCount: l0List.length,
+      });
+    }
+    if (scopes.length > 0) {
+      this.recordAudit({
+        actor: principal.id,
+        action: "describe",
+        scope: scopes[0] as string,
+        resultCount: summaries.length,
+      });
+    }
+    return { scopes: summaries, generatedAt: this.clock.now() };
+  }
+
+  appendSessionTurns(
+    principal: StudioPrincipal,
+    input: {
+      readonly scope: string;
+      readonly externalSessionId: string;
+      readonly agentName?: string | undefined;
+      readonly startedAt?: number | undefined;
+      readonly endedAt?: number | undefined;
+      readonly turns: readonly SessionTurnInput[];
+    },
+  ): {
+    readonly sessionId: string;
+    readonly scope: string;
+    readonly appended: number;
+    readonly secretsBlocked: number;
+    readonly turnCount: number;
+  } {
+    this.requireWritableScope(principal, input.scope);
+    const extId = input.externalSessionId.trim();
+    if (extId === "") throw new RangeError("externalSessionId must not be blank");
+    const now = this.clock.now();
+    const startedAt = input.startedAt ?? now;
+    let secretsBlocked = 0;
+
+    const cleanedTurns = input.turns.map((t, i) => {
+      const res = scanAndRedactSecrets(t.content);
+      secretsBlocked += res.findingsCount;
+      return {
+        turnIndex: t.turnIndex ?? i,
+        role: t.role,
+        content: res.redactedText,
+        createdAt: t.createdAt ?? now,
+      };
+    });
+
+    const out = this.runImmediate(() => {
+      const existing = this.db
+        .prepare(
+          "SELECT id, turn_count, preview FROM session_log WHERE scope = ? AND external_session_id = ?",
+        )
+        .get(input.scope, extId) as { id: string; turn_count: number; preview: string } | undefined;
+      const sessionId = existing ? existing.id : `ses_${randomUUID()}`;
+      if (!existing) {
+        const first = cleanedTurns[0];
+        const preview = first
+          ? sliceUtf8(`${first.role}: ${first.content.replace(/\s+/g, " ").trim()}`, {
+              offsetBytes: 0,
+              maxBytes: 180,
+            }).text
+          : "";
+        this.db
+          .prepare(
+            `INSERT INTO session_log(id, scope, external_session_id, agent_name, started_at, ended_at, turn_count, preview)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+          )
+          .run(
+            sessionId,
+            input.scope,
+            extId,
+            input.agentName ?? principal.provenance.agent,
+            startedAt,
+            input.endedAt ?? null,
+            preview,
+          );
+      }
+
+      const insertTurn = this.db.prepare(
+        `INSERT OR IGNORE INTO session_turn(session_id, scope, turn_index, role, content, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      let appended = 0;
+      for (const turn of cleanedTurns) {
+        const info = insertTurn.run(
+          sessionId,
+          input.scope,
+          turn.turnIndex,
+          turn.role,
+          turn.content,
+          turn.createdAt,
+        );
+        appended += Number(info.changes);
+      }
+
+      const cntRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM session_turn WHERE session_id = ?")
+        .get(sessionId) as { cnt: number };
+      const previewRow = this.db
+        .prepare(
+          "SELECT role, content FROM session_turn WHERE session_id = ? ORDER BY turn_index ASC LIMIT 1",
+        )
+        .get(sessionId) as { role: string; content: string } | undefined;
+      const nextPreview = previewRow
+        ? sliceUtf8(`${previewRow.role}: ${previewRow.content.replace(/\s+/g, " ").trim()}`, {
+            offsetBytes: 0,
+            maxBytes: 180,
+          }).text
+        : (existing?.preview ?? "");
+
+      this.db
+        .prepare(
+          `UPDATE session_log
+           SET turn_count = ?, preview = ?, ended_at = COALESCE(?, ended_at)
+           WHERE id = ?`,
+        )
+        .run(cntRow.cnt, nextPreview, input.endedAt ?? null, sessionId);
+
+      return {
+        sessionId,
+        scope: input.scope,
+        appended,
+        secretsBlocked,
+        turnCount: cntRow.cnt,
+      };
+    });
+
+    this.recordAudit({
+      actor: principal.id,
+      action: "session_append",
+      scope: input.scope,
+      resultCount: out.appended,
+      detail: `${extId} (secrets=${secretsBlocked})`,
+    });
+    return out;
+  }
+
+  listSessions(
+    principal: StudioPrincipal,
+    options?: {
+      readonly scopes?: readonly string[] | undefined;
+      readonly fromTime?: number | undefined;
+      readonly toTime?: number | undefined;
+      readonly limit?: number | undefined;
+      readonly offset?: number | undefined;
+    },
+  ): { readonly sessions: readonly SessionLogSummary[]; readonly nextOffset: number | null } {
+    const scopes = this.requireReadableScopes(principal, options?.scopes);
+    if (scopes.length === 0) return { sessions: [], nextOffset: null };
+    const limit = Math.min(Math.max(1, options?.limit ?? 50), 100);
+    const offset = Math.max(0, options?.offset ?? 0);
+    const ph = scopes.map(() => "?").join(", ");
+    const where = [`scope IN (${ph})`, "deleted_at IS NULL"];
+    const params: (string | number)[] = [...scopes];
+    if (options?.fromTime !== undefined) {
+      where.push("started_at >= ?");
+      params.push(options.fromTime);
+    }
+    if (options?.toTime !== undefined) {
+      where.push("started_at <= ?");
+      params.push(options.toTime);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM session_log WHERE ${where.join(" AND ")} ORDER BY started_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit + 1, offset) as Record<string, unknown>[];
+    const more = rows.length > limit;
+    const sliced = rows.slice(0, limit);
+    return {
+      sessions: sliced.map((r) => ({
+        id: r["id"] as string,
+        scope: r["scope"] as string,
+        externalSessionId: r["external_session_id"] as string,
+        agentName: (r["agent_name"] as string | null) ?? null,
+        startedAt: r["started_at"] as number,
+        endedAt: (r["ended_at"] as number | null) ?? null,
+        turnCount: r["turn_count"] as number,
+        preview: r["preview"] as string,
+      })),
+      nextOffset: more ? offset + sliced.length : null,
+    };
+  }
+
+  searchSessions(
+    principal: StudioPrincipal,
+    input: {
+      readonly query: string;
+      readonly scopes?: readonly string[] | undefined;
+      readonly sessionIds?: readonly string[] | undefined;
+      readonly role?: SessionRole | undefined;
+      readonly fromTime?: number | undefined;
+      readonly toTime?: number | undefined;
+      readonly contains?: string | undefined;
+      readonly limit?: number | undefined;
+      readonly aggregate?: "none" | "count_by_role" | "count_by_session" | undefined;
+    },
+  ): SessionSearchResult {
+    const scopes = this.requireReadableScopes(principal, input.scopes);
+    const ftsQuery = buildSafeFtsQuery(input.query, "or");
+    if (scopes.length === 0 || ftsQuery === "") {
+      return { query: input.query, scopes, hits: [], more: false };
+    }
+
+    const limit = Math.min(Math.max(1, input.limit ?? 25), 100);
+    const phScopes = scopes.map(() => "?").join(", ");
+    const where: string[] = [
+      "session_turn_fts MATCH ?",
+      `t.scope IN (${phScopes})`,
+      "sl.deleted_at IS NULL",
+    ];
+    const params: (string | number)[] = [ftsQuery, ...scopes];
+
+    if (input.sessionIds && input.sessionIds.length > 0) {
+      where.push(`t.session_id IN (${input.sessionIds.map(() => "?").join(", ")})`);
+      params.push(...input.sessionIds);
+    }
+    if (input.role) {
+      where.push("t.role = ?");
+      params.push(input.role);
+    }
+    if (input.fromTime !== undefined) {
+      where.push("t.created_at >= ?");
+      params.push(input.fromTime);
+    }
+    if (input.toTime !== undefined) {
+      where.push("t.created_at <= ?");
+      params.push(input.toTime);
+    }
+    if (input.contains && input.contains.trim() !== "") {
+      where.push("instr(lower(t.content), lower(?)) > 0");
+      params.push(input.contains.trim());
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           t.session_id,
+           sl.external_session_id,
+           t.scope,
+           sl.agent_name,
+           t.turn_index,
+           t.role,
+           snippet(session_turn_fts, 0, '[', ']', '...', 32) AS snippet,
+           bm25(session_turn_fts) AS score,
+           t.created_at
+         FROM session_turn_fts
+         JOIN session_turn t ON t.seq = session_turn_fts.rowid
+         JOIN session_log sl ON sl.id = t.session_id
+         WHERE ${where.join(" AND ")}
+         ORDER BY score ASC, t.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit + 1) as Record<string, unknown>[];
+
+    const more = rows.length > limit;
+    const hits: SessionSearchHit[] = rows.slice(0, limit).map((r) => ({
+      sessionId: r["session_id"] as string,
+      externalSessionId: r["external_session_id"] as string,
+      scope: r["scope"] as string,
+      agentName: (r["agent_name"] as string | null) ?? null,
+      turnIndex: r["turn_index"] as number,
+      role: r["role"] as SessionRole,
+      snippet: r["snippet"] as string,
+      score: Number.isFinite(r["score"] as number) ? (r["score"] as number) : 0,
+      createdAt: r["created_at"] as number,
+    }));
+
+    let aggregation: Record<string, number> | undefined;
+    if (input.aggregate && input.aggregate !== "none") {
+      aggregation = {};
+      const aggCol = input.aggregate === "count_by_role" ? "t.role" : "t.session_id";
+      const aggRows = this.db
+        .prepare(
+          `SELECT ${aggCol} AS grp, COUNT(*) AS cnt
+           FROM session_turn_fts
+           JOIN session_turn t ON t.seq = session_turn_fts.rowid
+           JOIN session_log sl ON sl.id = t.session_id
+           WHERE ${where.join(" AND ")}
+           GROUP BY ${aggCol}`,
+        )
+        .all(...params) as { grp: string; cnt: number }[];
+      for (const a of aggRows) {
+        aggregation[a.grp] = a.cnt;
+      }
+    }
+
+    this.recordAudit({
+      actor: principal.id,
+      action: "session_search",
+      scope: scopes[0] as string,
+      queryHash: sha256Hex(input.query),
+      resultCount: hits.length,
+    });
+
+    return {
+      query: input.query,
+      scopes,
+      hits,
+      more,
+      ...(aggregation !== undefined ? { aggregation } : {}),
+    };
+  }
+
+  readSessionTurns(
+    principal: StudioPrincipal,
+    input: {
+      readonly sessionId: string;
+      readonly fromTurn?: number | undefined;
+      readonly toTurn?: number | undefined;
+      readonly role?: SessionRole | undefined;
+      readonly limit?: number | undefined;
+      readonly budgetBytes?: number | undefined;
+    },
+  ): {
+    readonly session: SessionLogSummary;
+    readonly turns: readonly SessionTurnRecord[];
+    readonly more: boolean;
+  } {
+    const sessRow = this.db
+      .prepare(
+        "SELECT * FROM session_log WHERE (id = ? OR external_session_id = ?) AND deleted_at IS NULL",
+      )
+      .get(input.sessionId, input.sessionId) as Record<string, unknown> | undefined;
+    if (!sessRow) throw new MemoryNotFoundError();
+    const sScope = sessRow["scope"] as string;
+    if (!principal.readable.includes(sScope)) throw new ScopeDeniedError("read");
+
+    const limit = Math.min(Math.max(1, input.limit ?? 60), 200);
+    const budgetBytes = Math.min(Math.max(256, input.budgetBytes ?? 24_000), 256_000);
+    const where: string[] = ["session_id = ?"];
+    const params: (string | number)[] = [sessRow["id"] as string];
+    if (input.fromTurn !== undefined) {
+      where.push("turn_index >= ?");
+      params.push(input.fromTurn);
+    }
+    if (input.toTurn !== undefined) {
+      where.push("turn_index <= ?");
+      params.push(input.toTurn);
+    }
+    if (input.role !== undefined) {
+      where.push("role = ?");
+      params.push(input.role);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM session_turn WHERE ${where.join(" AND ")} ORDER BY turn_index ASC LIMIT ?`,
+      )
+      .all(...params, limit + 1) as Record<string, unknown>[];
+
+    let more = rows.length > limit;
+    let remaining = budgetBytes;
+    const turns: SessionTurnRecord[] = [];
+    for (const r of rows.slice(0, limit)) {
+      if (remaining < 64) {
+        more = true;
+        break;
+      }
+      const raw = r["content"] as string;
+      const sliced = sliceUtf8(raw, { offsetBytes: 0, maxBytes: remaining });
+      remaining = Math.max(0, remaining - utf8Bytes(sliced.text));
+      turns.push({
+        seq: r["seq"] as number,
+        sessionId: r["session_id"] as string,
+        scope: r["scope"] as string,
+        turnIndex: r["turn_index"] as number,
+        role: r["role"] as SessionRole,
+        content: sliced.text,
+        createdAt: r["created_at"] as number,
+        ...(sliced.truncatedAfter ? { truncated: true } : {}),
+      });
+    }
+
+    this.recordAudit({
+      actor: principal.id,
+      action: "session_read",
+      scope: sScope,
+      resultCount: turns.length,
+      detail: sessRow["external_session_id"] as string,
+    });
+
+    return {
+      session: {
+        id: sessRow["id"] as string,
+        scope: sScope,
+        externalSessionId: sessRow["external_session_id"] as string,
+        agentName: (sessRow["agent_name"] as string | null) ?? null,
+        startedAt: sessRow["started_at"] as number,
+        endedAt: (sessRow["ended_at"] as number | null) ?? null,
+        turnCount: sessRow["turn_count"] as number,
+        preview: sessRow["preview"] as string,
+      },
+      turns,
+      more,
+    };
+  }
+
+  purgeSession(
+    principal: StudioPrincipal,
+    sessionId: string,
+  ): {
+    readonly sessionId: string;
+    readonly scope: string;
+    readonly walCheckpoint: readonly [number, number, number];
+    readonly integrityOk: boolean;
+  } {
+    const sess = this.db
+      .prepare("SELECT id, scope FROM session_log WHERE id = ? OR external_session_id = ?")
+      .get(sessionId, sessionId) as { id: string; scope: string } | undefined;
+    if (!sess) throw new MemoryNotFoundError();
+    this.requireOwnedScope(principal, sess.scope);
+
+    const now = this.clock.now();
+    this.runImmediate(() => {
+      this.db.prepare("UPDATE session_log SET deleted_at = ? WHERE id = ?").run(now, sess.id);
+      this.db.prepare("DELETE FROM session_log WHERE id = ?").run(sess.id);
+      this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
+    });
+
+    const redactedCount = (
+      this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
+    ).redacted;
+    this.db
+      .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
+      .run(redactedCount);
+    this.db.exec("VACUUM");
+    this.studioDb.walCheckpointTruncate();
+    const integrity = this.studioDb.checkIntegrity();
+
+    this.recordAudit({
+      actor: principal.id,
+      action: "session_purge",
+      scope: sess.scope,
+      resultCount: 1,
+      detail: sess.id,
+    });
+    const walFinal = this.studioDb.walCheckpointTruncate();
+    return {
+      sessionId: sess.id,
+      scope: sess.scope,
+      walCheckpoint: walFinal,
+      integrityOk: integrity.dbOk && integrity.ftsOk,
+    };
   }
 }

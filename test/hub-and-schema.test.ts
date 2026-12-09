@@ -6,7 +6,7 @@ import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { openEnvelope } from "../src/security/vault.js";
-import type { Embedder, StudioPrincipal } from "../src/types.js";
+import type { StudioPrincipal } from "../src/types.js";
 
 function makePrincipal(
   id: string,
@@ -363,7 +363,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
     }
   });
 
-  test("semantic search uses plugged local Embedder + int8 vectors when configured", async () => {
+  test("honest semantic_unavailable error replaces speculative span_embedding vectors", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-embed-"));
     try {
       const studioDb = openStudioDatabase({
@@ -371,48 +371,14 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         vaultDir: join(dir, "vault"),
       });
       try {
-        const fakeEmbedder: Embedder = {
-          modelId: "tiny-int8",
-          dimensions: 4,
-          async embed(texts) {
-            return texts.map((t) =>
-              t.toLowerCase().includes("vector")
-                ? new Int8Array([100, 20, 0, 0])
-                : new Int8Array([0, 0, 100, 20]),
-            );
-          },
-        };
-        const hub = new StudioHub({ studioDb, embedder: fakeEmbedder });
+        const hub = new StudioHub({ studioDb });
         const owner = makePrincipal("m", ["research/global"], {
           actorKind: "human",
           owned: ["research/global"],
         });
-
-        hub.ingestExtractedArtifact(owner, {
-          opId: "op-vec",
-          scope: "research/global",
-          modality: "agent_note",
-          canonicalKey: "note:vec-1",
-          rawSubmittedRef: "note:vec-1",
-          whySaved: "Test semantic int8 embedding retrieval works",
-          title: "Semantic Architecture",
-          items: [{ itemKind: "agent_note", text: "Vector cosine similarity note.", spans: [] }],
-          extractorUsed: "inline_note",
-          ssrfPolicyOk: true,
-        });
-
-        const spanRow = studioDb.db.prepare("SELECT id FROM span LIMIT 1").get() as { id: string };
-        const [vec] = await fakeEmbedder.embed(["vector"]);
-        if (!vec) throw new Error("expected vector");
-        studioDb.db
-          .prepare(
-            "INSERT INTO span_embedding(span_id, scope, model_id, dim, quantization, vector_blob, created_at) VALUES (?, 'research/global', 'tiny-int8', 4, 'int8', ?, ?)",
-          )
-          .run(spanRow.id, vec, Date.now());
-
-        const res = await hub.search(owner, { query: "vector similarity", mode: "semantic" });
-        expect(res.abstained).toBe(false);
-        expect(res.hits[0]?.spanId).toBe(spanRow.id);
+        await expect(
+          hub.search(owner, { query: "vector similarity", mode: "semantic" }),
+        ).rejects.toThrow(/semantic_unavailable/);
       } finally {
         await studioDb.close();
       }

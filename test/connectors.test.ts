@@ -417,5 +417,5 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

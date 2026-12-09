@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
   value TEXT NOT NULL
 );
 
-INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3.1')
+INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3.2')
   ON CONFLICT(key) DO UPDATE SET value = excluded.value;
 
 -- Contadores monotônicos (padrão relembra/src/sqlite/migrations.ts & index.ts):
@@ -101,159 +101,6 @@ CREATE TABLE IF NOT EXISTS vault_envelope (
 
 CREATE INDEX IF NOT EXISTS vault_envelope_scope
   ON vault_envelope(scope, shredded_at);
-
-CREATE TABLE IF NOT EXISTS ingest_run (
-  id              TEXT PRIMARY KEY,
-  source          TEXT NOT NULL,
-  account_id      TEXT NOT NULL REFERENCES source_account(id),
-  scope           TEXT NOT NULL,
-  input_path      TEXT,
-  input_sha256    TEXT,
-  parser          TEXT NOT NULL,
-  parser_version  TEXT NOT NULL,
-  started_at      INTEGER NOT NULL,
-  finished_at     INTEGER,
-  cursor_before   TEXT,
-  cursor_after    TEXT,
-  committed_at    INTEGER,
-  status          TEXT NOT NULL DEFAULT 'running'
-                  CHECK (status IN ('running','ok','partial','failed')),
-  items_seen      INTEGER NOT NULL DEFAULT 0,
-  items_written   INTEGER NOT NULL DEFAULT 0,
-  items_skipped   INTEGER NOT NULL DEFAULT 0,
-  secrets_blocked INTEGER NOT NULL DEFAULT 0,
-  error           TEXT,
-  metadata_json   TEXT
-);
-
--- ---------------------------------------------------------------- conversas / documentos / repositórios
-
-CREATE TABLE IF NOT EXISTS conversation (
-  id            TEXT PRIMARY KEY,
-  scope         TEXT NOT NULL,
-  source        TEXT NOT NULL,
-  account_id    TEXT NOT NULL REFERENCES source_account(id),
-  envelope_id   TEXT REFERENCES vault_envelope(id),
-  native_id     TEXT,
-  synthetic_key TEXT,
-  title         TEXT,
-  kind          TEXT NOT NULL DEFAULT 'chat'
-                CHECK (kind IN (
-                  'chat','email_thread','channel','group','project_doc','git_repo','calendar','session',
-                  'web_article','video','pdf_paper','github_repo','agent_note_thread','dossier_topic'
-                )),
-  started_at    INTEGER,
-  ended_at      INTEGER,
-  metadata_json TEXT,
-  CHECK (native_id IS NOT NULL OR synthetic_key IS NOT NULL)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS conversation_native_unique
-  ON conversation(source, account_id, native_id)
-  WHERE native_id IS NOT NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS conversation_synthetic_unique
-  ON conversation(source, account_id, synthetic_key)
-  WHERE synthetic_key IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS conversation_scope
-  ON conversation(scope, source, ended_at);
-
--- ---------------------------------------------------------------- pessoas e identidade (firewall de escopo + anti-ciclo)
-
-CREATE TABLE IF NOT EXISTS participant (
-  id           TEXT PRIMARY KEY,
-  scope        TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  kind         TEXT NOT NULL DEFAULT 'unknown'
-               CHECK (kind IN ('human','agent','system','unknown')),
-  notes        TEXT,
-  created_at   INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS participant_scope
-  ON participant(scope, display_name);
-
-CREATE TABLE IF NOT EXISTS participant_identifier (
-  id               TEXT PRIMARY KEY,
-  participant_id   TEXT NOT NULL REFERENCES participant(id) ON DELETE CASCADE,
-  source           TEXT NOT NULL,
-  account_id       TEXT NOT NULL REFERENCES source_account(id),
-  kind             TEXT NOT NULL
-                   CHECK (kind IN ('phone','email','username','native','alias')),
-  value            TEXT NOT NULL,
-  normalized_value TEXT NOT NULL,
-  confidence       REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0 AND confidence <= 1),
-  method           TEXT NOT NULL DEFAULT 'deterministic'
-                   CHECK (method IN ('deterministic','probabilistic','manual')),
-  verified_at      INTEGER,
-  UNIQUE (source, account_id, kind, normalized_value, participant_id)
-);
-
-CREATE INDEX IF NOT EXISTS participant_identifier_lookup
-  ON participant_identifier(normalized_value, kind);
-
-CREATE TABLE IF NOT EXISTS participant_merge (
-  id                   TEXT PRIMARY KEY,
-  scope                TEXT NOT NULL,
-  from_participant_id  TEXT NOT NULL REFERENCES participant(id),
-  to_participant_id    TEXT NOT NULL REFERENCES participant(id),
-  method               TEXT NOT NULL
-                       CHECK (method IN ('deterministic','probabilistic','manual')),
-  confidence           REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
-  cross_scope_approved INTEGER NOT NULL DEFAULT 0 CHECK (cross_scope_approved IN (0,1)),
-  reviewed_by          TEXT,
-  reviewed_at          INTEGER,
-  reverted_at          INTEGER,
-  note                 TEXT,
-  CHECK (from_participant_id <> to_participant_id),
-  CHECK (method <> 'probabilistic' OR reviewed_by IS NOT NULL),
-  CHECK (cross_scope_approved = 0 OR reviewed_by IS NOT NULL)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS participant_merge_active_from
-  ON participant_merge(from_participant_id)
-  WHERE reverted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS participant_merge_to
-  ON participant_merge(to_participant_id, reverted_at);
-
-CREATE TRIGGER IF NOT EXISTS participant_merge_guard_insert
-BEFORE INSERT ON participant_merge
-WHEN NEW.reverted_at IS NULL
-BEGIN
-  SELECT RAISE(ABORT, 'cross-scope participant merge requires cross_scope_approved=1 and reviewed_by')
-  WHERE (SELECT scope FROM participant WHERE id = NEW.from_participant_id)
-     <> (SELECT scope FROM participant WHERE id = NEW.to_participant_id)
-    AND (NEW.cross_scope_approved <> 1 OR NEW.reviewed_by IS NULL);
-
-  SELECT RAISE(ABORT, 'participant merge cycle detected')
-  WHERE EXISTS (
-    SELECT 1 FROM participant_merge
-    WHERE reverted_at IS NULL
-      AND from_participant_id = NEW.to_participant_id
-      AND to_participant_id = NEW.from_participant_id
-  );
-END;
-
-CREATE TRIGGER IF NOT EXISTS participant_merge_guard_update
-BEFORE UPDATE OF from_participant_id, to_participant_id, cross_scope_approved, reviewed_by, reverted_at ON participant_merge
-WHEN NEW.reverted_at IS NULL
-BEGIN
-  SELECT RAISE(ABORT, 'cross-scope participant merge requires cross_scope_approved=1 and reviewed_by')
-  WHERE (SELECT scope FROM participant WHERE id = NEW.from_participant_id)
-     <> (SELECT scope FROM participant WHERE id = NEW.to_participant_id)
-    AND (NEW.cross_scope_approved <> 1 OR NEW.reviewed_by IS NULL);
-
-  SELECT RAISE(ABORT, 'participant merge cycle detected')
-  WHERE EXISTS (
-    SELECT 1 FROM participant_merge
-    WHERE reverted_at IS NULL
-      AND id <> NEW.id
-      AND from_participant_id = NEW.to_participant_id
-      AND to_participant_id = NEW.from_participant_id
-  );
-END;
 
 -- ---------------------------------------------------------------- artefatos canônicos de pesquisa (Rev 3.1)
 
@@ -412,9 +259,6 @@ CREATE TABLE IF NOT EXISTS item (
                           'message','email','document','project_doc','event','note','transcript','attachment_text',
                           'web_article','video_transcript','video_keyframe','pdf_paper','github_doc','github_ast_map','github_release','agent_note'
                         )),
-  conversation_id       TEXT REFERENCES conversation(id),
-  conversation_title    TEXT,
-  author_participant_id TEXT REFERENCES participant(id),
   author_raw            TEXT,
   author_role           TEXT
                         CHECK (author_role IN ('owner','other','assistant','system','unknown')),
@@ -469,12 +313,6 @@ CREATE INDEX IF NOT EXISTS item_scope_timeline
 CREATE INDEX IF NOT EXISTS item_scope_ingested
   ON item(scope, deleted_at, ingested_at);
 
-CREATE INDEX IF NOT EXISTS item_conversation_order
-  ON item(conversation_id, sent_at, source_seq, id);
-
-CREATE INDEX IF NOT EXISTS item_author_time
-  ON item(author_participant_id, sent_at);
-
 CREATE INDEX IF NOT EXISTS item_envelope
   ON item(envelope_id);
 
@@ -490,10 +328,6 @@ BEGIN
   SELECT RAISE(ABORT, 'item scope does not match artifact scope')
   WHERE NEW.artifact_id IS NOT NULL
     AND NEW.scope <> (SELECT scope FROM artifact WHERE id = NEW.artifact_id);
-
-  SELECT RAISE(ABORT, 'item scope does not match conversation scope')
-  WHERE NEW.conversation_id IS NOT NULL
-    AND NEW.scope <> (SELECT scope FROM conversation WHERE id = NEW.conversation_id);
 END;
 
 -- F4 & F8 fix: scope, artifact_id, text e text_hash de item são imutáveis após criação.
@@ -506,25 +340,6 @@ BEGIN
      OR COALESCE(NEW.text, '') <> COALESCE(OLD.text, '')
      OR NEW.text_hash <> OLD.text_hash
      OR NEW.kind <> OLD.kind;
-END;
-
-CREATE TRIGGER IF NOT EXISTS item_populate_conv_title_insert
-AFTER INSERT ON item
-WHEN NEW.conversation_id IS NOT NULL AND NEW.conversation_title IS NULL
-BEGIN
-  UPDATE item
-  SET conversation_title = (SELECT title FROM conversation WHERE id = NEW.conversation_id)
-  WHERE seq = NEW.seq
-    AND (SELECT title FROM conversation WHERE id = NEW.conversation_id) IS NOT NULL;
-END;
-
-CREATE TRIGGER IF NOT EXISTS conversation_title_sync
-AFTER UPDATE OF title ON conversation
-WHEN COALESCE(OLD.title, '') <> COALESCE(NEW.title, '')
-BEGIN
-  UPDATE item
-  SET conversation_title = NEW.title
-  WHERE conversation_id = NEW.id;
 END;
 
 -- ---------------------------------------------------------------- intenção de captura & jobs MCP assíncronos (Rev 3.1)
@@ -788,199 +603,50 @@ BEGIN
   SELECT RAISE(ABORT, 'span evidence is immutable; create a new item revision');
 END;
 
--- ---------------------------------------------------------------- embeddings opcionais (pós-gate lexical)
-
-CREATE TABLE IF NOT EXISTS span_embedding (
-  span_id      TEXT NOT NULL REFERENCES span(id) ON DELETE CASCADE,
-  scope        TEXT NOT NULL,
-  model_id     TEXT NOT NULL,
-  dim          INTEGER NOT NULL CHECK (dim > 0),
-  quantization TEXT NOT NULL CHECK (quantization IN ('float32','int8','binary')),
-  vector_blob  BLOB NOT NULL,
-  created_at   INTEGER NOT NULL,
-  PRIMARY KEY (span_id, model_id, dim, quantization)
-);
-
-CREATE INDEX IF NOT EXISTS span_embedding_scope_model
-  ON span_embedding(scope, model_id, dim, quantization);
-
--- F5 fix: impede cross-scope em span_embedding
-CREATE TRIGGER IF NOT EXISTS span_embedding_scope_guard_insert
-BEFORE INSERT ON span_embedding
-WHEN NEW.scope <> (SELECT scope FROM span WHERE id = NEW.span_id)
-BEGIN
-  SELECT RAISE(ABORT, 'span_embedding scope does not match span scope');
-END;
-
-CREATE TRIGGER IF NOT EXISTS span_embedding_scope_guard_update
-BEFORE UPDATE OF scope, span_id ON span_embedding
-WHEN NEW.scope <> (SELECT scope FROM span WHERE id = NEW.span_id)
-BEGIN
-  SELECT RAISE(ABORT, 'span_embedding scope does not match span scope');
-END;
-
--- ---------------------------------------------------------------- entidades e grafo (opcional; pós-gate híbrido)
-
-CREATE TABLE IF NOT EXISTS entity (
-  id            TEXT PRIMARY KEY,
-  scope         TEXT NOT NULL,
-  kind          TEXT NOT NULL
-                CHECK (kind IN ('person','organization','project','place','commitment','event','topic','other')),
-  name          TEXT NOT NULL,
-  canonical     INTEGER NOT NULL DEFAULT 1 CHECK (canonical IN (0,1)),
-  confidence    REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0 AND confidence <= 1),
-  metadata_json TEXT
-);
-
-CREATE INDEX IF NOT EXISTS entity_scope_kind
-  ON entity(scope, kind, name);
-
-CREATE TABLE IF NOT EXISTS participant_entity_link (
-  id             TEXT PRIMARY KEY,
-  participant_id TEXT NOT NULL REFERENCES participant(id) ON DELETE CASCADE,
-  entity_id      TEXT NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
-  method         TEXT NOT NULL
-                 CHECK (method IN ('deterministic','probabilistic','manual')),
-  confidence     REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
-  scope          TEXT NOT NULL,
-  reviewed_by    TEXT,
-  reviewed_at    INTEGER,
-  reverted_at    INTEGER,
-  UNIQUE (participant_id, entity_id, scope)
-);
-
-CREATE TRIGGER IF NOT EXISTS participant_entity_link_scope_guard_insert
-BEFORE INSERT ON participant_entity_link
-BEGIN
-  SELECT RAISE(ABORT, 'participant_entity_link participant scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM participant WHERE id = NEW.participant_id);
-
-  SELECT RAISE(ABORT, 'participant_entity_link entity scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.entity_id);
-END;
-
-CREATE TRIGGER IF NOT EXISTS participant_entity_link_scope_guard_update
-BEFORE UPDATE OF scope, participant_id, entity_id ON participant_entity_link
-BEGIN
-  SELECT RAISE(ABORT, 'participant_entity_link participant scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM participant WHERE id = NEW.participant_id);
-
-  SELECT RAISE(ABORT, 'participant_entity_link entity scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.entity_id);
-END;
-
-CREATE TABLE IF NOT EXISTS entity_alias (
-  id         TEXT PRIMARY KEY,
-  entity_id  TEXT NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
-  alias      TEXT NOT NULL,
-  source     TEXT NOT NULL DEFAULT '',
-  confidence REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0 AND confidence <= 1),
-  UNIQUE (entity_id, alias, source)
-);
-
-CREATE TABLE IF NOT EXISTS entity_mention (
-  id         TEXT PRIMARY KEY,
-  scope      TEXT NOT NULL,
-  entity_id  TEXT NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
-  item_id    TEXT NOT NULL REFERENCES item(id) ON DELETE CASCADE,
-  span_id    TEXT,
-  method     TEXT NOT NULL
-             CHECK (method IN ('exact','alias','model','manual')),
-  confidence REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0 AND confidence <= 1),
-  FOREIGN KEY (item_id, span_id) REFERENCES span(item_id, id) ON DELETE CASCADE
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS entity_mention_unique
-  ON entity_mention(entity_id, item_id, COALESCE(span_id, ''), method);
-
-CREATE INDEX IF NOT EXISTS entity_mention_scope_item
-  ON entity_mention(scope, item_id);
-
--- F5 fix: entity_mention precisa ter mesmo escopo que entity e item
-CREATE TRIGGER IF NOT EXISTS entity_mention_scope_guard_insert
-BEFORE INSERT ON entity_mention
-BEGIN
-  SELECT RAISE(ABORT, 'entity_mention entity scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.entity_id);
-
-  SELECT RAISE(ABORT, 'entity_mention item scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM item WHERE id = NEW.item_id);
-END;
-
-CREATE TRIGGER IF NOT EXISTS entity_mention_scope_guard_update
-BEFORE UPDATE OF scope, entity_id, item_id ON entity_mention
-BEGIN
-  SELECT RAISE(ABORT, 'entity_mention entity scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.entity_id);
-
-  SELECT RAISE(ABORT, 'entity_mention item scope mismatch')
-  WHERE NEW.scope <> (SELECT scope FROM item WHERE id = NEW.item_id);
-END;
-
--- ---------------------------------------------------------------- fatos bitemporais (append-only, escopo e span travados)
+-- ---------------------------------------------------------------- fatos candidatos (ponte para Layer 3 relembra)
 
 CREATE TABLE IF NOT EXISTS fact (
-  id                TEXT PRIMARY KEY,
-  scope             TEXT NOT NULL,
-  subject_entity_id TEXT NOT NULL REFERENCES entity(id),
-  predicate         TEXT NOT NULL,
-  object_text       TEXT,
-  object_entity_id  TEXT REFERENCES entity(id),
-  valid_from        INTEGER,
-  valid_to          INTEGER,
-  asserted_at       INTEGER NOT NULL,
-  ingested_at       INTEGER NOT NULL,
-  supersedes_id     TEXT REFERENCES fact(id) ON DELETE SET NULL,
-  superseded_by     TEXT REFERENCES fact(id) ON DELETE SET NULL,
-  confidence        REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
-  status            TEXT NOT NULL DEFAULT 'proposed'
-                    CHECK (status IN ('proposed','accepted','rejected','superseded','contradicted')),
-  source_item_id    TEXT REFERENCES item(id) ON DELETE CASCADE,
-  source_span_id    TEXT,
-  created_at        INTEGER NOT NULL,
+  id             TEXT PRIMARY KEY,
+  scope          TEXT NOT NULL,
+  subject_name   TEXT NOT NULL DEFAULT 'knowledge-fact',
+  predicate      TEXT NOT NULL,
+  object_text    TEXT NOT NULL,
+  valid_from     INTEGER,
+  valid_to       INTEGER,
+  asserted_at    INTEGER NOT NULL,
+  ingested_at    INTEGER NOT NULL,
+  supersedes_id  TEXT REFERENCES fact(id) ON DELETE SET NULL,
+  superseded_by  TEXT REFERENCES fact(id) ON DELETE SET NULL,
+  confidence     REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+  status         TEXT NOT NULL DEFAULT 'proposed'
+                 CHECK (status IN ('proposed','accepted','rejected','superseded','contradicted')),
+  source_item_id TEXT REFERENCES item(id) ON DELETE CASCADE,
+  source_span_id TEXT,
+  created_at     INTEGER NOT NULL,
   CHECK (status <> 'accepted' OR source_item_id IS NOT NULL),
-  CHECK (object_text IS NOT NULL OR object_entity_id IS NOT NULL),
   CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_to >= valid_from),
   CHECK (supersedes_id IS NULL OR supersedes_id <> id),
   CHECK (superseded_by IS NULL OR superseded_by <> id),
   FOREIGN KEY (source_item_id, source_span_id) REFERENCES span(item_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS fact_scope_subject
-  ON fact(scope, subject_entity_id, predicate, valid_from, valid_to);
-
 CREATE INDEX IF NOT EXISTS fact_scope_status
   ON fact(scope, status, ingested_at);
 
--- F5 fix: valida escopo contra source_item_id, subject_entity_id e object_entity_id
 CREATE TRIGGER IF NOT EXISTS fact_scope_guard_insert
 BEFORE INSERT ON fact
+WHEN NEW.source_item_id IS NOT NULL
+ AND NEW.scope <> (SELECT scope FROM item WHERE id = NEW.source_item_id)
 BEGIN
-  SELECT RAISE(ABORT, 'fact scope does not match source item scope')
-  WHERE NEW.source_item_id IS NOT NULL
-    AND NEW.scope <> (SELECT scope FROM item WHERE id = NEW.source_item_id);
-
-  SELECT RAISE(ABORT, 'fact scope does not match subject_entity scope')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.subject_entity_id);
-
-  SELECT RAISE(ABORT, 'fact scope does not match object_entity scope')
-  WHERE NEW.object_entity_id IS NOT NULL
-    AND NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.object_entity_id);
+  SELECT RAISE(ABORT, 'fact scope does not match source item scope');
 END;
 
 CREATE TRIGGER IF NOT EXISTS fact_scope_guard_update
-BEFORE UPDATE OF scope, source_item_id, subject_entity_id, object_entity_id ON fact
+BEFORE UPDATE OF scope, source_item_id ON fact
+WHEN NEW.source_item_id IS NOT NULL
+ AND NEW.scope <> (SELECT scope FROM item WHERE id = NEW.source_item_id)
 BEGIN
-  SELECT RAISE(ABORT, 'fact scope does not match source item scope')
-  WHERE NEW.source_item_id IS NOT NULL
-    AND NEW.scope <> (SELECT scope FROM item WHERE id = NEW.source_item_id);
-
-  SELECT RAISE(ABORT, 'fact scope does not match subject_entity scope')
-  WHERE NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.subject_entity_id);
-
-  SELECT RAISE(ABORT, 'fact scope does not match object_entity scope')
-  WHERE NEW.object_entity_id IS NOT NULL
-    AND NEW.scope <> (SELECT scope FROM entity WHERE id = NEW.object_entity_id);
+  SELECT RAISE(ABORT, 'fact scope does not match source item scope');
 END;
 
 -- ---------------------------------------------------------------- citações e ponte unificada com o relembra
@@ -1211,13 +877,11 @@ BEGIN
     FROM dossier_claim dc
     JOIN item i ON i.id = NEW.item_id
     LEFT JOIN artifact a ON a.id = i.artifact_id
-    LEFT JOIN conversation c ON c.id = i.conversation_id
     WHERE dc.id = NEW.claim_id
       AND dc.scope = i.scope
       AND i.deleted_at IS NULL
       AND i.branch_status = 'canonical'
       AND (a.id IS NULL OR a.deleted_at IS NULL)
-      AND (c.id IS NULL OR c.kind <> 'dossier_topic')
       AND lower(i.source) NOT IN ('dossier','comparison')
   );
 END;
@@ -1231,13 +895,11 @@ BEGIN
     FROM dossier_claim dc
     JOIN item i ON i.id = NEW.item_id
     LEFT JOIN artifact a ON a.id = i.artifact_id
-    LEFT JOIN conversation c ON c.id = i.conversation_id
     WHERE dc.id = NEW.claim_id
       AND dc.scope = i.scope
       AND i.deleted_at IS NULL
       AND i.branch_status = 'canonical'
       AND (a.id IS NULL OR a.deleted_at IS NULL)
-      AND (c.id IS NULL OR c.kind <> 'dossier_topic')
       AND lower(i.source) NOT IN ('dossier','comparison')
   );
 END;
@@ -1770,7 +1432,7 @@ CREATE TABLE IF NOT EXISTS deletion_target (
   target_kind TEXT NOT NULL
               CHECK (target_kind IN (
                 'envelope','envelope_key','item','span','attachment',
-                'fts','span_fts','trigram','vector','graph','fact',
+                'fts','span_fts','session_log','fact',
                 'relembra_memory','citation','eval','wal_truncate','carrier','backup',
                 'artifact','capture_event','ingest_job','dossier','comparison','unresolved_link'
               )),
@@ -1800,7 +1462,7 @@ CREATE TABLE IF NOT EXISTS eval_question (
   category     TEXT NOT NULL
                CHECK (category IN (
                  'extraction','multi_session','temporal','update','abstention','citation','aggregation','contradiction',
-                 'video_visual','repo_architecture','freshness','comparison','clean_room'
+                 'video_visual','repo_architecture','freshness','comparison','clean_room','unknown_unknown_rule','multi_session_foraging'
                )),
   difficulty   TEXT NOT NULL DEFAULT 'medium'
                CHECK (difficulty IN ('easy','medium','hard')),
@@ -1810,18 +1472,6 @@ CREATE TABLE IF NOT EXISTS eval_question (
   notes        TEXT,
   created_at   INTEGER NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS eval_evidence (
-  id          TEXT PRIMARY KEY,
-  question_id TEXT NOT NULL REFERENCES eval_question(id) ON DELETE CASCADE,
-  item_id     TEXT REFERENCES item(id) ON DELETE CASCADE,
-  span_id     TEXT,
-  quote       TEXT NOT NULL,
-  FOREIGN KEY (item_id, span_id) REFERENCES span(item_id, id) ON DELETE CASCADE
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS eval_evidence_unique
-  ON eval_evidence(question_id, COALESCE(item_id, ''), COALESCE(span_id, ''), quote);
 
 CREATE TABLE IF NOT EXISTS eval_run (
   id                TEXT PRIMARY KEY,
@@ -1863,7 +1513,8 @@ CREATE TABLE IF NOT EXISTS audit_read (
   action       TEXT NOT NULL
                CHECK (action IN (
                  'search','ask','brief','timeline','export','mcp_call','shred',
-                 'ingest','compare','dossier_read','dossier_compile','refresh_check','license_block','ssrf_block'
+                 'ingest','compare','dossier_read','dossier_compile','refresh_check','license_block','ssrf_block',
+                 'describe','session_append','session_search','session_read','session_purge'
                )),
   scope        TEXT NOT NULL,
   query_hash   TEXT,
@@ -1962,35 +1613,6 @@ GROUP BY a.scope, a.modality;
 
 -- ---------------------------------------------------------------- FTS5 contentful com secure-delete (imune a rebuild/integrity-check(1))
 
-CREATE VIRTUAL TABLE IF NOT EXISTS item_fts USING fts5(
-  text,
-  context_header,
-  author_raw,
-  conversation_title,
-  tokenize='unicode61 remove_diacritics 2'
-);
-
-INSERT INTO item_fts(item_fts, rank) VALUES('secure-delete', 1);
-
-CREATE TRIGGER IF NOT EXISTS item_fts_ai AFTER INSERT ON item
-WHEN new.deleted_at IS NULL AND new.branch_status = 'canonical'
-BEGIN
-  INSERT INTO item_fts(rowid, text, context_header, author_raw, conversation_title)
-  VALUES (new.seq, new.text, new.context_header, new.author_raw, new.conversation_title);
-END;
-
-CREATE TRIGGER IF NOT EXISTS item_fts_ad AFTER DELETE ON item
-BEGIN
-  DELETE FROM item_fts WHERE rowid = old.seq;
-END;
-
-CREATE TRIGGER IF NOT EXISTS item_fts_au AFTER UPDATE ON item BEGIN
-  DELETE FROM item_fts WHERE rowid = old.seq;
-  INSERT INTO item_fts(rowid, text, context_header, author_raw, conversation_title)
-  SELECT new.seq, new.text, new.context_header, new.author_raw, new.conversation_title
-  WHERE new.deleted_at IS NULL AND new.branch_status = 'canonical';
-END;
-
 CREATE VIRTUAL TABLE IF NOT EXISTS span_fts USING fts5(
   text,
   context_header,
@@ -2031,27 +1653,79 @@ BEGIN
     AND new.branch_status = 'canonical';
 END;
 
-CREATE VIRTUAL TABLE IF NOT EXISTS item_trigram USING fts5(
-  text,
-  tokenize='trigram'
+-- ---------------------------------------------------------------- Bitter Lesson L2: Log Imutável de Sessões & Turnos
+
+CREATE TABLE IF NOT EXISTS session_log (
+  id                  TEXT PRIMARY KEY,
+  scope               TEXT NOT NULL,
+  external_session_id TEXT NOT NULL,
+  agent_name          TEXT,
+  started_at          INTEGER NOT NULL,
+  ended_at            INTEGER,
+  turn_count          INTEGER NOT NULL DEFAULT 0 CHECK (turn_count >= 0),
+  preview             TEXT NOT NULL DEFAULT '',
+  deleted_at          INTEGER,
+  UNIQUE (scope, external_session_id)
 );
 
-INSERT INTO item_trigram(item_trigram, rank) VALUES('secure-delete', 1);
+CREATE INDEX IF NOT EXISTS session_log_scope_time
+  ON session_log(scope, deleted_at, started_at DESC);
 
-CREATE TRIGGER IF NOT EXISTS item_trigram_ai AFTER INSERT ON item
-WHEN new.deleted_at IS NULL AND new.branch_status = 'canonical'
+CREATE TRIGGER IF NOT EXISTS session_log_scope_immutable
+BEFORE UPDATE OF scope ON session_log
+WHEN NEW.scope <> OLD.scope
 BEGIN
-  INSERT INTO item_trigram(rowid, text) VALUES (new.seq, new.text);
+  SELECT RAISE(ABORT, 'session_log scope is immutable');
 END;
 
-CREATE TRIGGER IF NOT EXISTS item_trigram_ad AFTER DELETE ON item
+CREATE TABLE IF NOT EXISTS session_turn (
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES session_log(id) ON DELETE CASCADE,
+  scope      TEXT NOT NULL,
+  turn_index INTEGER NOT NULL CHECK (turn_index >= 0),
+  role       TEXT NOT NULL CHECK (role IN ('user','assistant','tool','system')),
+  content    TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (session_id, turn_index)
+);
+
+CREATE INDEX IF NOT EXISTS session_turn_scope_session
+  ON session_turn(scope, session_id, turn_index);
+
+CREATE TRIGGER IF NOT EXISTS session_turn_scope_guard_insert
+BEFORE INSERT ON session_turn
+WHEN NEW.scope <> (SELECT scope FROM session_log WHERE id = NEW.session_id)
 BEGIN
-  DELETE FROM item_trigram WHERE rowid = old.seq;
+  SELECT RAISE(ABORT, 'session_turn scope does not match session_log scope');
 END;
 
-CREATE TRIGGER IF NOT EXISTS item_trigram_au AFTER UPDATE ON item BEGIN
-  DELETE FROM item_trigram WHERE rowid = old.seq;
-  INSERT INTO item_trigram(rowid, text)
-  SELECT new.seq, new.text
-  WHERE new.deleted_at IS NULL AND new.branch_status = 'canonical';
+CREATE TRIGGER IF NOT EXISTS session_turn_immutable_update
+BEFORE UPDATE ON session_turn
+BEGIN
+  SELECT RAISE(ABORT, 'session_turn is immutable');
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_turn_fts USING fts5(
+  content,
+  tokenize='porter unicode61'
+);
+
+INSERT INTO session_turn_fts(session_turn_fts, rank) VALUES('secure-delete', 1);
+
+CREATE TRIGGER IF NOT EXISTS session_turn_fts_ai AFTER INSERT ON session_turn
+WHEN EXISTS (SELECT 1 FROM session_log WHERE id = new.session_id AND deleted_at IS NULL)
+BEGIN
+  INSERT INTO session_turn_fts(rowid, content) VALUES (new.seq, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_turn_fts_ad AFTER DELETE ON session_turn
+BEGIN
+  DELETE FROM session_turn_fts WHERE rowid = old.seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_log_hide_fts_au
+AFTER UPDATE OF deleted_at ON session_log
+WHEN NEW.deleted_at IS NOT NULL
+BEGIN
+  DELETE FROM session_turn_fts WHERE rowid IN (SELECT seq FROM session_turn WHERE session_id = NEW.id);
 END;

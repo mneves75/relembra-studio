@@ -322,12 +322,6 @@ export interface AttachmentTicketRecord {
   readonly consumedAt: number | null;
 }
 
-export interface Embedder {
-  readonly modelId: string;
-  readonly dimensions: number;
-  embed(texts: readonly string[]): Promise<readonly Int8Array[]>;
-}
-
 export class SemanticUnavailableError extends Error {
   override readonly name = "SemanticUnavailableError";
   readonly code = "semantic_unavailable";
@@ -335,6 +329,78 @@ export class SemanticUnavailableError extends Error {
   constructor(reason = "no local Embedder is configured for semantic search") {
     super(reason);
   }
+}
+
+export type SessionRole = "user" | "assistant" | "tool" | "system";
+
+export interface SessionTurnInput {
+  readonly turnIndex?: number | undefined;
+  readonly role: SessionRole;
+  readonly content: string;
+  readonly createdAt?: number | undefined;
+}
+
+export interface SessionLogSummary {
+  readonly id: string;
+  readonly scope: string;
+  readonly externalSessionId: string;
+  readonly agentName: string | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+  readonly turnCount: number;
+  readonly preview: string;
+}
+
+export interface SessionTurnRecord {
+  readonly seq: number;
+  readonly sessionId: string;
+  readonly scope: string;
+  readonly turnIndex: number;
+  readonly role: SessionRole;
+  readonly content: string;
+  readonly createdAt: number;
+  readonly truncated?: boolean | undefined;
+}
+
+export interface SessionSearchHit {
+  readonly sessionId: string;
+  readonly externalSessionId: string;
+  readonly scope: string;
+  readonly agentName: string | null;
+  readonly turnIndex: number;
+  readonly role: SessionRole;
+  readonly snippet: string;
+  readonly score: number;
+  readonly createdAt: number;
+}
+
+export interface SessionSearchResult {
+  readonly query: string;
+  readonly scopes: readonly string[];
+  readonly hits: readonly SessionSearchHit[];
+  readonly more: boolean;
+  readonly aggregation?: Readonly<Record<string, number>> | undefined;
+}
+
+export interface ScopeDescribeSummary {
+  readonly scope: string;
+  readonly artifactCount: number;
+  readonly freshArtifacts: number;
+  readonly staleArtifacts: number;
+  readonly spanCount: number;
+  readonly dossierCount: number;
+  readonly freshDossiers: number;
+  readonly staleDossiers: number;
+  readonly sessionCount: number;
+  readonly turnCount: number;
+  readonly oldestTurnAt: number | null;
+  readonly newestTurnAt: number | null;
+  readonly l0MemoryCount: number;
+}
+
+export interface DescribeResult {
+  readonly scopes: readonly ScopeDescribeSummary[];
+  readonly generatedAt: number;
 }
 
 export interface EvalRunReport {

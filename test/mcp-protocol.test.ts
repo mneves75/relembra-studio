@@ -60,7 +60,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
           agent,
         );
         const tools = unwrapResult<{ tools: { name: string }[] }>(discResp).tools;
-        expect(tools.length).toBe(14);
+        expect(tools.length).toBe(19);
         const names = new Set(tools.map((t) => t.name));
         for (const reqTool of [
           "wake",
@@ -77,6 +77,11 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
           "kb_dossier",
           "kb_refresh",
           "kb_promote_candidate",
+          "kb_describe",
+          "sessions_append",
+          "sessions_list",
+          "sessions_search",
+          "sessions_read",
         ]) {
           expect(names.has(reqTool)).toBe(true);
         }

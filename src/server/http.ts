@@ -614,6 +614,167 @@ export async function startStudioHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/describe") {
+        const scopesParam = urlObj.searchParams.get("scopes");
+        const scopes = scopesParam
+          ? scopesParam
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const desc = await options.hub.describe(principal, scopes);
+        sendJson(res, 200, desc);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/sessions") {
+        const scopesParam = urlObj.searchParams.get("scopes");
+        const scopes = scopesParam
+          ? scopesParam
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const numParam = (k: string): number | undefined => {
+          const raw = urlObj.searchParams.get(k);
+          if (raw === null || raw.trim() === "") return undefined;
+          const n = Number(raw);
+          return Number.isFinite(n) ? n : undefined;
+        };
+        const listed = options.hub.listSessions(principal, {
+          scopes,
+          fromTime: numParam("fromTime"),
+          toTime: numParam("toTime"),
+          limit: numParam("limit"),
+          offset: numParam("offset"),
+        });
+        sendJson(res, 200, listed);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/sessions") {
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body["turns"])) {
+          throw new RangeError("turns must be an array");
+        }
+        const turns = body["turns"].map((raw, idx) => {
+          if (!raw || typeof raw !== "object") {
+            throw new RangeError(`turns[${idx}] must be an object`);
+          }
+          const r = raw as Record<string, unknown>;
+          const roleRaw = r["role"];
+          if (
+            roleRaw !== "user" &&
+            roleRaw !== "assistant" &&
+            roleRaw !== "tool" &&
+            roleRaw !== "system"
+          ) {
+            throw new RangeError(`invalid role at turns[${idx}]`);
+          }
+          const role: "user" | "assistant" | "tool" | "system" = roleRaw;
+          if (typeof r["content"] !== "string") {
+            throw new RangeError(`turns[${idx}].content must be string`);
+          }
+          return {
+            role,
+            content: r["content"],
+            ...(typeof r["turnIndex"] === "number" ? { turnIndex: r["turnIndex"] } : {}),
+            ...(typeof r["createdAt"] === "number" ? { createdAt: r["createdAt"] } : {}),
+          };
+        });
+        const out = options.hub.appendSessionTurns(principal, {
+          scope: String(body["scope"] ?? ""),
+          externalSessionId: String(body["externalSessionId"] ?? ""),
+          agentName: typeof body["agentName"] === "string" ? body["agentName"] : undefined,
+          startedAt: typeof body["startedAt"] === "number" ? body["startedAt"] : undefined,
+          endedAt: typeof body["endedAt"] === "number" ? body["endedAt"] : undefined,
+          turns,
+        });
+        sendJson(res, 201, out);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/sessions/search") {
+        const body = await readJsonBody(req);
+        const roleRaw = body["role"];
+        const role =
+          roleRaw === "user" ||
+          roleRaw === "assistant" ||
+          roleRaw === "tool" ||
+          roleRaw === "system"
+            ? roleRaw
+            : undefined;
+        const aggRaw = body["aggregate"];
+        const aggregate =
+          aggRaw === "none" || aggRaw === "count_by_role" || aggRaw === "count_by_session"
+            ? aggRaw
+            : undefined;
+        const out = options.hub.searchSessions(principal, {
+          query: String(body["query"] ?? ""),
+          scopes: Array.isArray(body["scopes"]) ? (body["scopes"] as string[]) : undefined,
+          sessionIds: Array.isArray(body["sessionIds"])
+            ? (body["sessionIds"] as string[])
+            : undefined,
+          role,
+          fromTime: typeof body["fromTime"] === "number" ? body["fromTime"] : undefined,
+          toTime: typeof body["toTime"] === "number" ? body["toTime"] : undefined,
+          contains: typeof body["contains"] === "string" ? body["contains"] : undefined,
+          limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+          aggregate,
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (
+        method === "GET" &&
+        pathname.startsWith("/api/sessions/") &&
+        pathname.endsWith("/turns")
+      ) {
+        const rawId = pathname.slice("/api/sessions/".length, -"/turns".length);
+        const sessionId = decodeURIComponent(rawId);
+        if (!sessionId || sessionId.includes("/")) {
+          sendJson(res, 404, { error: "not_found" });
+          return;
+        }
+        const numParam = (k: string): number | undefined => {
+          const raw = urlObj.searchParams.get(k);
+          if (raw === null || raw.trim() === "") return undefined;
+          const n = Number(raw);
+          return Number.isFinite(n) ? n : undefined;
+        };
+        const roleRaw = urlObj.searchParams.get("role");
+        const role =
+          roleRaw === "user" ||
+          roleRaw === "assistant" ||
+          roleRaw === "tool" ||
+          roleRaw === "system"
+            ? roleRaw
+            : undefined;
+        const out = options.hub.readSessionTurns(principal, {
+          sessionId,
+          fromTurn: numParam("fromTurn"),
+          toTurn: numParam("toTurn"),
+          role,
+          limit: numParam("limit"),
+          budgetBytes: numParam("budgetBytes"),
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/sessions/")) {
+        const rawId = pathname.slice("/api/sessions/".length);
+        const sessionId = decodeURIComponent(rawId);
+        if (!sessionId || sessionId.includes("/")) {
+          sendJson(res, 404, { error: "not_found" });
+          return;
+        }
+        const receipt = options.hub.purgeSession(principal, sessionId);
+        sendJson(res, 200, receipt);
+        return;
+      }
+
       sendJson(res, 404, { error: "not_found" });
     } catch (err) {
       const status =
