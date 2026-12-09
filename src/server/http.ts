@@ -1,7 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import {
   MCP_PROTOCOL_VERSION,
   MCP_SUPPORTED_VERSIONS,
@@ -18,7 +20,7 @@ import {
   type TokenPolicyStore,
   validateHostAndOrigin,
 } from "../security/policy.js";
-import type { EvalRunReport, StudioPrincipal } from "../types.js";
+import type { Artifact, EvalRunReport, StudioPrincipal } from "../types.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -51,6 +53,69 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
+const reqAcceptEnc = new WeakMap<ServerResponse, string>();
+
+interface CachedStaticAsset {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly etag: string;
+  readonly identity: Buffer;
+  readonly br: Buffer;
+  readonly gzip: Buffer;
+}
+
+const staticAssetCache = new Map<string, CachedStaticAsset>();
+
+function pickEncoding(rawHeader: string | string[] | undefined): "br" | "gzip" | "identity" {
+  const s = (Array.isArray(rawHeader) ? rawHeader.join(",") : (rawHeader ?? "")).toLowerCase();
+  if (/\bbr\b/.test(s)) return "br";
+  if (/\bgzip\b/.test(s)) return "gzip";
+  return "identity";
+}
+
+function getCompressedStaticAsset(diskFile: string): CachedStaticAsset {
+  const st = statSync(diskFile);
+  const existing = staticAssetCache.get(diskFile);
+  if (existing && existing.size === st.size && existing.mtimeMs === st.mtimeMs) {
+    return existing;
+  }
+  const identity = readFileSync(diskFile);
+  const etag = `"${createHash("sha256").update(identity).digest("hex").slice(0, 16)}"`;
+  const br = brotliCompressSync(identity, {
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 },
+  });
+  const gzip = gzipSync(identity, { level: 6 });
+  const entry: CachedStaticAsset = {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    etag,
+    identity,
+    br,
+    gzip,
+  };
+  staticAssetCache.set(diskFile, entry);
+  return entry;
+}
+
+function projectArtifactListItem(a: Artifact): Record<string, unknown> {
+  return {
+    id: a.id,
+    scope: a.scope,
+    modality: a.modality,
+    canonicalKey: a.canonicalKey,
+    title: a.title,
+    freshnessStatus: a.freshnessStatus,
+    cleanRoomTier: a.cleanRoomTier,
+    trust: a.trust,
+    firstIngestedAt: a.firstIngestedAt,
+    ...(a.canonicalUrl !== null ? { canonicalUrl: a.canonicalUrl } : {}),
+    ...(a.authorOrChannel !== null ? { authorOrChannel: a.authorOrChannel } : {}),
+    ...(a.licenseSpdx !== null ? { licenseSpdx: a.licenseSpdx } : {}),
+    ...(a.repoFullName !== null ? { repoFullName: a.repoFullName } : {}),
+    ...(a.repoCommitSha !== null ? { repoCommitSha: a.repoCommitSha } : {}),
+  };
+}
+
 function sendJson(
   res: ServerResponse,
   status: number,
@@ -58,12 +123,23 @@ function sendJson(
   extraHeaders?: Readonly<Record<string, string>>,
 ): void {
   applySecurityHeaders(res);
+  const raw = Buffer.from(JSON.stringify(body), "utf8");
+  const enc = raw.length >= 256 ? pickEncoding(reqAcceptEnc.get(res)) : "identity";
+  const payload =
+    enc === "br"
+      ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
+      : enc === "gzip"
+        ? gzipSync(raw, { level: 6 })
+        : raw;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    Vary: "Accept-Encoding",
+    ...(enc !== "identity" ? { "Content-Encoding": enc } : {}),
+    "Content-Length": String(payload.length),
     ...extraHeaders,
   });
-  res.end(JSON.stringify(body));
+  res.end(payload);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -162,6 +238,8 @@ export async function startStudioHttpServer(
   };
 
   const server = createServer(async (req, res) => {
+    const rawEnc = req.headers["accept-encoding"];
+    reqAcceptEnc.set(res, Array.isArray(rawEnc) ? rawEnc.join(",") : (rawEnc ?? ""));
     try {
       const { hosts, origins } = getAllowedHostsAndOrigins();
       const hostCheck = validateHostAndOrigin(req.headers, new Set(hosts), new Set(origins));
@@ -191,11 +269,28 @@ export async function startStudioHttpServer(
           sendJson(res, 404, { error: "not_found" });
           return;
         }
+        const asset = getCompressedStaticAsset(diskFile);
+        const ifNoneMatch = req.headers["if-none-match"];
+        if (ifNoneMatch === asset.etag) {
+          res.writeHead(304, {
+            ETag: asset.etag,
+            "Cache-Control": "no-cache",
+            Vary: "Accept-Encoding",
+          });
+          res.end();
+          return;
+        }
+        const enc = pickEncoding(reqAcceptEnc.get(res));
+        const body = enc === "br" ? asset.br : enc === "gzip" ? asset.gzip : asset.identity;
         res.writeHead(200, {
           "Content-Type": STATIC_MIME[assetPath] ?? "application/octet-stream",
-          "Cache-Control": "no-store",
+          "Cache-Control": "no-cache",
+          ETag: asset.etag,
+          Vary: "Accept-Encoding",
+          ...(enc !== "identity" ? { "Content-Encoding": enc } : {}),
+          "Content-Length": String(body.length),
         });
-        res.end(readFileSync(diskFile));
+        res.end(body);
         return;
       }
 
@@ -288,10 +383,12 @@ export async function startStudioHttpServer(
       if (method === "GET" && pathname === "/api/artifacts") {
         const scope = urlObj.searchParams.get("scope");
         const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
-        const artifacts = options.hub.listArtifacts(principal, {
-          scopes: scope ? [scope] : undefined,
-          limit: Number.isFinite(limit) ? limit : 100,
-        });
+        const artifacts = options.hub
+          .listArtifacts(principal, {
+            scopes: scope ? [scope] : undefined,
+            limit: Number.isFinite(limit) ? limit : 100,
+          })
+          .map(projectArtifactListItem);
         sendJson(res, 200, { artifacts });
         return;
       }

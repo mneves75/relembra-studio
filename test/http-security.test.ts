@@ -222,6 +222,18 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           });
           expect(portlessHost.status).toBe(403);
 
+          // Static UI supports ETag / 304 conditional caching cleanly
+          const firstHtml = await fetch(`${srv.url}/`);
+          expect(firstHtml.status).toBe(200);
+          const etag = firstHtml.headers.get("etag");
+          expect(etag).toBeTruthy();
+          if (etag) {
+            const notModified = await fetch(`${srv.url}/`, {
+              headers: { "If-None-Match": etag },
+            });
+            expect(notModified.status).toBe(304);
+          }
+
           // 7. MCP protocol header negotiation & non-owner eval/approve gates.
           expect(mcpResp.headers.get("mcp-protocol-version")).toBe(MCP_PROTOCOL_VERSION);
           const badProtoMcp = await fetch(`${srv.url}/mcp`, {
