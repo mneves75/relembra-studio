@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { MemoryNotFoundError, ScopeDeniedError } from "relembra";
+import { MCP_SUPPORTED_VERSIONS, MemoryNotFoundError, ScopeDeniedError } from "relembra";
 import type { IngestJobRunner } from "../connectors/runner.js";
 import { escapeXmlEvidence } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
@@ -8,6 +8,7 @@ import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "..
 import {
   STUDIO_MCP_INSTRUCTIONS,
   STUDIO_MCP_PROTOCOL_VERSION,
+  STUDIO_MCP_SUPPORTED_VERSIONS,
   STUDIO_TOOL_MANIFEST,
 } from "./manifest.js";
 
@@ -55,6 +56,29 @@ function asOptionalStringArray(v: unknown): string[] | undefined {
 function mapTaskStatus(state: string): string {
   if (state === "queued" || state === "working") return "working";
   return state;
+}
+
+function escapeCaMeLValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return escapeXmlEvidence(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => escapeCaMeLValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = escapeCaMeLValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+interface InternalToolResult {
+  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+  readonly structuredContent?: unknown;
+  readonly xmlContent?: boolean | undefined;
 }
 
 export class StudioMcpDispatcher {
@@ -122,7 +146,7 @@ export class StudioMcpDispatcher {
         id,
         error: {
           code: typeof rpcErr.code === "number" ? rpcErr.code : -32602,
-          message: rpcErr.message ?? String(err),
+          message: escapeXmlEvidence(rpcErr.message ?? String(err)),
         },
       };
     } finally {
@@ -136,8 +160,19 @@ export class StudioMcpDispatcher {
     principal: StudioPrincipal,
   ): Promise<unknown> {
     if (method === "initialize") {
+      const requestedVersion = params["protocolVersion"];
+      if (requestedVersion !== undefined && typeof requestedVersion !== "string") {
+        throw Object.assign(new Error("Invalid params: protocolVersion must be a string"), {
+          code: -32602,
+        });
+      }
+      const negotiatedVersion =
+        typeof requestedVersion === "string" &&
+        (MCP_SUPPORTED_VERSIONS as readonly string[]).includes(requestedVersion)
+          ? requestedVersion
+          : STUDIO_MCP_PROTOCOL_VERSION;
       return {
-        protocolVersion: STUDIO_MCP_PROTOCOL_VERSION,
+        protocolVersion: negotiatedVersion,
         capabilities: {
           tools: { listChanged: false },
           tasks: { list: true, cancel: true },
@@ -152,6 +187,11 @@ export class StudioMcpDispatcher {
     if (method === "server/discover") {
       return {
         protocolVersion: STUDIO_MCP_PROTOCOL_VERSION,
+        supportedProtocolVersions: STUDIO_MCP_SUPPORTED_VERSIONS,
+        capabilities: {
+          tools: { listChanged: false },
+          tasks: { list: true, cancel: true },
+        },
         serverInfo: { name: "relembra-studio", version: "0.1.0" },
         principal: {
           id: principal.id,
@@ -174,7 +214,15 @@ export class StudioMcpDispatcher {
       if (!job) {
         throw Object.assign(new Error(`Task not found: ${taskId}`), { code: -32602 });
       }
-      return {
+      let parsedResult: unknown = null;
+      if (job.resultJson) {
+        try {
+          parsedResult = JSON.parse(job.resultJson);
+        } catch {
+          parsedResult = job.resultJson;
+        }
+      }
+      return escapeCaMeLValue({
         taskId: job.taskId,
         status: mapTaskStatus(job.state),
         state: job.state,
@@ -182,30 +230,30 @@ export class StudioMcpDispatcher {
         stage: job.stage,
         artifactId: job.artifactId,
         errorCode: job.errorCode,
-        errorDetail: job.errorDetail ? escapeXmlEvidence(job.errorDetail) : null,
-        result: job.resultJson ? JSON.parse(job.resultJson) : null,
-      };
+        errorDetail: job.errorDetail ?? null,
+        result: parsedResult,
+      });
     }
 
     if (method === "tasks/update") {
       const taskId = asString(params["taskId"], "taskId");
       const action = asOptionalString(params["action"]);
       if (action === "cancel") {
-        return this.runner.cancelJob(principal, taskId);
+        return escapeCaMeLValue(this.runner.cancelJob(principal, taskId));
       }
       const job = this.runner.getJob(principal, taskId);
       if (!job) throw Object.assign(new Error(`Task not found: ${taskId}`), { code: -32602 });
-      return job;
+      return escapeCaMeLValue(job);
     }
 
     if (method === "tasks/cancel") {
       const taskId = asString(params["taskId"], "taskId");
       const job = this.runner.cancelJob(principal, taskId);
-      return {
+      return escapeCaMeLValue({
         taskId: job.taskId,
         status: mapTaskStatus(job.state),
         state: job.state,
-      };
+      });
     }
 
     if (method === "tools/call") {
@@ -224,7 +272,15 @@ export class StudioMcpDispatcher {
   ): Promise<Record<string, unknown>> {
     try {
       const data = await this.executeTool(name, args, principal);
-      return data;
+      const safeContent = data.xmlContent
+        ? data.content
+        : data.content.map((c) => ({ ...c, text: escapeXmlEvidence(c.text) }));
+      return {
+        content: safeContent,
+        ...(data.structuredContent !== undefined
+          ? { structuredContent: escapeCaMeLValue(data.structuredContent) }
+          : {}),
+      };
     } catch (err) {
       const code =
         err instanceof ScopeDeniedError
@@ -236,7 +292,7 @@ export class StudioMcpDispatcher {
               : err instanceof Error
                 ? err.name
                 : "tool_error";
-      const message = err instanceof Error ? err.message : String(err);
+      const message = escapeXmlEvidence(err instanceof Error ? err.message : String(err));
       return {
         isError: true,
         content: [{ type: "text", text: `${code}: ${message}` }],
@@ -249,7 +305,7 @@ export class StudioMcpDispatcher {
     name: string,
     args: Readonly<Record<string, unknown>>,
     principal: StudioPrincipal,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<InternalToolResult> {
     switch (name) {
       // ----------------------------------------------------------- Layer 3 native Relembra tools
       case "wake": {
@@ -260,6 +316,7 @@ export class StudioMcpDispatcher {
           ...(budgetBytes !== undefined ? { budgetBytes } : {}),
         });
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             memoryIds: rendered.memoryIds,
@@ -279,6 +336,7 @@ export class StudioMcpDispatcher {
           ...(budgetBytes !== undefined ? { budgetBytes } : {}),
         });
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             memoryIds: rendered.memoryIds,
@@ -296,6 +354,7 @@ export class StudioMcpDispatcher {
           ...(budgetBytes !== undefined ? { budgetBytes } : {}),
         });
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             memoryIds: rendered.memoryIds,
@@ -351,6 +410,7 @@ export class StudioMcpDispatcher {
             | undefined,
           url: asOptionalString(args["url"]),
           filePath: asOptionalString(args["filePath"]),
+          rawBytesBase64: asOptionalString(args["rawBytesBase64"]),
           title: asOptionalString(args["title"]),
           text: typeof args["text"] === "string" ? args["text"] : undefined,
           authorOrChannel: asOptionalString(args["authorOrChannel"]),
@@ -445,6 +505,7 @@ export class StudioMcpDispatcher {
           asOptionalNumber(args["budgetBytes"]) ?? 9_500,
         );
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             abstained: searchRes.abstained,
@@ -460,7 +521,7 @@ export class StudioMcpDispatcher {
               trust: h.trust,
               freshnessStatus: h.freshnessStatus,
               cleanRoomTier: h.cleanRoomTier,
-              escapedText: escapeXmlEvidence(h.text),
+              escapedText: h.text,
               score: h.score,
             })),
             nearMisses: searchRes.nearMisses.map((nm) => ({
@@ -494,6 +555,7 @@ export class StudioMcpDispatcher {
           asOptionalNumber(args["budgetBytes"]) ?? 9_500,
         );
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             abstained: searchRes.abstained,
@@ -510,12 +572,10 @@ export class StudioMcpDispatcher {
         });
         const rendered = await this.hub.renderEvidence(principal, zoom.spans, 24_000);
         return {
+          xmlContent: true,
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
-            artifact: {
-              ...zoom.artifact,
-              title: zoom.artifact.title ? escapeXmlEvidence(zoom.artifact.title) : null,
-            },
+            artifact: zoom.artifact,
             tickets: zoom.tickets.map((t) => ({
               ticketId: t.ticketId,
               downloadPath: `/tickets/${t.ticketId}`,
@@ -589,6 +649,7 @@ export class StudioMcpDispatcher {
           const d = this.hub.getDossierById(principal, key);
           if (!d) throw new MemoryNotFoundError();
           return {
+            xmlContent: true,
             content: [
               {
                 type: "text",
@@ -596,10 +657,7 @@ export class StudioMcpDispatcher {
               },
             ],
             structuredContent: {
-              dossier: {
-                ...d,
-                bodyMarkdown: escapeXmlEvidence(d.bodyMarkdown),
-              },
+              dossier: d,
             },
           };
         }

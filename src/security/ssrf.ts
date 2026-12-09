@@ -1,7 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { isIP } from "node:net";
+import { isIP, connect as netConnect, type Socket } from "node:net";
 import { domainToASCII } from "node:url";
 
 export class SsrfBlockedError extends Error {
@@ -558,4 +558,111 @@ export async function resolveAndPinFetch(
   }
 
   throw new SsrfBlockedError("redirect loop");
+}
+
+export interface SsrfProxyHandle {
+  readonly url: string;
+  readonly port: number;
+  close(): Promise<void>;
+}
+
+/**
+ * Local loopback HTTP/CONNECT egress proxy enforcing atomic IP pinning on subprocess network
+ * connections (`git`, `yt-dlp`) so redirects or DNS rebinding cannot pivot into Tailnet/private IPs.
+ */
+export async function startSsrfPinningProxy(options?: ResolveOptions): Promise<SsrfProxyHandle> {
+  const activeSockets = new Set<Socket>();
+  const proxyServer = http.createServer(async (req, res) => {
+    try {
+      const targetUrl = req.url ?? "";
+      if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("blocked non-http proxy target");
+        return;
+      }
+      const fetched = await resolveAndPinFetch(targetUrl, options);
+      res.writeHead(fetched.status, fetched.headers);
+      res.end(fetched.body);
+    } catch (err) {
+      const code = err instanceof SsrfBlockedError ? 403 : 502;
+      res.writeHead(code, { "Content-Type": "text/plain" });
+      res.end(err instanceof Error ? err.message : "proxy error");
+    }
+  });
+
+  proxyServer.on("connect", (req, clientSocket, head) => {
+    const rawTarget = (req.url ?? "").trim();
+    const lastColon = rawTarget.lastIndexOf(":");
+    const hostPart =
+      lastColon > 0 ? rawTarget.slice(0, lastColon).replace(/^\[|\]$/g, "") : rawTarget;
+    const portNum = lastColon > 0 ? Number.parseInt(rawTarget.slice(lastColon + 1), 10) : 443;
+    const scheme = portNum === 80 ? "http" : "https";
+
+    activeSockets.add(clientSocket as Socket);
+    clientSocket.on("close", () => activeSockets.delete(clientSocket as Socket));
+
+    void resolveAndPin(
+      `${scheme}://${rawTarget.includes(":") && hostPart.includes(":") ? `[${hostPart}]` : hostPart}:${portNum}/`,
+      options,
+    )
+      .then((pinned) => {
+        const upstream = netConnect({
+          host: pinned.pinnedIp,
+          port: pinned.port,
+          family: pinned.family,
+        });
+        activeSockets.add(upstream);
+        upstream.on("close", () => activeSockets.delete(upstream));
+
+        upstream.once("connect", () => {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head.length > 0) upstream.write(head);
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        });
+        upstream.on("error", () => {
+          clientSocket.destroy();
+        });
+        clientSocket.on("error", () => {
+          upstream.destroy();
+        });
+      })
+      .catch((err) => {
+        const statusLine =
+          err instanceof SsrfBlockedError
+            ? "HTTP/1.1 403 SSRF Blocked\r\n\r\n"
+            : "HTTP/1.1 502 Bad Gateway\r\n\r\n";
+        try {
+          clientSocket.end(statusLine);
+        } catch {
+          clientSocket.destroy();
+        }
+      });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    proxyServer.once("error", reject);
+    proxyServer.listen(0, "127.0.0.1", () => {
+      proxyServer.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = proxyServer.address();
+  const port = addr && typeof addr !== "string" ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    port,
+    async close() {
+      for (const sock of activeSockets) {
+        try {
+          sock.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    },
+  };
 }

@@ -12,12 +12,21 @@ import {
 } from "../db/chunker.js";
 import type { SubItemInput } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
-import { resolveAndPin } from "../security/ssrf.js";
+import { resolveAndPin, startSsrfPinningProxy } from "../security/ssrf.js";
 import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
 export const VISION_OCR_TIMEOUT_MS = 120_000;
+const ALLOWED_VIDEO_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtu.be",
+  "vimeo.com",
+  "player.vimeo.com",
+]);
 
 const defaultCliRunner: CliRunner = async (cmd, args, options) => {
   try {
@@ -25,6 +34,7 @@ const defaultCliRunner: CliRunner = async (cmd, args, options) => {
       cwd: options?.cwd,
       timeout: options?.timeoutMs ?? VISION_OCR_TIMEOUT_MS,
       maxBuffer: 24 * 1024 * 1024,
+      ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
     });
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (err) {
@@ -242,12 +252,42 @@ export async function extractVideoArtifact(input: {
 
   const canon = canonicalizeRef(input.rawUrl);
   const targetUrl = canon.canonicalUrl ?? input.rawUrl;
+  if (targetUrl.startsWith("-")) {
+    throw new Error("invalid video URL starting with '-'");
+  }
+  const parsedUrl = new URL(targetUrl);
+  const hostname = parsedUrl.hostname.toLowerCase();
+  if (
+    !ALLOWED_VIDEO_HOSTS.has(hostname) &&
+    !(input.runtime?.allowLoopbackForTests && (hostname === "127.0.0.1" || hostname === "::1"))
+  ) {
+    throw new Error(`video connector only allows verified video hosts (got ${hostname})`);
+  }
+
   await resolveAndPin(targetUrl, {
     allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
+    allowedPorts: input.runtime?.allowedPortsForTests,
   });
 
   const workDir = mkdtempSync(join(tmpdir(), "rst-vid-"));
   const cli = input.runtime?.cliRunner ?? defaultCliRunner;
+  const proxy = input.runtime?.cliRunner
+    ? null
+    : await startSsrfPinningProxy({
+        allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
+        allowedPorts: input.runtime?.allowedPortsForTests,
+      });
+  const proxyEnv = proxy
+    ? {
+        HTTP_PROXY: proxy.url,
+        HTTPS_PROXY: proxy.url,
+        ALL_PROXY: proxy.url,
+        http_proxy: proxy.url,
+        https_proxy: proxy.url,
+        all_proxy: proxy.url,
+        NO_PROXY: "",
+      }
+    : undefined;
   try {
     const outTpl = join(workDir, "video.%(ext)s");
     const dl = await cli(
@@ -263,11 +303,13 @@ export async function extractVideoArtifact(input: {
         "--skip-download",
         "--js-runtimes",
         "bun",
+        ...(proxy ? ["--proxy", proxy.url] : []),
         "-o",
         outTpl,
+        "--",
         targetUrl,
       ],
-      { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS },
+      { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS, env: proxyEnv },
     );
 
     const files = readdirSync(workDir);
@@ -288,11 +330,13 @@ export async function extractVideoArtifact(input: {
           "wav",
           "--js-runtimes",
           "bun",
+          ...(proxy ? ["--proxy", proxy.url] : []),
           "-o",
           join(workDir, "audio.%(ext)s"),
+          "--",
           targetUrl,
         ],
-        { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS },
+        { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS, env: proxyEnv },
       );
       if (audioRes.code !== 0) {
         throw new Error(`yt-dlp failed (${dl.stderr || audioRes.stderr})`);
@@ -356,6 +400,7 @@ export async function extractVideoArtifact(input: {
       },
     };
   } finally {
+    if (proxy) await proxy.close();
     // Always delete temporary video/audio files (clean-up guarantee)
     rmSync(workDir, { recursive: true, force: true });
   }

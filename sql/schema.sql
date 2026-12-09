@@ -302,6 +302,7 @@ CREATE TABLE IF NOT EXISTS artifact (
   -- NOASSERTION/NONE/UNLICENSED/PROPRIETARY exigem unlicensed/proprietary/unknown.
   CHECK (
     license_spdx IS NULL
+    OR upper(trim(license_spdx)) LIKE '% OR %'
     OR (
       NOT (
         upper(trim(license_spdx)) LIKE '%AGPL%'
@@ -315,6 +316,7 @@ CREATE TABLE IF NOT EXISTS artifact (
   ),
   CHECK (
     license_spdx IS NULL
+    OR upper(trim(license_spdx)) LIKE '% OR %'
     OR (
       NOT (
         upper(trim(license_spdx)) LIKE '%LGPL%'
@@ -432,6 +434,9 @@ CREATE TABLE IF NOT EXISTS item (
   raw_ref               TEXT NOT NULL,
   raw_sha256            TEXT NOT NULL,
   parser_version        TEXT NOT NULL,
+  license_spdx          TEXT,
+  clean_room_tier       TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (clean_room_tier IN ('permissive','weak_copyleft','strong_copyleft','proprietary','unlicensed','unknown','owner_authored')),
   trust                 TEXT NOT NULL DEFAULT 'untrusted'
                         CHECK (trust IN ('untrusted','agent','owner')),
   metadata_json         TEXT,
@@ -1897,8 +1902,8 @@ SELECT
   a.modality AS artifact_modality,
   a.canonical_key AS artifact_canonical_key,
   a.freshness_status AS artifact_freshness_status,
-  a.license_spdx AS artifact_license_spdx,
-  a.clean_room_tier AS artifact_clean_room_tier
+  COALESCE(i.license_spdx, a.license_spdx) AS artifact_license_spdx,
+  CASE WHEN a.id IS NOT NULL AND i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, i.clean_room_tier, 'unknown') END AS artifact_clean_room_tier
 FROM item i
 LEFT JOIN artifact a ON a.id = i.artifact_id
 LEFT JOIN scope_policy sp ON sp.scope = i.scope
@@ -1912,9 +1917,9 @@ WHERE i.deleted_at IS NULL
         a.id IS NOT NULL
         AND a.modality IN ('github_repo', 'local_doc')
         AND (
-          COALESCE(a.clean_room_tier, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
+          COALESCE(CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE a.clean_room_tier END, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
           OR (
-            COALESCE(a.clean_room_tier, 'unknown') NOT IN ('permissive', 'owner_authored')
+            COALESCE(CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE a.clean_room_tier END, 'unknown') NOT IN ('permissive', 'owner_authored')
             AND i.kind <> 'github_release'
           )
         )

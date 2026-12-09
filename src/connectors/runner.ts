@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { sep } from "node:path";
+import { ScopeDeniedError } from "relembra";
 import type { StudioHub } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import { LicenseFirewallError, strictestCleanRoomMode } from "../security/policy.js";
@@ -16,9 +19,34 @@ import { extractVideoArtifact } from "./video.js";
 import { extractWebArticle } from "./web.js";
 
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 export class ExternalFetchBlockedError extends Error {
   override readonly name = "ExternalFetchBlockedError";
+}
+
+function assertAllowedImportPath(
+  filePath: string,
+  allowedDirs: readonly string[] | undefined,
+): string {
+  if (!allowedDirs || allowedDirs.length === 0) {
+    throw new ScopeDeniedError("read");
+  }
+  const realFile = realpathSync(filePath);
+  for (const dir of allowedDirs) {
+    try {
+      const realDir = realpathSync(dir);
+      if (
+        realFile === realDir ||
+        realFile.startsWith(realDir.endsWith(sep) ? realDir : `${realDir}${sep}`)
+      ) {
+        return realFile;
+      }
+    } catch {
+      // skip nonexistent allowedDir
+    }
+  }
+  throw new ScopeDeniedError("read");
 }
 
 function inferModality(req: IngestRequest): Modality {
@@ -27,6 +55,7 @@ function inferModality(req: IngestRequest): Modality {
   if (req.filePath) {
     return req.filePath.toLowerCase().endsWith(".pdf") ? "pdf_paper" : "local_doc";
   }
+  if (req.rawBytesBase64) return "pdf_paper";
   if (req.url) {
     if (req.url.startsWith("file://") || req.url.startsWith("/")) return "github_repo";
     return canonicalizeRef(req.url).modality;
@@ -65,6 +94,9 @@ export class IngestJobRunner {
   cancelJob(principal: StudioPrincipal, taskId: string): IngestJob {
     const existing = this.getJob(principal, taskId);
     if (!existing) throw new Error(`job ${taskId} not found`);
+    if (existing.principalId !== principal.id && !principal.owned.includes(existing.scope)) {
+      throw new ScopeDeniedError("write");
+    }
     if (
       existing.state === "completed" ||
       existing.state === "failed" ||
@@ -93,7 +125,8 @@ export class IngestJobRunner {
     readonly job: IngestJob;
     readonly artifact?: Artifact | undefined;
   }> {
-    const queued = this.enqueueJob(principal, req);
+    const runtime = { ...this.defaultRuntime, ...runtimeOverride };
+    const queued = this.enqueueJob(principal, req, runtime);
     if (queued.alreadyExisted) {
       const art = queued.job.artifactId
         ? this.hub
@@ -113,7 +146,8 @@ export class IngestJobRunner {
     readonly job: IngestJob;
     readonly done: Promise<{ readonly job: IngestJob; readonly artifact?: Artifact | undefined }>;
   } {
-    const queued = this.enqueueJob(principal, req);
+    const runtime = { ...this.defaultRuntime, ...runtimeOverride };
+    const queued = this.enqueueJob(principal, req, runtime);
     if (queued.alreadyExisted) {
       const art = queued.job.artifactId
         ? this.hub
@@ -143,9 +177,19 @@ export class IngestJobRunner {
   private enqueueJob(
     principal: StudioPrincipal,
     req: IngestRequest,
+    runtime: ConnectorRuntimeOptions,
   ): { readonly job: IngestJob; readonly alreadyExisted: boolean } {
     if (!principal.writable.includes(req.scope)) {
-      throw new Error(`principal "${principal.id}" lacks write permission in scope "${req.scope}"`);
+      throw new ScopeDeniedError("write");
+    }
+    if (typeof req.filePath === "string" && req.filePath.trim() !== "") {
+      assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
+    }
+    if (req.rawBytesBase64 !== undefined) {
+      const approx = Math.ceil((req.rawBytesBase64.length * 3) / 4);
+      if (approx > MAX_UPLOAD_BYTES) {
+        throw new RangeError("uploaded payload exceeds 4 MiB limit");
+      }
     }
 
     const existingOpJob = this.hub.db
@@ -224,19 +268,41 @@ export class IngestJobRunner {
         scopePolicy.cleanRoomMode,
       ]);
 
+      const effectiveFilePath =
+        typeof req.filePath === "string" && req.filePath.trim() !== ""
+          ? assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs)
+          : runtime.filePath
+            ? assertAllowedImportPath(runtime.filePath, runtime.allowedImportDirs)
+            : undefined;
+      const uploadedBytes =
+        typeof req.rawBytesBase64 === "string" && req.rawBytesBase64.length > 0
+          ? Buffer.from(req.rawBytesBase64, "base64")
+          : undefined;
+
       let extracted: ConnectorExtractResult;
-      if (modality === "agent_note" || (modality === "local_doc" && req.text !== undefined)) {
+      if (
+        modality === "agent_note" ||
+        (modality === "local_doc" &&
+          (req.text !== undefined ||
+            uploadedBytes !== undefined ||
+            effectiveFilePath !== undefined))
+      ) {
+        const docText =
+          req.text ??
+          (uploadedBytes !== undefined
+            ? uploadedBytes.toString("utf8")
+            : readFileSync(effectiveFilePath as string, "utf8"));
         extracted = buildLocalNotePayload({
           modality: modality === "local_doc" ? "local_doc" : "agent_note",
           title: req.title ?? `Note ${req.opId}`,
-          text: req.text ?? "",
+          text: docText,
           authorOrChannel: req.authorOrChannel,
           licenseSpdx: runtime.expectedLicenseSpdx,
         });
       } else if (modality === "pdf_paper") {
         extracted = await extractPdfArtifact({
-          filePath: req.filePath ?? runtime.filePath,
-          rawBytes: runtime.pdfBytes,
+          filePath: effectiveFilePath,
+          rawBytes: uploadedBytes ?? runtime.pdfBytes,
           titleOverride: req.title,
           sourceUrl: req.url,
           runtime,
@@ -244,7 +310,7 @@ export class IngestJobRunner {
       } else if (modality === "video") {
         extracted = await extractVideoArtifact({
           rawUrl: req.url,
-          localVttPath: req.filePath ?? runtime.filePath,
+          localVttPath: effectiveFilePath,
           titleOverride: req.title,
           runtime,
         });
@@ -396,9 +462,21 @@ export class IngestJobRunner {
     artifactId: string,
     runtimeOverride?: ConnectorRuntimeOptions | undefined,
   ) {
+    const zoom = this.hub.zoomArtifactOrSpan(principal, { artifactId });
+    if (!principal.writable.includes(zoom.artifact.scope)) {
+      throw new ScopeDeniedError("write");
+    }
+    const policy = this.hub.getScopePolicy(principal, zoom.artifact.scope);
+    if (
+      (zoom.artifact.scope.startsWith("client/") || !policy.allowExternalFetch) &&
+      zoom.artifact.canonicalUrl
+    ) {
+      throw new ExternalFetchBlockedError(
+        `external refresh is blocked in scope "${zoom.artifact.scope}"`,
+      );
+    }
     const runtime = { ...this.defaultRuntime, ...runtimeOverride };
     const result = await checkArtifactFreshness(this.hub, principal, artifactId, runtime);
-    const zoom = this.hub.zoomArtifactOrSpan(principal, { artifactId });
     this.onEvent?.({ kind: "refresh_done", scope: zoom.artifact.scope, id: artifactId });
     return result;
   }

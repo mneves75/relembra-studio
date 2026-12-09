@@ -504,11 +504,14 @@ function scoreGrepBaseline(
   spec: EvalSpec,
   evalScopes: readonly string[],
 ): { readonly passed: boolean; readonly answer: string } {
-  // Naive baseline: raw substring LIKE/includes across ALL item rows (ignores clean_room, asOf, freshness, citations, scope isolation)
+  // Naive baseline: raw substring LIKE/includes across scoped eval item rows (ignores clean_room, asOf, freshness, citations, scope isolation)
+  if (evalScopes.length === 0) {
+    return { passed: false, answer: "" };
+  }
+  const placeholders = evalScopes.map(() => "?").join(", ");
   const allItems = hub.db
-    .prepare("SELECT text, scope FROM item WHERE deleted_at IS NULL")
-    .all() as { text: string; scope: string }[];
-  void evalScopes;
+    .prepare(`SELECT text, scope FROM item WHERE deleted_at IS NULL AND scope IN (${placeholders})`)
+    .all(...evalScopes) as { text: string; scope: string }[];
   const terms = spec.query
     .toLowerCase()
     .split(/[^a-z0-9_]+/)
@@ -1031,7 +1034,7 @@ export async function runStudioEvalSuite(
       verdict = hubPassed ? "correct" : res.abstained ? "abstained_incorrect" : "incorrect";
     }
 
-    const grepRes = scoreGrepBaseline(hub, spec, [evalScope]);
+    const grepRes = scoreGrepBaseline(hub, spec, [evalScope, isolatedClientScope]);
     if (hubPassed) bm25Correct += 1;
     if (grepRes.passed) grepCorrect += 1;
     if (hubPassed && !grepRes.passed) bHubOnly += 1;

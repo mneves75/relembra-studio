@@ -2,7 +2,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MemoryNotFoundError, ScopeDeniedError } from "relembra";
+import {
+  MCP_PROTOCOL_VERSION,
+  MCP_SUPPORTED_VERSIONS,
+  MemoryNotFoundError,
+  ScopeDeniedError,
+} from "relembra";
 import { ExternalFetchBlockedError, IngestJobRunner } from "../connectors/runner.js";
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import type { StudioHub } from "../db/hub.js";
@@ -46,11 +51,17 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Readonly<Record<string, string>>,
+): void {
   applySecurityHeaders(res);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(JSON.stringify(body));
 }
@@ -139,13 +150,13 @@ export async function startStudioHttpServer(
       `127.0.0.1:${boundPort}`,
       `localhost:${boundPort}`,
       `[::1]:${boundPort}`,
-      "127.0.0.1",
-      "localhost",
+      ...(boundPort === 80 ? ["127.0.0.1", "localhost", "[::1]"] : []),
     ];
     const origins = [
       `http://127.0.0.1:${boundPort}`,
       `http://localhost:${boundPort}`,
       `http://[::1]:${boundPort}`,
+      ...(boundPort === 80 ? ["http://127.0.0.1", "http://localhost", "http://[::1]"] : []),
     ];
     return { hosts, origins };
   };
@@ -189,7 +200,11 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, { ok: true, service: "relembra-studio", protocolVersion: "2026-07-28" });
+        sendJson(res, 200, {
+          ok: true,
+          service: "relembra-studio",
+          protocolVersion: MCP_PROTOCOL_VERSION,
+        });
         return;
       }
 
@@ -207,15 +222,29 @@ export async function startStudioHttpServer(
       }
 
       if (method === "POST" && pathname === "/mcp") {
+        const headerProto = req.headers["mcp-protocol-version"];
+        if (headerProto !== undefined) {
+          const protoVal = Array.isArray(headerProto) ? headerProto[0] : headerProto;
+          if (
+            typeof protoVal !== "string" ||
+            !(MCP_SUPPORTED_VERSIONS as readonly string[]).includes(protoVal)
+          ) {
+            sendJson(res, 400, {
+              error: "invalid_mcp_protocol_version",
+              supported: MCP_SUPPORTED_VERSIONS,
+            });
+            return;
+          }
+        }
         const body = await readJsonBody(req);
         const rpcResp = await dispatcher.dispatch(body, principal);
         if (rpcResp === null) {
           applySecurityHeaders(res);
-          res.writeHead(202);
+          res.writeHead(202, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
           res.end();
           return;
         }
-        sendJson(res, 200, rpcResp);
+        sendJson(res, 200, rpcResp, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
         return;
       }
 
@@ -282,6 +311,10 @@ export async function startStudioHttpServer(
           filePath:
             typeof body["filePath"] === "string" && body["filePath"].trim()
               ? body["filePath"].trim()
+              : undefined,
+          rawBytesBase64:
+            typeof body["rawBytesBase64"] === "string" && body["rawBytesBase64"].trim()
+              ? body["rawBytesBase64"].trim()
               : undefined,
           title:
             typeof body["title"] === "string" && body["title"].trim()
@@ -522,7 +555,7 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/purge/execute") {
         const body = await readJsonBody(req);
-        const receipt = options.hub.executePurge(
+        const receipt = await options.hub.executePurge(
           principal,
           String(body["artifactId"] ?? ""),
           String(body["confirmToken"] ?? ""),
@@ -546,12 +579,18 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/eval/runs") {
+        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+          throw new ScopeDeniedError("own");
+        }
         const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
         sendJson(res, 200, { runs: lister(options.hub) });
         return;
       }
 
       if (method === "POST" && pathname === "/api/eval/run") {
+        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+          throw new ScopeDeniedError("own");
+        }
         const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
         const report = await runnerFn(options.hub, principal);
         sendJson(res, 200, { report });

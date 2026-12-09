@@ -98,7 +98,7 @@ export async function extractPdfArtifact(input: {
 
   if (input.filePath && input.runtime?.cliRunner !== undefined) {
     const cli = input.runtime.cliRunner;
-    const res = await cli("pdftotext", ["-enc", "UTF-8", input.filePath, "-"], {
+    const res = await cli("pdftotext", ["-enc", "UTF-8", "--", input.filePath, "-"], {
       timeoutMs: 45_000,
     });
     if (res.code === 0 && res.stdout.trim() !== "") {
@@ -115,9 +115,13 @@ export async function extractPdfArtifact(input: {
     if (rawPages.length > 0) {
       pages = rawPages;
     } else {
-      const res = await defaultCliRunner("pdftotext", ["-enc", "UTF-8", input.filePath, "-"], {
-        timeoutMs: 45_000,
-      });
+      const res = await defaultCliRunner(
+        "pdftotext",
+        ["-enc", "UTF-8", "--", input.filePath, "-"],
+        {
+          timeoutMs: 45_000,
+        },
+      );
       if (res.code === 0 && res.stdout.trim() !== "") {
         pages = res.stdout
           .split("\f")

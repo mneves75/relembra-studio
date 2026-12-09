@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   BudgetError,
   type Clock,
@@ -14,6 +14,7 @@ import {
   systemClock,
   type Trust,
 } from "relembra";
+import { redactUrlSecrets } from "../security/canonicalize.js";
 import {
   isCleanRoomVisible,
   resolveSpdxAndTier,
@@ -441,24 +442,66 @@ export class StudioHub {
         ? "agent"
         : "untrusted";
 
-    // Pre-ingest secret scanning over snapshot and item text/spans
+    // Pre-ingest secret scanning over textual metadata, snapshot, and item text/spans/attachments
     let secretsBlocked = 0;
+    const scanTextField = (val: string): string => {
+      const res = scanAndRedactSecrets(val);
+      secretsBlocked += res.findingsCount;
+      return res.redactedText;
+    };
+
+    const safeTitle = scanTextField(input.title);
+    const safeAuthor =
+      input.authorOrChannel !== undefined ? scanTextField(input.authorOrChannel) : undefined;
+    const safeRawRef = scanTextField(redactUrlSecrets(input.rawSubmittedRef));
+    const safeTaskCtx =
+      input.taskContext !== undefined ? scanTextField(input.taskContext) : undefined;
+
+    let safeSnapshotBuf: Buffer | undefined;
+    if (input.snapshotContent !== undefined) {
+      const isTextSnapshot =
+        typeof input.snapshotContent === "string" ||
+        input.snapshotFormat === undefined ||
+        input.snapshotFormat === "singlefile_html" ||
+        input.snapshotFormat === "markdown" ||
+        input.snapshotFormat === "json";
+      if (isTextSnapshot) {
+        const asText =
+          typeof input.snapshotContent === "string"
+            ? input.snapshotContent
+            : input.snapshotContent.toString("utf8");
+        safeSnapshotBuf = Buffer.from(scanTextField(asText), "utf8");
+      } else {
+        safeSnapshotBuf = input.snapshotContent;
+      }
+    }
+
     const cleanedItems = input.items.map((item) => {
-      const textScan = scanAndRedactSecrets(item.text);
-      secretsBlocked += textScan.findingsCount;
+      const cleanItemText = scanTextField(item.text);
+      const cleanItemHeader =
+        item.contextHeader !== undefined ? scanTextField(item.contextHeader) : undefined;
       const cleanedSpans = item.spans.map((sp) => {
-        const sScan = scanAndRedactSecrets(sp.text);
-        secretsBlocked += sScan.findingsCount;
+        const cleanSpanText = scanTextField(sp.text);
+        const cleanSpanHeader = scanTextField(sp.contextHeader);
         return {
           ...sp,
-          text: sScan.redactedText,
-          textHash: sha256Hex(sScan.redactedText),
+          text: cleanSpanText,
+          contextHeader: cleanSpanHeader,
+          textHash: sha256Hex(cleanSpanText),
         };
       });
+      const cleanedAtts = item.attachments?.map((att) => ({
+        ...att,
+        ...(att.textExtracted !== undefined
+          ? { textExtracted: scanTextField(att.textExtracted) }
+          : {}),
+      }));
       return {
         ...item,
-        text: textScan.redactedText,
+        text: cleanItemText,
+        contextHeader: cleanItemHeader,
         spans: cleanedSpans,
+        attachments: cleanedAtts,
       };
     });
 
@@ -471,311 +514,313 @@ export class StudioHub {
             ? 180
             : this.resolveScopePolicyRow(input.scope).defaultFreshnessDays;
 
-    return this.runImmediate(() => {
-      const existingOp = this.db
-        .prepare("SELECT * FROM capture_event WHERE principal_id = ? AND op_id = ?")
-        .get(principal.id, input.opId) as Record<string, unknown> | undefined;
+    const createdEnvIds: string[] = [];
+    try {
+      return this.runImmediate(() => {
+        const existingOp = this.db
+          .prepare("SELECT * FROM capture_event WHERE principal_id = ? AND op_id = ?")
+          .get(principal.id, input.opId) as Record<string, unknown> | undefined;
 
-      if (existingOp) {
-        if (existingOp["scope"] !== input.scope) throw new OpConflictError();
-        const existingArt = this.readArtifactById(existingOp["artifact_id"] as string);
-        if (!existingArt) throw new OpConflictError();
-        if (existingArt.canonicalKey !== input.canonicalKey) throw new OpConflictError();
-        return {
-          artifact: existingArt,
-          captureEvent: this.mapCaptureEvent(existingOp),
-          deduped: true,
-          revision: 1,
-          secretsBlocked: 0,
-          spanCount: 0,
-        };
-      }
-
-      const existingArtifactRow = this.db
-        .prepare(
-          "SELECT * FROM artifact WHERE scope = ? AND canonical_key = ? AND deleted_at IS NULL",
-        )
-        .get(input.scope, input.canonicalKey) as Record<string, unknown> | undefined;
-
-      let envelopeId: string | null = null;
-      let snapshotSha256: string | null = null;
-      if (input.snapshotContent !== undefined) {
-        const rawBuf =
-          typeof input.snapshotContent === "string"
-            ? Buffer.from(scanAndRedactSecrets(input.snapshotContent).redactedText, "utf8")
-            : input.snapshotContent;
-        const envId = `env_${randomUUID().replace(/-/g, "")}`;
-        const sealed = sealEnvelope(this.studioDb.vaultDir, envId, rawBuf);
-        envelopeId = envId;
-        snapshotSha256 = sha256Hex(rawBuf);
-        this.db
-          .prepare(
-            `INSERT INTO vault_envelope(
-               id, scope, source, account_id, key_id, cipher, vault_path,
-               ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
-             ) VALUES (?, ?, ?, ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
-          )
-          .run(
-            envId,
-            input.scope,
-            input.modality,
-            this.studioDb.defaultAccountId,
-            sealed.keyId,
-            sealed.vaultPath,
-            sealed.ciphertextSha256,
-            sealed.plaintextBytes,
-            now,
-          );
-      }
-
-      let artifactId: string;
-      if (existingArtifactRow) {
-        artifactId = existingArtifactRow["id"] as string;
-      } else {
-        artifactId = `art_${randomUUID()}`;
-        this.db
-          .prepare(
-            `INSERT INTO artifact(
-               id, scope, modality, canonical_key, canonical_url, title, author_or_channel,
-               published_at, first_ingested_at, last_fetched_at, last_checked_at,
-               freshness_ttl_days, freshness_status, http_status, http_etag, http_last_modified,
-               snapshot_envelope_id, snapshot_sha256, snapshot_format,
-               repo_full_name, repo_default_branch, repo_commit_sha, repo_archived,
-               license_spdx, clean_room_tier, duration_ms, doi_or_arxiv, trust, metadata_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            artifactId,
-            input.scope,
-            input.modality,
-            input.canonicalKey,
-            input.canonicalUrl ?? null,
-            input.title,
-            input.authorOrChannel ?? null,
-            input.publishedAt ?? null,
-            now,
-            now,
-            now,
-            ttlDays,
-            input.httpStatus ?? null,
-            input.httpEtag ?? null,
-            input.httpLastModified ?? null,
-            envelopeId,
-            snapshotSha256,
-            input.snapshotFormat ?? null,
-            input.repoFullName ?? null,
-            input.repoDefaultBranch ?? null,
-            input.repoCommitSha ?? null,
-            input.repoArchived === undefined ? null : input.repoArchived ? 1 : 0,
-            licenseSpdx,
-            cleanRoomTier,
-            input.durationMs ?? null,
-            input.doiOrArxiv ?? null,
-            effectiveTrust,
-            input.metadata === undefined ? null : JSON.stringify(input.metadata),
-          );
-      }
-
-      const captureId = `cap_${randomUUID()}`;
-      this.db
-        .prepare(
-          `INSERT INTO capture_event(
-             id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
-             why_saved, task_context, tags_json, agent, harness, model, host, captured_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          captureId,
-          input.scope,
-          artifactId,
-          principal.id,
-          input.opId,
-          input.rawSubmittedRef,
-          whySaved,
-          input.taskContext ?? null,
-          input.tags === undefined ? null : JSON.stringify(input.tags),
-          principal.provenance.agent,
-          principal.provenance.harness,
-          principal.provenance.model,
-          principal.provenance.host,
-          now,
-        );
-
-      let maxRevision = 1;
-      let totalSpans = 0;
-      let primaryItemId: string | null = null;
-
-      for (const subItem of cleanedItems) {
-        const logicalId = `${input.scope}::${input.canonicalKey}::${subItem.itemKind}`;
-        const prevItem = this.db
-          .prepare(
-            `SELECT id, revision FROM item
-             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL
-             ORDER BY revision DESC LIMIT 1`,
-          )
-          .get(logicalId) as { id: string; revision: number } | undefined;
-
-        const nextRevision = prevItem ? prevItem.revision + 1 : 1;
-        if (nextRevision > maxRevision) maxRevision = nextRevision;
-
-        if (prevItem) {
-          this.db
-            .prepare("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?")
-            .run(prevItem.id);
+        if (existingOp) {
+          if (existingOp["scope"] !== input.scope) throw new OpConflictError();
+          const existingArt = this.readArtifactById(existingOp["artifact_id"] as string);
+          if (!existingArt) throw new OpConflictError();
+          if (existingArt.canonicalKey !== input.canonicalKey) throw new OpConflictError();
+          return {
+            artifact: existingArt,
+            captureEvent: this.mapCaptureEvent(existingOp),
+            deduped: true,
+            revision: 1,
+            secretsBlocked: 0,
+            spanCount: 0,
+          };
         }
 
-        const itemId = `itm_${randomUUID()}`;
-        if (primaryItemId === null) primaryItemId = itemId;
-        const itemTextHash = sha256Hex(subItem.text);
+        const existingArtifactRow = this.db
+          .prepare(
+            "SELECT * FROM artifact WHERE scope = ? AND canonical_key = ? AND deleted_at IS NULL",
+          )
+          .get(input.scope, input.canonicalKey) as Record<string, unknown> | undefined;
+
+        let envelopeId: string | null = null;
+        let snapshotSha256: string | null = null;
+        if (safeSnapshotBuf !== undefined) {
+          const envId = `env_${randomUUID().replace(/-/g, "")}`;
+          const sealed = sealEnvelope(this.studioDb.vaultDir, envId, safeSnapshotBuf);
+          createdEnvIds.push(envId);
+          envelopeId = envId;
+          snapshotSha256 = sha256Hex(safeSnapshotBuf);
+          this.db
+            .prepare(
+              `INSERT INTO vault_envelope(
+                 id, scope, source, account_id, key_id, cipher, vault_path,
+                 ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
+               ) VALUES (?, ?, ?, ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
+            )
+            .run(
+              envId,
+              input.scope,
+              input.modality,
+              this.studioDb.defaultAccountId,
+              sealed.keyId,
+              sealed.vaultPath,
+              sealed.ciphertextSha256,
+              sealed.plaintextBytes,
+              now,
+            );
+        }
+
+        let artifactId: string;
+        if (existingArtifactRow) {
+          artifactId = existingArtifactRow["id"] as string;
+        } else {
+          artifactId = `art_${randomUUID()}`;
+          this.db
+            .prepare(
+              `INSERT INTO artifact(
+                 id, scope, modality, canonical_key, canonical_url, title, author_or_channel,
+                 published_at, first_ingested_at, last_fetched_at, last_checked_at,
+                 freshness_ttl_days, freshness_status, http_status, http_etag, http_last_modified,
+                 snapshot_envelope_id, snapshot_sha256, snapshot_format,
+                 repo_full_name, repo_default_branch, repo_commit_sha, repo_archived,
+                 license_spdx, clean_room_tier, duration_ms, doi_or_arxiv, trust, metadata_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              artifactId,
+              input.scope,
+              input.modality,
+              input.canonicalKey,
+              input.canonicalUrl ?? null,
+              safeTitle,
+              safeAuthor ?? null,
+              input.publishedAt ?? null,
+              now,
+              now,
+              now,
+              ttlDays,
+              input.httpStatus ?? null,
+              input.httpEtag ?? null,
+              input.httpLastModified ?? null,
+              envelopeId,
+              snapshotSha256,
+              input.snapshotFormat ?? null,
+              input.repoFullName ?? null,
+              input.repoDefaultBranch ?? null,
+              input.repoCommitSha ?? null,
+              input.repoArchived === undefined ? null : input.repoArchived ? 1 : 0,
+              licenseSpdx,
+              cleanRoomTier,
+              input.durationMs ?? null,
+              input.doiOrArxiv ?? null,
+              effectiveTrust,
+              input.metadata === undefined ? null : JSON.stringify(input.metadata),
+            );
+        }
+
+        const captureId = `cap_${randomUUID()}`;
         this.db
           .prepare(
-            `INSERT INTO item(
+            `INSERT INTO capture_event(
+               id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
+               why_saved, task_context, tags_json, agent, harness, model, host, captured_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            captureId,
+            input.scope,
+            artifactId,
+            principal.id,
+            input.opId,
+            safeRawRef,
+            scanTextField(whySaved),
+            safeTaskCtx ?? null,
+            input.tags === undefined ? null : JSON.stringify(input.tags),
+            principal.provenance.agent,
+            principal.provenance.harness,
+            principal.provenance.model,
+            principal.provenance.host,
+            now,
+          );
+
+        let maxRevision = 1;
+        let totalSpans = 0;
+        let primaryItemId: string | null = null;
+
+        for (const subItem of cleanedItems) {
+          const logicalId = `${input.scope}::${input.canonicalKey}::${subItem.itemKind}`;
+          const prevItem = this.db
+            .prepare(
+              `SELECT id, revision FROM item
+             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL
+             ORDER BY revision DESC LIMIT 1`,
+            )
+            .get(logicalId) as { id: string; revision: number } | undefined;
+
+          const nextRevision = prevItem ? prevItem.revision + 1 : 1;
+          if (nextRevision > maxRevision) maxRevision = nextRevision;
+
+          if (prevItem) {
+            this.db
+              .prepare("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?")
+              .run(prevItem.id);
+          }
+
+          const itemId = `itm_${randomUUID()}`;
+          if (primaryItemId === null) primaryItemId = itemId;
+          const itemTextHash = sha256Hex(subItem.text);
+          this.db
+            .prepare(
+              `INSERT INTO item(
                id, scope, artifact_id, logical_id, revision, supersedes_id, branch_status,
                source, account_id, envelope_id, synthetic_key, id_quality, kind,
                author_raw, source_url, git_commit_sha, sent_at, ingested_at,
-               text, context_header, text_hash, raw_ref, raw_sha256, parser_version, trust
-             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            itemId,
-            input.scope,
-            artifactId,
-            logicalId,
-            nextRevision,
-            prevItem ? prevItem.id : null,
-            input.modality,
-            this.studioDb.defaultAccountId,
-            envelopeId,
-            `${input.canonicalKey}:${subItem.itemKind}:${itemId}`,
-            subItem.itemKind,
-            input.authorOrChannel ?? null,
-            input.canonicalUrl ?? null,
-            input.repoCommitSha ?? null,
-            input.publishedAt ?? now,
-            now,
-            subItem.text,
-            subItem.contextHeader ?? input.title,
-            itemTextHash,
-            input.rawSubmittedRef,
-            snapshotSha256 ?? itemTextHash,
-            subItem.parserVersion ?? input.extractorUsed,
-            effectiveTrust,
-          );
+               text, context_header, text_hash, raw_ref, raw_sha256, parser_version,
+               license_spdx, clean_room_tier, trust
+             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              itemId,
+              input.scope,
+              artifactId,
+              logicalId,
+              nextRevision,
+              prevItem ? prevItem.id : null,
+              input.modality,
+              this.studioDb.defaultAccountId,
+              envelopeId,
+              `${input.canonicalKey}:${subItem.itemKind}:${itemId}`,
+              subItem.itemKind,
+              safeAuthor ?? null,
+              input.canonicalUrl ?? null,
+              input.repoCommitSha ?? null,
+              input.publishedAt ?? now,
+              now,
+              subItem.text,
+              subItem.contextHeader ?? safeTitle,
+              itemTextHash,
+              safeRawRef,
+              snapshotSha256 ?? itemTextHash,
+              subItem.parserVersion ?? input.extractorUsed,
+              licenseSpdx,
+              cleanRoomTier,
+              effectiveTrust,
+            );
 
-        const attMap = new Map<string, string>();
-        for (const att of subItem.attachments ?? []) {
-          const attId = att.id ?? `att_${randomUUID()}`;
-          let attEnvId: string | null = null;
-          if (att.rawData) {
-            attEnvId = `env_${randomUUID().replace(/-/g, "")}`;
-            const sealed = sealEnvelope(this.studioDb.vaultDir, attEnvId, att.rawData);
-            this.db
-              .prepare(
-                `INSERT INTO vault_envelope(
+          const attMap = new Map<string, string>();
+          for (const att of subItem.attachments ?? []) {
+            const attId = `att_${randomUUID()}`;
+            let attEnvId: string | null = null;
+            if (att.rawData) {
+              attEnvId = `env_${randomUUID().replace(/-/g, "")}`;
+              const sealed = sealEnvelope(this.studioDb.vaultDir, attEnvId, att.rawData);
+              createdEnvIds.push(attEnvId);
+              this.db
+                .prepare(
+                  `INSERT INTO vault_envelope(
                    id, scope, source, account_id, key_id, cipher, vault_path,
                    ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
                  ) VALUES (?, ?, ?, ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
-              )
-              .run(
-                attEnvId,
-                input.scope,
-                att.kind,
-                this.studioDb.defaultAccountId,
-                sealed.keyId,
-                sealed.vaultPath,
-                sealed.ciphertextSha256,
-                sealed.plaintextBytes,
-                now,
-              );
-          }
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO attachment(
+                )
+                .run(
+                  attEnvId,
+                  input.scope,
+                  att.kind,
+                  this.studioDb.defaultAccountId,
+                  sealed.keyId,
+                  sealed.vaultPath,
+                  sealed.ciphertextSha256,
+                  sealed.plaintextBytes,
+                  now,
+                );
+            }
+            this.db
+              .prepare(
+                `INSERT INTO attachment(
                  id, item_id, envelope_id, sha256, mime, bytes, filename, kind, text_extracted, extractor
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              attId,
-              itemId,
-              attEnvId,
-              att.sha256,
-              att.mime,
-              att.bytes,
-              att.filename,
-              att.kind,
-              att.textExtracted ?? null,
-              att.extractor,
-            );
-          attMap.set(attId, attId);
-        }
+              )
+              .run(
+                attId,
+                itemId,
+                attEnvId,
+                att.sha256,
+                att.mime,
+                att.bytes,
+                att.filename,
+                att.kind,
+                att.textExtracted ?? null,
+                att.extractor,
+              );
+            if (att.id) attMap.set(att.id, attId);
+            attMap.set(attId, attId);
+          }
 
-        const spansToInsert =
-          subItem.spans.length > 0
-            ? subItem.spans
-            : chunkStructuredMarkdown({
-                title: input.title,
-                text: subItem.text,
-              });
+          const spansToInsert =
+            subItem.spans.length > 0
+              ? subItem.spans
+              : chunkStructuredMarkdown({
+                  title: safeTitle,
+                  text: subItem.text,
+                });
 
-        const insertSpan = this.db.prepare(
-          `INSERT INTO span(
+          const insertSpan = this.db.prepare(
+            `INSERT INTO span(
              id, scope, item_id, ordinal, start_offset, end_offset, text, context_header,
              text_hash, section_path, time_start_ms, time_end_ms, page_number,
              file_path, symbol_name, keyframe_attachment_id, parser_version
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-
-        for (let idx = 0; idx < spansToInsert.length; idx++) {
-          const sp = spansToInsert[idx] as BuiltSpan;
-          const spanId = `spn_${randomUUID()}`;
-          insertSpan.run(
-            spanId,
-            input.scope,
-            itemId,
-            idx,
-            sp.startOffset,
-            sp.endOffset,
-            sp.text,
-            sp.contextHeader,
-            sp.textHash,
-            sp.sectionPath,
-            sp.timeStartMs,
-            sp.timeEndMs,
-            sp.pageNumber,
-            sp.filePath,
-            sp.symbolName,
-            sp.keyframeAttachmentId && attMap.has(sp.keyframeAttachmentId)
-              ? sp.keyframeAttachmentId
-              : null,
-            subItem.parserVersion ?? input.extractorUsed,
           );
-          totalSpans += 1;
-        }
 
-        if (input.unresolvedLinks && input.unresolvedLinks.length > 0) {
-          const insertLink = this.db.prepare(
-            `INSERT OR IGNORE INTO unresolved_link(
-               id, scope, from_item_id, raw_target, target_kind, canonical_target_key, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          );
-          for (const ul of input.unresolvedLinks) {
-            insertLink.run(
-              `lnk_${randomUUID()}`,
+          for (let idx = 0; idx < spansToInsert.length; idx++) {
+            const sp = spansToInsert[idx] as BuiltSpan;
+            const spanId = `spn_${randomUUID()}`;
+            insertSpan.run(
+              spanId,
               input.scope,
               itemId,
-              ul.rawTarget,
-              ul.targetKind,
-              ul.canonicalTargetKey ?? null,
-              now,
+              idx,
+              sp.startOffset,
+              sp.endOffset,
+              sp.text,
+              sp.contextHeader,
+              sp.textHash,
+              sp.sectionPath,
+              sp.timeStartMs,
+              sp.timeEndMs,
+              sp.pageNumber,
+              sp.filePath,
+              sp.symbolName,
+              sp.keyframeAttachmentId ? (attMap.get(sp.keyframeAttachmentId) ?? null) : null,
+              subItem.parserVersion ?? input.extractorUsed,
             );
+            totalSpans += 1;
+          }
+
+          if (input.unresolvedLinks && input.unresolvedLinks.length > 0) {
+            const insertLink = this.db.prepare(
+              `INSERT OR IGNORE INTO unresolved_link(
+               id, scope, from_item_id, raw_target, target_kind, canonical_target_key, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            );
+            for (const ul of input.unresolvedLinks) {
+              insertLink.run(
+                `lnk_${randomUUID()}`,
+                input.scope,
+                itemId,
+                ul.rawTarget,
+                ul.targetKind,
+                ul.canonicalTargetKey ?? null,
+                now,
+              );
+            }
           }
         }
-      }
 
-      if (existingArtifactRow) {
-        this.db
-          .prepare(
-            `UPDATE artifact
+        if (existingArtifactRow) {
+          this.db
+            .prepare(
+              `UPDATE artifact
              SET title = ?, author_or_channel = COALESCE(?, author_or_channel),
                  last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
                  http_status = COALESCE(?, http_status),
@@ -788,53 +833,63 @@ export class StudioHub {
                  license_spdx = ?, clean_room_tier = ?,
                  current_item_id = COALESCE(?, current_item_id)
              WHERE id = ?`,
-          )
-          .run(
-            input.title,
-            input.authorOrChannel ?? null,
-            now,
-            now,
-            input.httpStatus ?? null,
-            input.httpEtag ?? null,
-            input.httpLastModified ?? null,
-            envelopeId,
-            snapshotSha256,
-            input.snapshotFormat ?? null,
-            input.repoCommitSha ?? null,
-            licenseSpdx,
-            cleanRoomTier,
-            primaryItemId,
-            artifactId,
-          );
-      } else if (primaryItemId !== null) {
-        this.db
-          .prepare("UPDATE artifact SET current_item_id = ? WHERE id = ?")
-          .run(primaryItemId, artifactId);
-      }
+            )
+            .run(
+              safeTitle,
+              safeAuthor ?? null,
+              now,
+              now,
+              input.httpStatus ?? null,
+              input.httpEtag ?? null,
+              input.httpLastModified ?? null,
+              envelopeId,
+              snapshotSha256,
+              input.snapshotFormat ?? null,
+              input.repoCommitSha ?? null,
+              licenseSpdx,
+              cleanRoomTier,
+              primaryItemId,
+              artifactId,
+            );
+        } else if (primaryItemId !== null) {
+          this.db
+            .prepare("UPDATE artifact SET current_item_id = ? WHERE id = ?")
+            .run(primaryItemId, artifactId);
+        }
 
-      if (secretsBlocked > 0) {
-        this.recordAudit({
-          actor: principal.id,
-          action: "ingest",
-          scope: input.scope,
-          resultCount: secretsBlocked,
-          detail: `redacted ${secretsBlocked} pre-ingest secrets`,
-        });
-      }
+        if (secretsBlocked > 0) {
+          this.recordAudit({
+            actor: principal.id,
+            action: "ingest",
+            scope: input.scope,
+            resultCount: secretsBlocked,
+            detail: `redacted ${secretsBlocked} pre-ingest secrets`,
+          });
+        }
 
-      const artifact = this.readArtifactById(artifactId) as Artifact;
-      const capRow = this.db
-        .prepare("SELECT * FROM capture_event WHERE id = ?")
-        .get(captureId) as Record<string, unknown>;
-      return {
-        artifact,
-        captureEvent: this.mapCaptureEvent(capRow),
-        deduped: false,
-        revision: maxRevision,
-        secretsBlocked,
-        spanCount: totalSpans,
-      };
-    });
+        const artifact = this.readArtifactById(artifactId) as Artifact;
+        const capRow = this.db
+          .prepare("SELECT * FROM capture_event WHERE id = ?")
+          .get(captureId) as Record<string, unknown>;
+        return {
+          artifact,
+          captureEvent: this.mapCaptureEvent(capRow),
+          deduped: false,
+          revision: maxRevision,
+          secretsBlocked,
+          spanCount: totalSpans,
+        };
+      });
+    } catch (err) {
+      for (const eid of createdEnvIds) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, eid);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw err;
+    }
   }
 
   private readArtifactById(id: string): Artifact | undefined {
@@ -1007,14 +1062,16 @@ export class StudioHub {
       filterSql += " AND a.freshness_status = 'fresh'";
     }
 
+    const tierExpr =
+      "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
     const cleanRoomSql =
       effectiveMode === "unrestricted"
         ? "1=1"
         : effectiveMode === "standard"
-          ? "(a.modality NOT IN ('github_repo','local_doc') OR a.clean_room_tier IN ('permissive','weak_copyleft','strong_copyleft','owner_authored'))"
+          ? `(a.modality NOT IN ('github_repo','local_doc') OR ${tierExpr} IN ('permissive','weak_copyleft','strong_copyleft','owner_authored'))`
           : `(a.modality NOT IN ('github_repo','local_doc')
-              OR a.clean_room_tier IN ('permissive','owner_authored')
-              OR (a.clean_room_tier IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
+              OR ${tierExpr} IN ('permissive','owner_authored')
+              OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
 
     const candidates = this.db
       .prepare(
@@ -1030,8 +1087,8 @@ export class StudioHub {
            a.canonical_key,
            a.repo_full_name,
            a.repo_commit_sha,
-           a.license_spdx,
-           a.clean_room_tier,
+           COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
+           ${tierExpr} AS clean_room_tier,
            a.freshness_status,
            i.trust,
            i.revision,
@@ -1400,7 +1457,7 @@ export class StudioHub {
 
     const spanRows = this.db
       .prepare(
-        `SELECT s.*, i.kind AS item_kind, i.revision, i.trust
+        `SELECT s.*, i.kind AS item_kind, i.revision, i.trust, i.clean_room_tier AS item_clean_room_tier
          FROM span s
          JOIN item i ON i.id = s.item_id
          WHERE i.artifact_id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
@@ -1412,7 +1469,9 @@ export class StudioHub {
     const attachmentIds = new Set<string>();
     for (const r of spanRows) {
       const kind = r["item_kind"] as ItemKind;
-      if (!isCleanRoomVisible(effectiveMode, artifact.cleanRoomTier, kind, isRepoLike)) continue;
+      const itemTier = (r["item_clean_room_tier"] as CleanRoomTier | undefined) ?? "unknown";
+      const effectiveTier = itemTier !== "unknown" ? itemTier : artifact.cleanRoomTier;
+      if (!isCleanRoomVisible(effectiveMode, effectiveTier, kind, isRepoLike)) continue;
       const attId = (r["keyframe_attachment_id"] as string | null) ?? null;
       if (attId) attachmentIds.add(attId);
       visibleSpans.push({
@@ -2044,16 +2103,10 @@ export class StudioHub {
     this.db.prepare("UPDATE fact SET status = 'rejected' WHERE id = ?").run(factId);
   }
 
-  private computePurgeConfirmToken(
-    artifactId: string,
-    scope: string,
-    canonicalKey: string,
-  ): string {
+  private hashPurgeNonce(nonce: string, principalId: string, artifactId: string): string {
     return createHash("sha256")
-      .update(`${artifactId}::${scope}::${canonicalKey}`, "utf8")
-      .digest("hex")
-      .slice(0, 8)
-      .toUpperCase();
+      .update(`${nonce.trim().toUpperCase()}::${principalId}::${artifactId}`, "utf8")
+      .digest("hex");
   }
 
   planPurge(principal: StudioPrincipal, artifactId: string): PurgePlan {
@@ -2127,11 +2180,32 @@ export class StudioHub {
         .all(artifactId) as { slug: string }[]
     ).map((r) => r.slug);
 
+    // CSPRNG unpredictable single-use confirmation token (5-minute TTL, persisted in deletion_ledger plan).
+    const now = this.clock.now();
+    const confirmToken = randomBytes(8).toString("hex").toUpperCase();
+    const nonceHash = this.hashPurgeNonce(confirmToken, principal.id, artifactId);
+    this.db
+      .prepare(
+        `INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json)
+         VALUES (?, ?, ?, 'owner_purge_plan', 'pending', ?)`,
+      )
+      .run(
+        `plan_${randomUUID()}`,
+        art.scope,
+        now,
+        JSON.stringify({
+          nonceHash,
+          principalId: principal.id,
+          artifactId,
+          expiresAt: now + 300_000,
+        }),
+      );
+
     return {
       artifactId,
       scope: art.scope,
       canonicalKey: art.canonicalKey,
-      confirmToken: this.computePurgeConfirmToken(art.id, art.scope, art.canonicalKey),
+      confirmToken,
       itemsCount: items.length,
       spansCount: spans,
       attachmentsCount: attachments,
@@ -2141,44 +2215,163 @@ export class StudioHub {
     };
   }
 
-  executePurge(principal: StudioPrincipal, artifactId: string, confirmToken: string): PurgeReceipt {
+  async executePurge(
+    principal: StudioPrincipal,
+    artifactId: string,
+    confirmToken: string,
+  ): Promise<PurgeReceipt> {
     const art = this.readArtifactById(artifactId);
     if (!art) throw new MemoryNotFoundError();
     this.requireOwnedScope(principal, art.scope);
 
-    const expected = this.computePurgeConfirmToken(art.id, art.scope, art.canonicalKey);
-    if (confirmToken.trim().toUpperCase() !== expected) {
+    const now = this.clock.now();
+    const candidateHash = Buffer.from(
+      this.hashPurgeNonce(confirmToken, principal.id, artifactId),
+      "hex",
+    );
+    const pendingPlans = this.db
+      .prepare(
+        "SELECT id, proof_json FROM deletion_ledger WHERE scope = ? AND status = 'pending' AND reason = 'owner_purge_plan' ORDER BY requested_at DESC LIMIT 50",
+      )
+      .all(art.scope) as { id: string; proof_json: string | null }[];
+
+    let matchedPlanId: string | undefined;
+    for (const p of pendingPlans) {
+      if (!p.proof_json) continue;
+      try {
+        const meta = JSON.parse(p.proof_json) as {
+          nonceHash?: string;
+          principalId?: string;
+          artifactId?: string;
+          expiresAt?: number;
+        };
+        if (
+          meta.principalId === principal.id &&
+          meta.artifactId === artifactId &&
+          typeof meta.expiresAt === "number" &&
+          meta.expiresAt > now &&
+          typeof meta.nonceHash === "string"
+        ) {
+          const expectedBuf = Buffer.from(meta.nonceHash, "hex");
+          if (
+            expectedBuf.length === candidateHash.length &&
+            timingSafeEqual(expectedBuf, candidateHash)
+          ) {
+            matchedPlanId = p.id;
+            break;
+          }
+        }
+      } catch {
+        // ignore invalid proof JSON
+      }
+    }
+    if (!matchedPlanId) {
       throw new ScopeDeniedError("own");
     }
 
-    const now = this.clock.now();
-    const ledgerId = `del_${randomUUID()}`;
+    // Collect dependencies BEFORE deleting anything in SQLite.
+    const itemRows = this.db
+      .prepare("SELECT id, envelope_id FROM item WHERE artifact_id = ?")
+      .all(artifactId) as { id: string; envelope_id: string | null }[];
     const envelopeIds: string[] = [];
+    if (art.snapshotEnvelopeId) envelopeIds.push(art.snapshotEnvelopeId);
+    const itemIds = itemRows.map((r) => {
+      if (r.envelope_id) envelopeIds.push(r.envelope_id);
+      return r.id;
+    });
 
-    this.runImmediate(() => {
-      if (art.snapshotEnvelopeId) envelopeIds.push(art.snapshotEnvelopeId);
-      const itemRows = this.db
-        .prepare("SELECT id, envelope_id FROM item WHERE artifact_id = ?")
-        .all(artifactId) as { id: string; envelope_id: string | null }[];
-      const itemIds = itemRows.map((r) => {
-        if (r.envelope_id) envelopeIds.push(r.envelope_id);
-        return r.id;
-      });
-      if (itemIds.length > 0) {
-        const attRows = this.db
-          .prepare(
-            `SELECT envelope_id FROM attachment WHERE item_id IN (${itemIds.map(() => "?").join(", ")}) AND envelope_id IS NOT NULL`,
-          )
-          .all(...itemIds) as { envelope_id: string }[];
-        for (const a of attRows) envelopeIds.push(a.envelope_id);
+    let bridgedMemoryIds: string[] = [];
+    let affectedDossierIds: string[] = [];
+    if (itemIds.length > 0) {
+      const ph = itemIds.map(() => "?").join(", ");
+      const attRows = this.db
+        .prepare(
+          `SELECT envelope_id FROM attachment WHERE item_id IN (${ph}) AND envelope_id IS NOT NULL`,
+        )
+        .all(...itemIds) as { envelope_id: string }[];
+      for (const a of attRows) envelopeIds.push(a.envelope_id);
+
+      const bridgeRows = this.db
+        .prepare(
+          `SELECT DISTINCT relembra_memory_id FROM memory_citation_bridge
+           WHERE item_id IN (${ph}) AND redacted_at IS NULL`,
+        )
+        .all(...itemIds) as { relembra_memory_id: string }[];
+      bridgedMemoryIds = bridgeRows.map((r) => r.relembra_memory_id);
+
+      const dRows = this.db
+        .prepare(
+          `SELECT DISTINCT d.id FROM dossier d
+           JOIN dossier_claim dc ON dc.dossier_id = d.id
+           JOIN dossier_claim_source dcs ON dcs.claim_id = dc.id
+           WHERE dcs.item_id IN (${ph})`,
+        )
+        .all(...itemIds) as { id: string }[];
+      affectedDossierIds = dRows.map((r) => r.id);
+    }
+    const matrixRows = this.db
+      .prepare(
+        `SELECT DISTINCT cm.id FROM comparison_matrix cm
+         JOIN comparison_cell cc ON cc.matrix_id = cm.id
+         WHERE cc.artifact_id = ?`,
+      )
+      .all(artifactId) as { id: string }[];
+    const affectedMatrixIds = matrixRows.map((r) => r.id);
+    const uniqueEnvs = [...new Set(envelopeIds)];
+
+    // Redact bridged Layer 3 relembra memories cleanly first!
+    const memResults: { readonly memoryId: string; readonly ok: boolean }[] = [];
+    for (const memId of bridgedMemoryIds) {
+      try {
+        await this.relembra.redact(principal, { memoryId: memId });
+        memResults.push({ memoryId: memId, ok: true });
+      } catch {
+        memResults.push({ memoryId: memId, ok: false });
       }
-      const uniqueEnvs = [...new Set(envelopeIds)];
+    }
+
+    const ledgerId = `del_${randomUUID()}`;
+    this.runImmediate(() => {
+      // Consume one-use purge plan nonce cleanly
+      this.db
+        .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
+        .run(now, matchedPlanId);
 
       this.db
         .prepare(
           "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status) VALUES (?, ?, ?, 'owner_purge', 'running')",
         )
         .run(ledgerId, art.scope, now);
+
+      // Scrub readable body text on derived dossiers/matrices before artifact cascade deletes links
+      for (const did of affectedDossierIds) {
+        this.db
+          .prepare(
+            "UPDATE dossier SET status = 'stale', stale_reason = 'source_purged', body_markdown = '[Conteúdo removido após purga verificável do artefato-fonte]', updated_at = ? WHERE id = ?",
+          )
+          .run(now, did);
+        this.db
+          .prepare(
+            "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'dossier', ?, 'purged', 'rebuild', ?)",
+          )
+          .run(`dt_${randomUUID()}`, ledgerId, did, now);
+      }
+
+      for (const mid of affectedMatrixIds) {
+        this.db
+          .prepare(
+            "UPDATE comparison_cell SET value_text = '[purged]', verdict_status = CASE WHEN verdict_status = 'missing' THEN 'missing' ELSE 'stale' END, updated_at = ? WHERE matrix_id = ? AND artifact_id = ?",
+          )
+          .run(now, mid, artifactId);
+      }
+
+      for (const mr of memResults) {
+        this.db
+          .prepare(
+            "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'relembra_memory', ?, ?, 'relembra_redact', ?)",
+          )
+          .run(`dt_${randomUUID()}`, ledgerId, mr.memoryId, mr.ok ? "purged" : "failed", now);
+      }
 
       // Step 1: hidden (soft delete)
       this.db.prepare("UPDATE artifact SET deleted_at = ? WHERE id = ?").run(now, artifactId);
@@ -2190,7 +2383,6 @@ export class StudioHub {
         .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
 
       // Step 2: unindexed (hard delete cascades items/spans/FTS5/trigram & records derived_purge_trail)
-      // Must detach attachment.envelope_id and artifact.snapshot_envelope_id? artifact delete cascades items/attachments.
       this.db.prepare("DELETE FROM artifact WHERE id = ?").run(artifactId);
       this.db
         .prepare(
@@ -2198,40 +2390,49 @@ export class StudioHub {
         )
         .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
 
-      // Step 3: envelope_shredded
-      for (const envId of uniqueEnvs) {
-        shredEnvelope(this.studioDb.vaultDir, envId);
-        this.db.prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?").run(now, envId);
-        this.db
-          .prepare(
-            "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'envelope', ?, 'envelope_shredded', 'key_zeroized', ?)",
-          )
-          .run(`dt_${randomUUID()}`, ledgerId, envId, now);
-      }
-
-      // Advance wal_scrub counter before leaving transaction
       this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
     });
 
-    // Step 4: wal_purged (VACUUM + wal_checkpoint(TRUNCATE) === [0, 0, 0])
+    // Step 3: shred vault files ONLY AFTER SQLite commit succeeds (HIGH 7 guarantee)!
+    let envFailed = 0;
+    for (const envId of uniqueEnvs) {
+      let ok = false;
+      try {
+        shredEnvelope(this.studioDb.vaultDir, envId);
+        ok = true;
+      } catch {
+        envFailed += 1;
+      }
+      this.db.prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?").run(now, envId);
+      this.db
+        .prepare(
+          "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'envelope', ?, ?, 'key_zeroized', ?)",
+        )
+        .run(`dt_${randomUUID()}`, ledgerId, envId, ok ? "envelope_shredded" : "failed", now);
+    }
+
+    const memFailed = memResults.filter((m) => !m.ok).length;
     const redactedCount = (
       this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
     ).redacted;
-
-    this.db.exec("VACUUM");
-    this.studioDb.walCheckpointTruncate();
     this.db
       .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
       .run(redactedCount);
-    const walFinal = this.studioDb.walCheckpointTruncate();
+
+    // Step 4: VACUUM + initial checkpoint + audit + ledger writes, THEN final truncate checkpoint!
+    this.db.exec("VACUUM");
+    const walCheck1 = this.studioDb.walCheckpointTruncate();
     const integrity = this.studioDb.checkIntegrity();
 
     const walPurged =
-      walFinal[0] === 0 &&
-      walFinal[1] === 0 &&
-      walFinal[2] === 0 &&
+      envFailed === 0 &&
+      memFailed === 0 &&
+      walCheck1[0] === 0 &&
+      walCheck1[1] === 0 &&
+      walCheck1[2] === 0 &&
       integrity.dbOk &&
       integrity.ftsOk;
+
     const finishedAt = this.clock.now();
     this.db
       .prepare(
@@ -2241,8 +2442,8 @@ export class StudioHub {
       .run(
         `dt_${randomUUID()}`,
         ledgerId,
-        walPurged ? "wal_purged" : "partial",
-        JSON.stringify({ walFinal, integrity }),
+        walPurged ? "wal_purged" : "failed",
+        JSON.stringify({ walCheck1, integrity, envFailed, memFailed }),
         finishedAt,
       );
 
@@ -2253,7 +2454,7 @@ export class StudioHub {
       .run(
         walPurged ? "done" : "partial",
         finishedAt,
-        JSON.stringify({ walFinal, integrity }),
+        JSON.stringify({ walCheck1, integrity, envFailed, memFailed }),
         ledgerId,
       );
 
@@ -2264,6 +2465,10 @@ export class StudioHub {
       resultCount: 1,
       detail: `purged ${art.canonicalKey}`,
     });
+
+    // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
+    const walFinal = this.studioDb.walCheckpointTruncate();
+    const finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
 
     const targets = (
       this.db
@@ -2287,7 +2492,7 @@ export class StudioHub {
       ledgerId,
       artifactId,
       scope: art.scope,
-      stateReached: walPurged ? "wal_purged" : "partial",
+      stateReached: finalOk ? "wal_purged" : "partial",
       walCheckpoint: walFinal,
       integrityOk: integrity.dbOk && integrity.ftsOk,
       targets,

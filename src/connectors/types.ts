@@ -46,7 +46,11 @@ export type CliExecResult = {
 export type CliRunner = (
   cmd: string,
   args: readonly string[],
-  options?: { readonly cwd?: string | undefined; readonly timeoutMs?: number | undefined },
+  options?: {
+    readonly cwd?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  },
 ) => Promise<CliExecResult>;
 
 export interface VideoFixtureInput {
@@ -70,6 +74,7 @@ export interface ConnectorRuntimeOptions {
   readonly allowedPortsForTests?: readonly number[] | undefined;
   readonly customFetcher?: PinnedFetchOptions["customFetcher"] | undefined;
   readonly allowLocalRepoForTests?: boolean | undefined;
+  readonly allowedImportDirs?: readonly string[] | undefined;
   readonly cliRunner?: CliRunner | undefined;
   readonly videoFixture?: VideoFixtureInput | undefined;
   readonly pdfBytes?: Buffer | undefined;
@@ -84,6 +89,7 @@ export interface IngestRequest {
   readonly modality?: Modality | undefined;
   readonly url?: string | undefined;
   readonly filePath?: string | undefined;
+  readonly rawBytesBase64?: string | undefined;
   readonly title?: string | undefined;
   readonly text?: string | undefined;
   readonly authorOrChannel?: string | undefined;

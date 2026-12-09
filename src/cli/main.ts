@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { IngestJobRunner } from "../connectors/runner.js";
@@ -118,7 +118,7 @@ async function main(): Promise<void> {
         "relembra-studio-http": {
           type: "http",
           url: `http://127.0.0.1:${port}/mcp`,
-          headers: { Authorization: "Bearer <COLE_SEU_TOKEN_CSPRNG>" },
+          headers: { Authorization: "Bearer <COLE_SEU_MCP_AGENT_TOKEN>" },
         },
       },
     };
@@ -126,7 +126,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  mkdirSync(dirname(dbPath), { recursive: true });
   const studioDb = openStudioDatabase({ dbPath, vaultDir });
   const hub = new StudioHub({ studioDb });
 
@@ -177,11 +176,13 @@ async function main(): Promise<void> {
         if (!whySaved) {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
+        const allowedImportDirs = filePath ? [realpathSync(dirname(resolve(filePath)))] : undefined;
         const runner = new IngestJobRunner({
           hub,
-          defaultRuntime: hasFlag(argv, "allow-loopback")
-            ? { allowLoopbackForTests: true }
-            : undefined,
+          defaultRuntime: {
+            ...(hasFlag(argv, "allow-loopback") ? { allowLoopbackForTests: true } : {}),
+            ...(allowedImportDirs ? { allowedImportDirs } : {}),
+          },
         });
         const res = await runner.submitAndWait(owner, {
           scope,
@@ -243,7 +244,7 @@ async function main(): Promise<void> {
           console.log(JSON.stringify({ mode: "dry_run_plan", plan }, null, 2));
           return;
         }
-        const receipt = hub.executePurge(owner, artifactId, confirm);
+        const receipt = await hub.executePurge(owner, artifactId, confirm);
         console.log(JSON.stringify({ mode: "purged", receipt }, null, 2));
         return;
       }
@@ -270,10 +271,18 @@ async function main(): Promise<void> {
 
       case "serve": {
         const port = Number.parseInt(getFlag(argv, "port") ?? "4318", 10);
-        const token =
+        const ownerToken =
           getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"] ?? generateCsprngToken();
+        let mcpAgentToken =
+          getFlag(argv, "agent-token") ??
+          process.env["RELEMBRA_STUDIO_AGENT_TOKEN"] ??
+          generateCsprngToken();
+        while (mcpAgentToken === ownerToken) {
+          mcpAgentToken = generateCsprngToken();
+        }
         const tokenStore = new TokenPolicyStore();
-        tokenStore.register(token, owner);
+        tokenStore.register(ownerToken, owner);
+        tokenStore.register(mcpAgentToken, buildAgentPrincipal(allScopes));
         const handle = await startStudioHttpServer({
           hub,
           tokenStore,
@@ -290,15 +299,23 @@ async function main(): Promise<void> {
             url: handle.url,
             dbPath,
             vaultDir,
-            tokenHint: `${token.slice(0, 8)}...`,
+            tokenHint: `${ownerToken.slice(0, 8)}...`,
+            ownerTokenHint: `${ownerToken.slice(0, 8)}...`,
+            agentTokenHint: `${mcpAgentToken.slice(0, 8)}...`,
             hasUi: existsSync(
               join(dirname(import.meta.url.replace("file://", "")), "..", "ui", "index.html"),
             ),
           }),
         );
-        // Never print raw CSPRNG secret token in logs unless --print-token is explicitly passed by local caller!
+        // Never print raw CSPRNG secret tokens in logs unless --print-token is explicitly passed by local caller!
         if (hasFlag(argv, "print-token")) {
-          console.log(JSON.stringify({ bearerToken: token }));
+          console.log(
+            JSON.stringify({
+              bearerToken: ownerToken,
+              ownerBearerToken: ownerToken,
+              mcpAgentToken,
+            }),
+          );
         }
         await new Promise<void>((resolveStop) => {
           const shutdown = () => {

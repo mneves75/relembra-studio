@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalizeRef } from "../src/security/canonicalize.js";
+import { canonicalizeRef, redactUrlSecrets } from "../src/security/canonicalize.js";
 import {
   LicenseFirewallError,
   resolveSpdxAndTier,
@@ -11,7 +11,12 @@ import {
   validateHostAndOrigin,
 } from "../src/security/policy.js";
 import { scanAndRedactSecrets } from "../src/security/secrets.js";
-import { resolveAndPin, resolveAndPinFetch, SsrfBlockedError } from "../src/security/ssrf.js";
+import {
+  resolveAndPin,
+  resolveAndPinFetch,
+  SsrfBlockedError,
+  startSsrfPinningProxy,
+} from "../src/security/ssrf.js";
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../src/security/vault.js";
 import type { StudioPrincipal } from "../src/types.js";
 
@@ -236,5 +241,46 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
         new Set(["http://127.0.0.1:4173"]),
       ).ok,
     ).toBe(false);
+    expect(
+      validateHostAndOrigin(
+        { host: "127.0.0.1:9999" },
+        new Set(["127.0.0.1:4173"]),
+        new Set(["http://127.0.0.1:4173"]),
+      ).ok,
+    ).toBe(false);
+    expect(resolveSpdxAndTier("Acme-Proprietary-1.0").cleanRoomTier).toBe("unknown");
+
+    const scrubbedUrl = redactUrlSecrets("https://u:p@example.com/a?api_key=xyz&ok=1#token=secret");
+    expect(scrubbedUrl).not.toContain("u:p@");
+    expect(scrubbedUrl).not.toContain("xyz");
+    expect(scrubbedUrl).not.toContain("#token=secret");
+    expect(scrubbedUrl).toContain("ok=1");
+  });
+
+  test("loopback SSRF pinning proxy blocks CGNAT CONNECT tunnels with 403", async () => {
+    const proxy = await startSsrfPinningProxy();
+    try {
+      const status = await new Promise<number>((resolveStatus, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: proxy.port,
+          method: "CONNECT",
+          path: "100.64.0.1:443",
+        });
+        req.on("connect", (res, socket) => {
+          socket.destroy();
+          resolveStatus(res.statusCode ?? 0);
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(403);
+    } finally {
+      await proxy.close();
+    }
   });
 });

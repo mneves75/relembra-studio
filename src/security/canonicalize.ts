@@ -52,6 +52,50 @@ export const SENSITIVE_QUERY_EXACT = new Set([
   "client_secret",
 ]);
 
+const SENSITIVE_FRAGMENT_RE = /(?:token|secret|key|auth|sig|password)=/i;
+
+/**
+ * Strips userinfo, sensitive query parameters, and token-bearing URL fragments before persisting rawSubmittedRef.
+ */
+export function redactUrlSecrets(rawRef: string): string {
+  const trimmed = rawRef.trim();
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+    return rawRef;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return rawRef;
+  }
+  let changed = false;
+  if (parsed.username !== "" || parsed.password !== "") {
+    parsed.username = "";
+    parsed.password = "";
+    changed = true;
+  }
+  let searchChanged = false;
+  const updatedParams = new URLSearchParams();
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (SENSITIVE_QUERY_EXACT.has(k.toLowerCase())) {
+      updatedParams.append(k, "[REDACTED]");
+      searchChanged = true;
+      changed = true;
+    } else {
+      updatedParams.append(k, v);
+    }
+  }
+  if (searchChanged) {
+    parsed.search = updatedParams.toString();
+  }
+  if (parsed.hash && SENSITIVE_FRAGMENT_RE.test(parsed.hash)) {
+    parsed.hash = "";
+    changed = true;
+  }
+  return changed ? parsed.toString() : rawRef;
+}
+
 const GITHUB_RESERVED_OWNERS = new Set([
   "about",
   "apps",

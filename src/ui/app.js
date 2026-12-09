@@ -12,9 +12,13 @@ function setToken(tok) {
 
 // Allow local loopback launch via #token=<tok>, then strip fragment immediately from URL
 if (window.location.hash.startsWith("#token=")) {
-  const tok = decodeURIComponent(window.location.hash.slice("#token=".length));
-  setToken(tok);
+  const rawToken = window.location.hash.slice("#token=".length);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  try {
+    setToken(decodeURIComponent(rawToken));
+  } catch {
+    setToken(rawToken);
+  }
 }
 
 const liveStatus = document.getElementById("live-status");
@@ -187,6 +191,18 @@ async function openZoom(query) {
               });
               if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
               const blob = await resp.blob();
+              const cd = resp.headers.get("Content-Disposition") || "";
+              const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
+              const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
+              const objectUrl = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.href = objectUrl;
+              link.download = filename;
+              link.rel = "noopener";
+              document.body.append(link);
+              link.click();
+              link.remove();
+              setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
               const msg = `Anexo baixado (${blob.size} bytes). Ticket invalidado após leitura.`;
               announceStatus(msg);
             } catch (err) {
@@ -591,6 +607,36 @@ async function refreshAll() {
 // ---------------------------------------------------------------- SSE Stream via Fetch
 let sseController = null;
 
+function clearProtectedViews() {
+  if (sseController) {
+    sseController.abort();
+    sseController = null;
+  }
+  if (sseIndicator) {
+    sseIndicator.textContent = "Desconectado";
+    sseIndicator.setAttribute("data-state", "offline");
+  }
+  for (const id of [
+    "jobs-tbody",
+    "artifacts-tbody",
+    "search-results-list",
+    "dossiers-list",
+    "matrices-list",
+    "facts-list",
+    "policies-tbody",
+    "audit-tbody",
+    "eval-runs-tbody",
+    "cemetery-tbody",
+  ]) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  document.getElementById("eval-summary")?.replaceChildren();
+  const wakeBox = document.getElementById("wake-output");
+  if (wakeBox) wakeBox.textContent = "Conecte um Bearer token para visualizar memórias.";
+  zoomDialog?.close();
+  purgeDialog?.close();
+}
+
 async function connectSse() {
   if (sseController) sseController.abort();
   const token = getToken();
@@ -762,6 +808,7 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   const tok = document.getElementById("bearer-token-input").value.trim();
   setToken(tok);
   if (!tok) {
+    clearProtectedViews();
     announceStatus("Sessão desconectada.");
     return;
   }
@@ -771,6 +818,8 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
     await refreshAll();
     void connectSse();
   } catch (err) {
+    setToken("");
+    clearProtectedViews();
     announceStatus(`Falha de autenticação: ${err.message}`);
   }
 });
@@ -802,5 +851,9 @@ if (getToken()) {
       await refreshAll();
       void connectSse();
     })
-    .catch((err) => announceStatus(`Token inválido ou expirado: ${err.message}`));
+    .catch((err) => {
+      setToken("");
+      clearProtectedViews();
+      announceStatus(`Token inválido ou expirado: ${err.message}`);
+    });
 }

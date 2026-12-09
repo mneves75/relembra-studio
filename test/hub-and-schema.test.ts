@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
+import { openEnvelope } from "../src/security/vault.js";
 import type { Embedder, StudioPrincipal } from "../src/types.js";
 
 function makePrincipal(
@@ -324,16 +325,22 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         expect(plan.affectedDossiers).toEqual(["wal-zeroization"]);
 
         // Wrong confirmation token refuses.
-        expect(() => hub.executePurge(owner, ingested.artifact.id, "WRONG000")).toThrow();
+        await expect(hub.executePurge(owner, ingested.artifact.id, "WRONG000")).rejects.toThrow();
 
-        const receipt = hub.executePurge(owner, ingested.artifact.id, plan.confirmToken);
+        const receipt = await hub.executePurge(owner, ingested.artifact.id, plan.confirmToken);
         expect(receipt.stateReached).toBe("wal_purged");
         expect(receipt.walCheckpoint).toEqual([0, 0, 0]);
         expect(receipt.integrityOk).toBe(true);
 
         const dossierAfter = hub.getDossierById(owner, dossier.id);
         expect(dossierAfter?.status).toBe("stale");
+        expect(dossierAfter?.bodyMarkdown).not.toContain(firstSpan.citation);
         expect(hub.getDerivedPurgeTrail(owner).length).toBeGreaterThanOrEqual(1);
+
+        // Bridged Layer 3 relembra memory must also be redacted and absent from wake!
+        const wakeAfter = await hub.relembra.wake(agent, {});
+        expect(wakeAfter.memoryIds).not.toContain(promoted.memoryId);
+        expect(wakeAfter.text).not.toContain("VACUUM");
       } finally {
         await studioDb.close();
       }
@@ -406,6 +413,80 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         const res = await hub.search(owner, { query: "vector similarity", mode: "semantic" });
         expect(res.abstained).toBe(false);
         expect(res.hits[0]?.spanId).toBe(spanRow.id);
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("shreds orphan vault envelopes on rolled-back ingest and redacts Buffer HTML secrets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-rollback-"));
+    try {
+      const vaultDir = join(dir, "vault");
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir,
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const owner = makePrincipal("m", ["research/global"], {
+          actorKind: "human",
+          owned: ["research/global"],
+        });
+
+        // 1. Trigger DB rollback AFTER sealEnvelope writes to disk: orphan .env/.dek must be shredded!
+        expect(() =>
+          hub.ingestExtractedArtifact(owner, {
+            opId: "op-rollback",
+            scope: "research/global",
+            modality: "web_article",
+            canonicalKey: "url:https://rollback.example/bad",
+            rawSubmittedRef: "https://rollback.example/bad",
+            whySaved: "Test vault cleanup when SQLite transaction rolls back",
+            title: "Rollback Guard",
+            snapshotContent: Buffer.from("<html>orphan payload</html>", "utf8"),
+            snapshotFormat: "singlefile_html",
+            items: [
+              { itemKind: "invalid_item_kind" as never, text: "Orphan rollback check", spans: [] },
+            ],
+            extractorUsed: "local_readability",
+            ssrfPolicyOk: true,
+          }),
+        ).toThrow();
+        expect(readdirSync(join(vaultDir, "envelopes")).length).toBe(0);
+        expect(readdirSync(join(vaultDir, "keys")).length).toBe(0);
+
+        // 2. Buffer HTML snapshot containing a token secret must be redacted BEFORE sealing in the vault.
+        const saved = hub.ingestExtractedArtifact(owner, {
+          opId: "op-buf-redact",
+          scope: "research/global",
+          modality: "web_article",
+          canonicalKey: "url:https://secret.example/page",
+          rawSubmittedRef: "https://u:p@secret.example/page?api_key=xyz987&ok=1#token=leak",
+          whySaved: "Test Buffer snapshot redaction and rawSubmittedRef scrubbing",
+          title: "Buffer Secret Guard",
+          snapshotContent: Buffer.from(
+            "<p>Token ghp_0123456789abcdefghijklmnopqrstuvwxyz0123</p>",
+            "utf8",
+          ),
+          snapshotFormat: "singlefile_html",
+          items: [{ itemKind: "web_article", text: "Clean snapshot body", spans: [] }],
+          extractorUsed: "local_readability",
+          ssrfPolicyOk: true,
+        });
+        expect(saved.captureEvent.rawSubmittedRef).not.toContain("xyz987");
+        expect(saved.captureEvent.rawSubmittedRef).not.toContain("u:p@");
+        expect(saved.captureEvent.rawSubmittedRef).not.toContain("#token=leak");
+
+        const envRow = studioDb.db
+          .prepare("SELECT id FROM vault_envelope WHERE scope = 'research/global' LIMIT 1")
+          .get() as { id: string } | undefined;
+        if (!envRow) throw new Error("expected vault_envelope row");
+        const plain = openEnvelope(vaultDir, envRow.id).toString("utf8");
+        expect(plain).not.toContain("ghp_012345");
+        expect(plain).toContain("[REDACTED");
       } finally {
         await studioDb.close();
       }

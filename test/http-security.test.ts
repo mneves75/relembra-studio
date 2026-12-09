@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MCP_PROTOCOL_VERSION } from "relembra";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
@@ -210,6 +211,72 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             headers: { Authorization: `Bearer ${token}` },
           });
           expect(replayDownload.status).toBe(404);
+
+          // 6. Wrong-port and portless Host header MUST be rejected with 403.
+          const wrongPortHost = await rawHttpGet(srv.port, "/api/health", {
+            Host: `127.0.0.1:${srv.port + 1}`,
+          });
+          expect(wrongPortHost.status).toBe(403);
+          const portlessHost = await rawHttpGet(srv.port, "/api/health", {
+            Host: "127.0.0.1",
+          });
+          expect(portlessHost.status).toBe(403);
+
+          // 7. MCP protocol header negotiation & non-owner eval/approve gates.
+          expect(mcpResp.headers.get("mcp-protocol-version")).toBe(MCP_PROTOCOL_VERSION);
+          const badProtoMcp = await fetch(`${srv.url}/mcp`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+              "MCP-Protocol-Version": "1999-01-01",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }),
+          });
+          expect(badProtoMcp.status).toBe(400);
+
+          const agentToken = generateCsprngToken();
+          const agentPrincipal: StudioPrincipal = {
+            id: "http-agent",
+            readable: ["research/global"],
+            writable: ["research/global"],
+            promotable: [],
+            owned: [],
+            pinnable: [],
+            trustCeiling: "agent",
+            cleanRoomMode: "strict_mit",
+            actorKind: "agent",
+            provenance: { agent: "pi", harness: "http", model: "gemini", host: "m5" },
+          };
+          tokenStore.register(agentToken, agentPrincipal);
+
+          const agentEvalGet = await fetch(`${srv.url}/api/eval/runs`, {
+            headers: { Authorization: `Bearer ${agentToken}` },
+          });
+          expect(agentEvalGet.status).toBe(403);
+
+          const agentEvalRun = await fetch(`${srv.url}/api/eval/run`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+            body: "{}",
+          });
+          expect(agentEvalRun.status).toBe(403);
+
+          const zoomInfo = hub.zoomArtifactOrSpan(owner, { artifactId: ing.artifact.id });
+          const sp = zoomInfo.spans[0];
+          if (!sp) throw new Error("expected span");
+          const cand = hub.proposeFactCandidate(agentPrincipal, {
+            scope: "research/global",
+            itemId: sp.itemId,
+            spanId: sp.spanId,
+            proposedText: "HTTP agent cannot approve Layer 3 fact.",
+          });
+          const agentApprove = await fetch(`${srv.url}/api/facts/${cand.id}/approve`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
+            body: "{}",
+          });
+          expect(agentApprove.status).toBe(403);
         } finally {
           await srv.close();
         }

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
+import { ScopeDeniedError } from "relembra";
 import {
   chunkRepoSymbols,
   chunkStructuredMarkdown,
@@ -16,7 +17,7 @@ import {
   LicenseFirewallError,
   resolveSpdxAndTier,
 } from "../security/policy.js";
-import { resolveAndPin, resolveAndPinFetch } from "../security/ssrf.js";
+import { resolveAndPin, resolveAndPinFetch, startSsrfPinningProxy } from "../security/ssrf.js";
 import type { CleanRoomMode, StudioPrincipal } from "../types.js";
 import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -41,7 +42,7 @@ const defaultGitRunner: CliRunner = async (cmd, args, options) => {
       cwd: options?.cwd,
       timeout: options?.timeoutMs ?? 60_000,
       maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: { ...process.env, ...(options?.env ?? {}), GIT_TERMINAL_PROMPT: "0" },
     });
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (err) {
@@ -154,41 +155,29 @@ export function extractSymbolsFromSource(relPath: string, content: string): Repo
 }
 
 function detectSpdxLicenseFromFiles(repoDir: string, relFiles: readonly string[]): string | null {
-  const licensePath = relFiles.find((f) => /^license(?:\.(?:md|txt))?$/i.test(f));
-  if (licensePath) {
-    const txt = readFileSync(join(repoDir, licensePath), "utf8");
-    const upper = txt.toUpperCase();
-    if (upper.includes("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE") && upper.includes("MIT")) {
-      return "MIT";
-    }
-    if (upper.includes("APACHE LICENSE") && upper.includes("VERSION 2.0")) return "Apache-2.0";
-    if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
-    if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 3")) {
-      return "GPL-3.0-only";
-    }
-    if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 2")) {
-      return "GPL-2.0-only";
-    }
-    if (
-      upper.includes("BSD 3-CLAUSE") ||
-      upper.includes("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
-    ) {
-      return "BSD-3-Clause";
-    }
-    if (upper.includes("ISC LICENSE")) return "ISC";
-  }
+  const licensePath = relFiles.find((f) => /^(?:license|copying)(?:\.(?:md|txt))?$/i.test(f));
+  if (!licensePath) return null;
 
-  const pkgPath = join(repoDir, "package.json");
-  if (existsSync(pkgPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { license?: unknown };
-      if (typeof parsed.license === "string" && parsed.license.trim() !== "") {
-        return parsed.license.trim();
-      }
-    } catch {
-      // ignore invalid package.json
-    }
+  const txt = readFileSync(join(repoDir, licensePath), "utf8");
+  const upper = txt.toUpperCase();
+  if (upper.includes("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE") && upper.includes("MIT")) {
+    return "MIT";
   }
+  if (upper.includes("APACHE LICENSE") && upper.includes("VERSION 2.0")) return "Apache-2.0";
+  if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
+  if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 3")) {
+    return "GPL-3.0-only";
+  }
+  if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 2")) {
+    return "GPL-2.0-only";
+  }
+  if (
+    upper.includes("BSD 3-CLAUSE") ||
+    upper.includes("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
+  ) {
+    return "BSD-3-Clause";
+  }
+  if (upper.includes("ISC LICENSE")) return "ISC";
   return null;
 }
 
@@ -252,9 +241,31 @@ export async function extractGitHubRepo(input: {
     }
   }
 
+  if (cloneTarget.startsWith("-")) {
+    throw new Error("invalid git remote URL starting with '-'");
+  }
+
   const tmpParent = mkdtempSync(join(tmpdir(), "rst-gh-"));
   const cloneDir = join(tmpParent, "repo");
   const cli = input.runtime?.cliRunner ?? defaultGitRunner;
+  const proxy =
+    !isLocalFile && !input.runtime?.cliRunner
+      ? await startSsrfPinningProxy({
+          allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
+          allowedPorts: input.runtime?.allowedPortsForTests,
+        })
+      : null;
+  const proxyEnv = proxy
+    ? {
+        HTTP_PROXY: proxy.url,
+        HTTPS_PROXY: proxy.url,
+        ALL_PROXY: proxy.url,
+        http_proxy: proxy.url,
+        https_proxy: proxy.url,
+        all_proxy: proxy.url,
+        NO_PROXY: "",
+      }
+    : undefined;
   try {
     const cloneRes = await cli(
       "git",
@@ -263,15 +274,17 @@ export async function extractGitHubRepo(input: {
         "core.hooksPath=/dev/null",
         "-c",
         "advice.detachedHead=false",
+        ...(proxy ? ["-c", `http.proxy=${proxy.url}`] : []),
         "clone",
         "--depth",
         "1",
         "--filter=blob:none",
         "--sparse",
+        "--",
         cloneTarget,
         cloneDir,
       ],
-      { timeoutMs: 60_000 },
+      { timeoutMs: 60_000, env: proxyEnv },
     );
     if (cloneRes.code !== 0) {
       throw new Error(`git sparse clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
@@ -449,6 +462,7 @@ export async function extractGitHubRepo(input: {
       },
     };
   } finally {
+    if (proxy) await proxy.close();
     rmSync(tmpParent, { recursive: true, force: true });
   }
 }
@@ -466,6 +480,13 @@ export async function checkArtifactFreshness(
 }> {
   const zoom = hub.zoomArtifactOrSpan(principal, { artifactId });
   const art = zoom.artifact;
+  if (!principal.writable.includes(art.scope)) {
+    throw new ScopeDeniedError("write");
+  }
+  const policy = hub.getScopePolicy(principal, art.scope);
+  if ((art.scope.startsWith("client/") || !policy.allowExternalFetch) && art.canonicalUrl) {
+    throw new Error(`external refresh is disabled for scope "${art.scope}"`);
+  }
   const db = hub.db;
   const now = Date.now();
 
@@ -481,14 +502,39 @@ export async function checkArtifactFreshness(
     if (!lsRemoteUrl) {
       throw new Error(`artifact ${artifactId} lacks remote URL for git ls-remote`);
     }
-    if (!lsRemoteUrl.startsWith("file://") && !lsRemoteUrl.startsWith("/")) {
+    if (lsRemoteUrl.startsWith("-")) {
+      throw new Error("invalid git remote URL starting with '-'");
+    }
+    const isLocalPath = lsRemoteUrl.startsWith("file://") || lsRemoteUrl.startsWith("/");
+    if (!isLocalPath) {
       await resolveAndPin(lsRemoteUrl, {
         allowLoopbackForTests: runtime?.allowLoopbackForTests,
         allowedPorts: runtime?.allowedPortsForTests,
       });
     }
     const cli = runtime?.cliRunner ?? defaultGitRunner;
-    const res = await cli("git", ["ls-remote", lsRemoteUrl, "HEAD"], { timeoutMs: 20_000 });
+    const proxy =
+      !isLocalPath && !runtime?.cliRunner
+        ? await startSsrfPinningProxy({
+            allowLoopbackForTests: runtime?.allowLoopbackForTests,
+            allowedPorts: runtime?.allowedPortsForTests,
+          })
+        : null;
+    const res = proxy
+      ? await cli(
+          "git",
+          ["-c", `http.proxy=${proxy.url}`, "ls-remote", "--", lsRemoteUrl, "HEAD"],
+          {
+            timeoutMs: 20_000,
+            env: {
+              HTTP_PROXY: proxy.url,
+              HTTPS_PROXY: proxy.url,
+              ALL_PROXY: proxy.url,
+              NO_PROXY: "",
+            },
+          },
+        ).finally(() => proxy.close())
+      : await cli("git", ["ls-remote", "--", lsRemoteUrl, "HEAD"], { timeoutMs: 20_000 });
     if (res.code !== 0) {
       db.prepare(
         "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",

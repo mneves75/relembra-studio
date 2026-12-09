@@ -20,6 +20,27 @@ export function strictestCleanRoomMode(modes: readonly CleanRoomMode[]): CleanRo
 
 const STRONG_COPYLEFT_RE = /^(?:AGPL|GPL|SSPL|OSL|EUPL|CAL|CC-BY-SA)(?:[-v.\d]|$)/i;
 const WEAK_COPYLEFT_RE = /^(?:LGPL|MPL|EPL|CDDL|CPL)(?:[-v.\d]|$)/i;
+const PERMISSIVE_SPDX_ALLOWLIST = new Set([
+  "MIT",
+  "MIT-0",
+  "APACHE-2.0",
+  "ISC",
+  "BSD-2-CLAUSE",
+  "BSD-3-CLAUSE",
+  "BSD-3-CLAUSE-CLEAR",
+  "0BSD",
+  "UNLICENSE",
+  "CC0-1.0",
+  "ZLIB",
+  "BSL-1.0",
+  "WTFPL",
+  "POSTGRESQL",
+  "NCSA",
+  "PYTHON-2.0",
+  "BLUEOAK-1.0.0",
+  "ARTISTIC-2.0",
+]);
+const PROPRIETARY_RE = /^(?:PROPRIETARY|COMMERCIAL|BUSL(?:[-v.\d]|$)|ELASTIC(?:[-v.\d]|$))/i;
 const UNKNOWN_TOKENS = new Set(["NOASSERTION", "NONE", "UNKNOWN", ""]);
 const UNLICENSED_TOKENS = new Set([
   "UNLICENSED",
@@ -122,10 +143,12 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
       tier: atom === "PROPRIETARY" || atom === "COMMERCIAL" ? "proprietary" : "unlicensed",
     };
   }
+  if (PROPRIETARY_RE.test(atom)) return { rank: 3, tier: "proprietary" };
   if (UNKNOWN_TOKENS.has(atom)) return { rank: 3, tier: "unknown" };
   if (STRONG_COPYLEFT_RE.test(atom)) return { rank: 2, tier: "strong_copyleft" };
   if (WEAK_COPYLEFT_RE.test(atom)) return { rank: 1, tier: "weak_copyleft" };
-  return { rank: 0, tier: "permissive" };
+  if (PERMISSIVE_SPDX_ALLOWLIST.has(atom)) return { rank: 0, tier: "permissive" };
+  return { rank: 3, tier: "unknown" };
 }
 
 export class LicenseFirewallError extends Error {
@@ -236,11 +259,7 @@ export function validateHostAndOrigin(
     return { ok: false, reason: "missing Host header" };
   }
   const hostNormalized = rawHost.trim().toLowerCase();
-  const hostNoPort = hostNormalized.startsWith("[")
-    ? hostNormalized.replace(/:\d+$/, "")
-    : (hostNormalized.split(":")[0] as string);
-
-  if (!allowedHosts.has(hostNormalized) && !allowedHosts.has(hostNoPort)) {
+  if (!allowedHosts.has(hostNormalized)) {
     return { ok: false, reason: `disallowed Host header: ${hostNormalized}` };
   }
 
