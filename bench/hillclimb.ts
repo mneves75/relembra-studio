@@ -51,12 +51,14 @@ async function measureWire(url: string, headers: Record<string, string> = {}) {
   };
 }
 
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
+
 async function rawHttpWireBytes(
   host: string,
   port: number,
   path: string,
   headers: Record<string, string> = {},
-): Promise<{ status: number; wireBytes: number; encoding: string }> {
+): Promise<{ status: number; wireBytes: number; encoding: string; decodedText: string }> {
   const { createConnection } = await import("node:net");
   return new Promise((resolve, reject) => {
     const socket = createConnection({ host, port });
@@ -77,10 +79,18 @@ async function rawHttpWireBytes(
       const body = sep === -1 ? full : full.subarray(sep + 4);
       const statusMatch = /^HTTP\/1\.[01]\s+(\d+)/.exec(head);
       const encMatch = /^content-encoding:\s*([^\r\n]+)/im.exec(head);
+      const encoding = encMatch ? encMatch[1]!.trim() : "identity";
+      const plain =
+        encoding === "br"
+          ? brotliDecompressSync(body)
+          : encoding === "gzip"
+            ? gunzipSync(body)
+            : body;
       resolve({
         status: statusMatch ? Number(statusMatch[1]) : 0,
         wireBytes: body.length,
-        encoding: encMatch ? encMatch[1]!.trim() : "identity",
+        encoding,
+        decodedText: plain.toString("utf8"),
       });
     });
     socket.on("error", reject);
@@ -191,11 +201,22 @@ async function main() {
     let htmlEncoding = "identity";
     try {
       const paths = ["/", "/styles.css", "/app.js", "/theme-init.js"];
-      for (const p of paths) {
+      const seen = new Set(paths);
+      while (paths.length > 0) {
+        const p = paths.shift()!;
         const r = await rawHttpWireBytes("127.0.0.1", srv.port, p);
         totalAssetWireBytes += r.wireBytes;
         if (p === "/") htmlEncoding = r.encoding;
         if (r.status !== 200) errorCount++;
+        if (p.endsWith(".js") && p !== "/theme-init.js") {
+          for (const m of r.decodedText.matchAll(/from\s*["']\.\/(chunk-[A-Za-z0-9_-]+\.js)["']/g)) {
+            const chunkPath = `/${m[1]!}`;
+            if (!seen.has(chunkPath)) {
+              seen.add(chunkPath);
+              paths.push(chunkPath);
+            }
+          }
+        }
       }
       const apiR = await rawHttpWireBytes("127.0.0.1", srv.port, "/api/artifacts?limit=50", {
         Authorization: `Bearer ${token}`,
@@ -220,6 +241,7 @@ async function main() {
           searchP95Ms: Number(percentile95(allSearchSamples).toFixed(3)),
           httpAssetWireBytes: totalAssetWireBytes,
           httpApiArtifactsWireBytes: totalApiWireBytes,
+          totalInitialWireBytes: totalAssetWireBytes + totalApiWireBytes,
           htmlEncoding,
           dbBytes,
         },

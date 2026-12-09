@@ -1,3 +1,5 @@
+import "@ui-sdk/web/tabs";
+
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
@@ -10,7 +12,6 @@ function setToken(tok) {
   else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
 }
 
-// Allow local loopback launch via #token=<tok>, then strip fragment immediately from URL
 if (window.location.hash.startsWith("#token=")) {
   const rawToken = window.location.hash.slice("#token=".length);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -52,6 +53,32 @@ async function apiFetch(path, options = {}) {
   return parsed;
 }
 
+// ---------------------------------------------------------------- Lazy UI Chunks
+let dialogsModPromise = null;
+function loadDialogs() {
+  if (!dialogsModPromise) {
+    dialogsModPromise = import("./ui-dialogs.js");
+  }
+  return dialogsModPromise;
+}
+
+let agentModPromise = null;
+function loadAgentBridge() {
+  if (!agentModPromise) {
+    agentModPromise = import("./ui-agent.js").then((m) => m.mountStudioAgent());
+  }
+  return agentModPromise;
+}
+Object.assign(window, { enableStudioAgent: loadAgentBridge });
+
+if (
+  document.modelContext ||
+  navigator.modelContext ||
+  new URLSearchParams(window.location.search).has("agent")
+) {
+  void loadAgentBridge();
+}
+
 // ---------------------------------------------------------------- Theme Toggle
 const themeButtons = [...document.querySelectorAll("[data-theme-choice]")];
 const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
@@ -78,46 +105,12 @@ window.addEventListener("storage", (ev) => {
   if (ev.key === STORAGE_THEME_KEY) applyTheme(ev.newValue || "system");
 });
 
-// ---------------------------------------------------------------- Tabs Navigation
-const tabs = [...document.querySelectorAll('[role="tab"]')];
-const panels = [...document.querySelectorAll('[role="tabpanel"]')];
-
-function activateTab(tab) {
-  const targetId = tab.getAttribute("aria-controls");
-  for (const t of tabs) {
-    const selected = t === tab;
-    t.setAttribute("aria-selected", selected ? "true" : "false");
-    t.tabIndex = selected ? 0 : -1;
+const workspaceTabs = document.getElementById("workspace-tabs");
+workspaceTabs?.addEventListener("valuechange", (ev) => {
+  if (ev.detail?.value === "sessions" && getToken()) {
+    void loadSessionsAndDescribe();
   }
-  for (const p of panels) {
-    if (p.id === targetId) p.removeAttribute("hidden");
-    else p.setAttribute("hidden", "until-found");
-  }
-}
-
-for (const tab of tabs) {
-  tab.addEventListener("click", () => activateTab(tab));
-  tab.addEventListener("keydown", (ev) => {
-    const idx = tabs.indexOf(tab);
-    let next = -1;
-    if (ev.key === "ArrowRight") next = (idx + 1) % tabs.length;
-    else if (ev.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
-    else if (ev.key === "Home") next = 0;
-    else if (ev.key === "End") next = tabs.length - 1;
-    if (next !== -1) {
-      ev.preventDefault();
-      tabs[next]?.focus();
-      if (tabs[next]) activateTab(tabs[next]);
-    }
-  });
-}
-
-for (const panel of panels) {
-  panel.addEventListener("beforematch", () => {
-    const matchingTab = tabs.find((t) => t.getAttribute("aria-controls") === panel.id);
-    if (matchingTab) activateTab(matchingTab);
-  });
-}
+});
 
 // ---------------------------------------------------------------- Safe DOM Builders
 function td(label, textOrNode) {
@@ -137,25 +130,30 @@ function makeButton(label, cls, onClick) {
   return btn;
 }
 
-// ---------------------------------------------------------------- Dialogs
-const zoomDialog = document.getElementById("zoom-dialog");
-const zoomBody = document.getElementById("zoom-dialog-body");
-document.getElementById("zoom-close-btn")?.addEventListener("click", () => zoomDialog?.close());
+function makeMetricBoxes(container, items) {
+  if (!container) return;
+  const nodes = items.map(([k, v]) => {
+    const box = document.createElement("div");
+    box.className = "metric-box";
+    const lbl = document.createElement("span");
+    lbl.className = "metric-label";
+    lbl.textContent = k;
+    const val = document.createElement("span");
+    val.className = "metric-value";
+    val.textContent = v;
+    box.replaceChildren(lbl, val);
+    return box;
+  });
+  container.replaceChildren(...nodes);
+}
 
-const purgeDialog = document.getElementById("purge-dialog");
-const purgeSummary = document.getElementById("purge-plan-summary");
-const purgeTokenInput = document.getElementById("purge-token-input");
-const errPurgeToken = document.getElementById("err-purge-token");
-let pendingPurgeArtifactId = "";
-
-document.getElementById("purge-cancel-btn")?.addEventListener("click", () => purgeDialog?.close());
-
+// ---------------------------------------------------------------- Modal Launchers (Lazy @ui-sdk/web/dialog & alert-dialog)
 async function openZoom(query) {
   try {
     const qs = query.spanId
       ? `spanId=${encodeURIComponent(query.spanId)}&requestTicket=1`
       : `artifactId=${encodeURIComponent(query.artifactId)}&requestTicket=1`;
-    const zoom = await apiFetch(`/api/zoom?${qs}`);
+    const [zoom, dialogs] = await Promise.all([apiFetch(`/api/zoom?${qs}`), loadDialogs()]);
     const nodes = [];
 
     const meta = document.createElement("p");
@@ -203,8 +201,7 @@ async function openZoom(query) {
               link.click();
               link.remove();
               setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
-              const msg = `Anexo baixado (${blob.size} bytes). Ticket invalidado após leitura.`;
-              announceStatus(msg);
+              announceStatus(`Anexo baixado (${blob.size} bytes). Ticket invalidado após leitura.`);
             } catch (err) {
               announceStatus(`Erro ao baixar ticket: ${err.message}`);
             }
@@ -214,8 +211,7 @@ async function openZoom(query) {
       nodes.push(dlRow);
     }
 
-    zoomBody?.replaceChildren(...nodes);
-    zoomDialog?.showModal();
+    dialogs.openZoomDialog(nodes);
   } catch (err) {
     announceStatus(`Falha ao abrir Zoom: ${err.message}`);
   }
@@ -223,146 +219,133 @@ async function openZoom(query) {
 
 async function openPurgePlan(artifactId) {
   try {
-    const out = await apiFetch("/api/purge/plan", {
-      method: "POST",
-      body: JSON.stringify({ artifactId }),
-    });
+    const [out, dialogs] = await Promise.all([
+      apiFetch("/api/purge/plan", {
+        method: "POST",
+        body: JSON.stringify({ artifactId }),
+      }),
+      loadDialogs(),
+    ]);
     const plan = out.plan;
-    pendingPurgeArtifactId = artifactId;
-    if (purgeSummary) {
-      purgeSummary.textContent = `Artefato ${plan.canonicalKey} (${plan.itemsCount} itens, ${plan.spansCount} spans, ${plan.envelopesCount} envelopes criptografados). Para confirmar, digite exatamente: ${plan.confirmToken}`;
-    }
-    if (purgeTokenInput) {
-      purgeTokenInput.value = "";
-      purgeTokenInput.removeAttribute("aria-invalid");
-    }
-    if (errPurgeToken) {
-      errPurgeToken.textContent = "";
-      errPurgeToken.hidden = true;
-    }
-    purgeDialog?.showModal();
+    dialogs.openPurgeDialog({
+      title: "Confirmar apagamento verificável",
+      summaryText: `Artefato ${plan.canonicalKey} (${plan.itemsCount} itens, ${plan.spansCount} spans, ${plan.envelopesCount} envelopes criptografados). Digite exatamente: ${plan.confirmToken}`,
+      confirmToken: plan.confirmToken,
+      requireTokenInput: true,
+      confirmLabel: "Executar purga 4-estados",
+      onConfirm: async (tokenVal) => {
+        const res = await apiFetch("/api/purge/execute", {
+          method: "POST",
+          body: JSON.stringify({ artifactId, confirmToken: tokenVal }),
+        });
+        announceStatus(
+          `Purga concluída: estado=${res.receipt.stateReached}, checkpoint WAL=${JSON.stringify(res.receipt.walCheckpoint)}.`,
+        );
+        await refreshAll();
+      },
+    });
   } catch (err) {
     announceStatus(`Falha ao planejar purga: ${err.message}`);
   }
 }
 
-document.getElementById("purge-form")?.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const tokenVal = purgeTokenInput?.value.trim() || "";
-  if (!tokenVal) {
-    if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
-    if (errPurgeToken) {
-      errPurgeToken.textContent = "Digite o token de confirmação exibido acima.";
-      errPurgeToken.hidden = false;
-    }
-    purgeTokenInput?.focus();
-    return;
-  }
+async function openSessionPurge(session) {
   try {
-    const out = await apiFetch("/api/purge/execute", {
-      method: "POST",
-      body: JSON.stringify({ artifactId: pendingPurgeArtifactId, confirmToken: tokenVal }),
+    const dialogs = await loadDialogs();
+    dialogs.openPurgeDialog({
+      title: "Purgar log de sessão L2",
+      summaryText: `Apagar definitivamente a sessão "${session.externalSessionId}" (${session.scope}, ${session.turnCount} turnos) e todos os spans indexados?`,
+      requireTokenInput: false,
+      confirmLabel: "Purgar sessão L2",
+      onConfirm: async () => {
+        await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
+        announceStatus(`Sessão ${session.externalSessionId} purgada do índice L2.`);
+        document.getElementById("session-turns-list")?.replaceChildren();
+        await loadSessionsAndDescribe();
+      },
     });
-    purgeDialog?.close();
-    announceStatus(
-      `Purga concluída: estado=${out.receipt.stateReached}, checkpoint WAL=${JSON.stringify(out.receipt.walCheckpoint)}.`,
-    );
-    await refreshAll();
   } catch (err) {
-    if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
-    if (errPurgeToken) {
-      errPurgeToken.textContent = `Token inválido ou erro: ${err.message}`;
-      errPurgeToken.hidden = false;
-    }
-    purgeTokenInput?.focus();
+    announceStatus(`Falha ao purgar sessão: ${err.message}`);
   }
-});
+}
 
-// ---------------------------------------------------------------- Renderers
+// ---------------------------------------------------------------- Data Loaders
 async function loadInbox() {
-  const [jobsRes, artRes] = await Promise.all([apiFetch("/api/jobs"), apiFetch("/api/artifacts")]);
+  const [jobsRes, artRes] = await Promise.all([
+    apiFetch("/api/jobs?limit=40"),
+    apiFetch("/api/artifacts?limit=50"),
+  ]);
 
-  const jRows = jobsRes.jobs.map((j) => {
+  const jobRows = jobsRes.jobs.map((j) => {
     const tr = document.createElement("tr");
     tr.append(
       td("Tarefa", j.taskId.slice(0, 12)),
       td("Escopo", j.scope),
       td("Modalidade", j.modality),
-      td("Estado", `${j.state} (${j.progressPct}%)`),
-      td("Estágio", j.stage || j.errorCode || "-"),
+      td("Estado", j.state),
+      td("Estágio", j.stage || "-"),
     );
     return tr;
   });
-  document.getElementById("jobs-tbody")?.replaceChildren(...jRows);
+  document.getElementById("jobs-tbody")?.replaceChildren(...jobRows);
 
-  const aRows = artRes.artifacts.map((a) => {
-    const tr = document.createElement("tr");
+  const artRows = artRes.artifacts.map((a) => {
     const acts = document.createElement("div");
     acts.className = "actions-row";
     acts.append(
-      makeButton("Zoom", "btn-secondary", () => openZoom({ artifactId: a.id })),
-      makeButton("Revalidar", "btn-secondary", async () => {
-        try {
-          const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
-            method: "POST",
-          });
-          announceStatus(`Frescor: ${ref.refresh.freshnessStatus}`);
-          await refreshAll();
-        } catch (err) {
-          announceStatus(`Erro ao revalidar: ${err.message}`);
-        }
-      }),
-      makeButton("Purgar", "btn-danger", () => openPurgePlan(a.id)),
+      makeButton("Zoom", "btn-secondary", () => void openZoom({ artifactId: a.id })),
+      makeButton("Purgar", "btn-danger", () => void openPurgePlan(a.id)),
     );
+    const tr = document.createElement("tr");
     tr.append(
       td("Chave", a.canonicalKey),
-      td("Título", a.title || "-"),
+      td("Título", a.title),
       td("Modalidade", a.modality),
-      td("Licença", a.licenseSpdx || a.cleanRoomTier),
-      td("Estado", a.freshnessStatus),
+      td("Licença", a.licenseSpdx || "-"),
+      td("Estado", `${a.freshnessStatus} · ${a.cleanRoomTier}`),
       td("Ações", acts),
     );
     return tr;
   });
-  document.getElementById("artifacts-tbody")?.replaceChildren(...aRows);
+  document.getElementById("artifacts-tbody")?.replaceChildren(...artRows);
 }
 
 function renderSearchHits(res) {
   const container = document.getElementById("search-results-list");
   if (!container) return;
-  if (res.abstained) {
-    const emptyCard = document.createElement("div");
-    emptyCard.className = "evidence-card";
-    const msg = document.createElement("p");
-    msg.className = "evidence-text";
-    msg.textContent = `Sistema absteve (${res.abstainReason || "sem evidência suficiente"}). Política clean-room ativa: ${res.effectiveCleanRoomMode}.`;
-    emptyCard.replaceChildren(msg);
-    container.replaceChildren(emptyCard);
+  if (!res.hits || res.hits.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted-text";
+    empty.textContent = res.abstained
+      ? `Abstenção segura acionada (${res.abstentionReason || "sem evidência suficiente"}).`
+      : "Nenhum trecho encontrado no escopo autorizado.";
+    container.replaceChildren(empty);
     return;
   }
 
   const cards = res.hits.map((h) => {
-    const card = document.createElement("article");
+    const card = document.createElement("div");
     card.className = "evidence-card";
     const meta = document.createElement("div");
     meta.className = "evidence-meta";
-    meta.textContent = `${h.citation} | score=${h.score.toFixed(3)} | frescor=${h.freshnessStatus} | trust=${h.trust}`;
+    meta.textContent = `${h.citation} | score=${h.score.toFixed(3)} | ${h.freshnessStatus} | ${h.cleanRoomTier}`;
     const body = document.createElement("p");
     body.className = "evidence-text";
     body.textContent = h.text;
     const acts = document.createElement("div");
     acts.className = "actions-row";
     acts.append(
-      makeButton("Zoom", "btn-secondary", () => openZoom({ spanId: h.spanId })),
-      makeButton("Propor fato", "btn-secondary", async () => {
+      makeButton("Zoom completo", "btn-secondary", () => void openZoom({ spanId: h.spanId })),
+      makeButton("Propor candidato relembra", "btn-secondary", async () => {
         try {
-          await apiFetch("/api/facts", {
+          await apiFetch("/api/facts/propose", {
             method: "POST",
             body: JSON.stringify({
               scope: h.scope,
-              itemId: h.itemId,
-              spanId: h.spanId,
-              proposedText: h.text.slice(0, 240),
+              subjectName: h.title.slice(0, 60),
+              predicate: "noted_from_hub",
+              objectText: h.text.replace(/\s+/g, " ").trim().slice(0, 220),
+              supportingSpanIds: [h.spanId],
             }),
           });
           announceStatus("Candidato a fato enviado para fila de promoção.");
@@ -376,6 +359,73 @@ function renderSearchHits(res) {
     return card;
   });
   container.replaceChildren(...cards);
+}
+
+async function loadSessionTurns(sessionId) {
+  const container = document.getElementById("session-turns-list");
+  if (!container) return;
+  try {
+    const out = await apiFetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns?limit=60&budgetBytes=32000`,
+    );
+    if (!out.turns || out.turns.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted-text";
+      p.textContent = "Sessão sem turnos dentro do orçamento atual.";
+      container.replaceChildren(p);
+      return;
+    }
+    const cards = out.turns.map((t) => {
+      const card = document.createElement("div");
+      card.className = "evidence-card";
+      const meta = document.createElement("div");
+      meta.className = "evidence-meta";
+      meta.textContent = `#${t.turnIndex} · ${t.role} · escopo=${t.scope}`;
+      const txt = document.createElement("p");
+      txt.className = "evidence-text";
+      txt.textContent = t.content;
+      card.replaceChildren(meta, txt);
+      return card;
+    });
+    container.replaceChildren(...cards);
+  } catch (err) {
+    announceStatus(`Falha ao ler turnos da sessão: ${err.message}`);
+  }
+}
+
+async function loadSessionsAndDescribe() {
+  const [desc, listRes] = await Promise.all([
+    apiFetch("/api/describe"),
+    apiFetch("/api/sessions?limit=40"),
+  ]);
+
+  const totals = desc.totals || {};
+  makeMetricBoxes(document.getElementById("l0-describe-strip"), [
+    ["Escopos legíveis", String((desc.scopes || []).length)],
+    ["Artefatos", String(totals.artifactCount ?? 0)],
+    ["Spans", String(totals.spanCount ?? 0)],
+    ["Sessões L2", String(totals.sessionCount ?? 0)],
+    ["Turnos L2", String(totals.turnCount ?? 0)],
+  ]);
+
+  const sRows = (listRes.sessions || []).map((s) => {
+    const acts = document.createElement("div");
+    acts.className = "actions-row";
+    acts.append(
+      makeButton("Turnos", "btn-secondary", () => void loadSessionTurns(s.id)),
+      makeButton("Purgar", "btn-danger", () => void openSessionPurge(s)),
+    );
+    const tr = document.createElement("tr");
+    tr.append(
+      td("Sessão", s.externalSessionId),
+      td("Escopo", s.scope),
+      td("Agente", s.agentName || "-"),
+      td("Turnos", String(s.turnCount)),
+      td("Ações", acts),
+    );
+    return tr;
+  });
+  document.getElementById("sessions-tbody")?.replaceChildren(...sRows);
 }
 
 async function loadDossiersAndMatrices() {
@@ -526,9 +576,8 @@ async function loadGovernance() {
 }
 
 function renderEvalMetrics(report) {
-  const strip = document.getElementById("eval-summary");
-  if (!strip || !report) return;
-  const items = [
+  if (!report) return;
+  makeMetricBoxes(document.getElementById("eval-summary"), [
     ["Perguntas", String(report.totalQuestions)],
     ["Acurácia Hub", `${(report.bm25Accuracy * 100).toFixed(1)}%`],
     ["Baseline grep", `${(report.grepAccuracy * 100).toFixed(1)}%`],
@@ -537,20 +586,7 @@ function renderEvalMetrics(report) {
     ["Injeções CaMeL", String(report.camelInjectionsExecuted)],
     ["Vazamentos clean-room", String(report.cleanRoomLeaks)],
     ["McNemar p", String(report.mcnemarPValue)],
-  ];
-  const nodes = items.map(([k, v]) => {
-    const box = document.createElement("div");
-    box.className = "metric-box";
-    const lbl = document.createElement("span");
-    lbl.className = "metric-label";
-    lbl.textContent = k;
-    const val = document.createElement("span");
-    val.className = "metric-value";
-    val.textContent = v;
-    box.replaceChildren(lbl, val);
-    return box;
-  });
-  strip.replaceChildren(...nodes);
+  ]);
 }
 
 async function loadEvalAndCemetery() {
@@ -597,6 +633,7 @@ async function refreshAll() {
   if (!getToken()) return;
   await Promise.all([
     loadInbox(),
+    loadSessionsAndDescribe(),
     loadDossiersAndMatrices(),
     loadFacts(),
     loadGovernance(),
@@ -619,6 +656,8 @@ function clearProtectedViews() {
   for (const id of [
     "jobs-tbody",
     "artifacts-tbody",
+    "sessions-tbody",
+    "session-hits-list",
     "search-results-list",
     "dossiers-list",
     "matrices-list",
@@ -631,10 +670,15 @@ function clearProtectedViews() {
     document.getElementById(id)?.replaceChildren();
   }
   document.getElementById("eval-summary")?.replaceChildren();
+  document.getElementById("l0-describe-strip")?.replaceChildren();
   const wakeBox = document.getElementById("wake-output");
   if (wakeBox) wakeBox.textContent = "Conecte um Bearer token para visualizar memórias.";
-  zoomDialog?.close();
-  purgeDialog?.close();
+  if (dialogsModPromise) {
+    void dialogsModPromise.then((d) => {
+      d.closeZoomDialog();
+      d.closePurgeDialog();
+    });
+  }
 }
 
 async function connectSse() {
@@ -765,8 +809,7 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
         ? `Artefato salvo: ${out.artifact.canonicalKey}`
         : `Tarefa ${out.job.taskId} em estado ${out.job.state}`,
     );
-    const formEl = document.getElementById("ingest-form");
-    formEl?.reset();
+    document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
     await refreshAll();
   } catch (err) {
@@ -803,6 +846,64 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
   }
 });
 
+document.getElementById("session-search-form")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const query = document.getElementById("session-search-query").value.trim();
+  if (!query) {
+    setFieldError(
+      "session-search-query",
+      "err-session-query",
+      "Informe palavras para buscar nos turnos L2.",
+    );
+    document.getElementById("session-search-query")?.focus();
+    return;
+  }
+  setFieldError("session-search-query", "err-session-query", null);
+  const scopeVal = document.getElementById("session-search-scope")?.value;
+  try {
+    const res = await apiFetch("/api/sessions/search", {
+      method: "POST",
+      body: JSON.stringify({
+        query,
+        scopes: scopeVal ? [scopeVal] : undefined,
+        limit: 20,
+      }),
+    });
+    const list = document.getElementById("session-hits-list");
+    if (list) {
+      const hits = res.hits || [];
+      if (hits.length === 0) {
+        const p = document.createElement("p");
+        p.className = "muted-text";
+        p.textContent = "Nenhum turno correspondente encontrado.";
+        list.replaceChildren(p);
+      } else {
+        const cards = hits.map((h) => {
+          const card = document.createElement("div");
+          card.className = "evidence-card";
+          const meta = document.createElement("div");
+          meta.className = "evidence-meta";
+          meta.textContent = `${h.externalSessionId} · turno #${h.turnIndex} (${h.role}) · score=${Number(h.score).toFixed(3)}`;
+          const txt = document.createElement("p");
+          txt.className = "evidence-text";
+          txt.textContent = h.content;
+          const acts = document.createElement("div");
+          acts.className = "actions-row";
+          acts.append(
+            makeButton("Abrir sessão", "btn-secondary", () => void loadSessionTurns(h.sessionId)),
+          );
+          card.replaceChildren(meta, txt, acts);
+          return card;
+        });
+        list.replaceChildren(...cards);
+      }
+    }
+    announceStatus(`${(res.hits || []).length} turnos L2 encontrados.`);
+  } catch (err) {
+    announceStatus(`Erro na busca de sessões: ${err.message}`);
+  }
+});
+
 document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const tok = document.getElementById("bearer-token-input").value.trim();
@@ -826,12 +927,15 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
 
 document.getElementById("btn-refresh-inbox")?.addEventListener("click", () => void refreshAll());
 document
+  .getElementById("btn-reload-sessions")
+  ?.addEventListener("click", () => void loadSessionsAndDescribe());
+document
   .getElementById("btn-reload-dossiers")
   ?.addEventListener("click", () => void loadDossiersAndMatrices());
 document.getElementById("btn-reload-facts")?.addEventListener("click", () => void loadFacts());
 document.getElementById("btn-reload-wake")?.addEventListener("click", () => void loadWake());
 document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
-  announceStatus("Executando suíte de 40 perguntas × 13 categorias...");
+  announceStatus("Executando suíte de 44 perguntas × 15 categorias...");
   try {
     const out = await apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
     renderEvalMetrics(out.report);

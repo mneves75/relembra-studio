@@ -27,7 +27,11 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function resolveUiDir(): string | null {
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [join(here, "..", "ui"), join(here, "..", "..", "src", "ui")];
+  const candidates = [
+    join(here, "..", "..", "dist", "ui"),
+    join(here, "..", "ui"),
+    join(here, "..", "..", "src", "ui"),
+  ];
   for (const dir of candidates) {
     if (existsSync(join(dir, "index.html"))) return dir;
   }
@@ -40,6 +44,8 @@ const STATIC_MIME: Readonly<Record<string, string>> = {
   "/app.js": "application/javascript; charset=utf-8",
   "/theme-init.js": "application/javascript; charset=utf-8",
 };
+
+const UI_EXTRA_JS_RE = /^\/(?:ui-[a-z0-9-]+\.js|chunk-[A-Za-z0-9_-]+\.js)$/;
 
 function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -82,7 +88,7 @@ function getCompressedStaticAsset(diskFile: string): CachedStaticAsset {
   const identity = readFileSync(diskFile);
   const etag = `"${createHash("sha256").update(identity).digest("hex").slice(0, 16)}"`;
   const br = brotliCompressSync(identity, {
-    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 },
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
   });
   const gzip = gzipSync(identity, { level: 6 });
   const entry: CachedStaticAsset = {
@@ -253,7 +259,10 @@ export async function startStudioHttpServer(
       const pathname = urlObj.pathname;
 
       // Serve static UI routes on /
-      if (method === "GET" && (pathname === "/" || pathname in STATIC_MIME)) {
+      if (
+        method === "GET" &&
+        (pathname === "/" || pathname in STATIC_MIME || UI_EXTRA_JS_RE.test(pathname))
+      ) {
         const assetPath = pathname === "/" ? "/index.html" : pathname;
         const uiDir = resolveUiDir();
         applySecurityHeaders(res, true);
@@ -283,7 +292,11 @@ export async function startStudioHttpServer(
         const enc = pickEncoding(reqAcceptEnc.get(res));
         const body = enc === "br" ? asset.br : enc === "gzip" ? asset.gzip : asset.identity;
         res.writeHead(200, {
-          "Content-Type": STATIC_MIME[assetPath] ?? "application/octet-stream",
+          "Content-Type":
+            STATIC_MIME[assetPath] ??
+            (assetPath.endsWith(".js")
+              ? "application/javascript; charset=utf-8"
+              : "application/octet-stream"),
           "Cache-Control": "no-cache",
           ETag: asset.etag,
           Vary: "Accept-Encoding",
