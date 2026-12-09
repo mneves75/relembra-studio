@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
   value TEXT NOT NULL
 );
 
-INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3.2')
+INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3.3')
   ON CONFLICT(key) DO UPDATE SET value = excluded.value;
 
 -- Contadores monotônicos (padrão relembra/src/sqlite/migrations.ts & index.ts):
@@ -1729,3 +1729,75 @@ WHEN NEW.deleted_at IS NOT NULL
 BEGIN
   DELETE FROM session_turn_fts WHERE rowid IN (SELECT seq FROM session_turn WHERE session_id = NEW.id);
 END;
+
+-- ---------------------------------------------------------------- Hillclimb H1: Índice Invertido Transacional BM25 (integer span_seq + covering agg index)
+
+CREATE TABLE IF NOT EXISTS span_doc_meta (
+  span_seq         INTEGER PRIMARY KEY REFERENCES span(seq) ON DELETE CASCADE,
+  span_id          TEXT NOT NULL UNIQUE,
+  scope            TEXT NOT NULL,
+  artifact_id      TEXT NOT NULL,
+  item_id          TEXT NOT NULL,
+  dl               INTEGER NOT NULL CHECK (dl >= 1),
+  modality         TEXT NOT NULL,
+  item_kind        TEXT NOT NULL,
+  clean_room_tier  TEXT NOT NULL,
+  freshness_status TEXT NOT NULL,
+  branch_status    TEXT NOT NULL,
+  ingested_at      INTEGER NOT NULL,
+  is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1))
+);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_agg
+  ON span_doc_meta(scope, is_deleted, branch_status, clean_room_tier, modality, freshness_status, item_kind, dl);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_item
+  ON span_doc_meta(item_id);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_art
+  ON span_doc_meta(artifact_id);
+
+CREATE TRIGGER IF NOT EXISTS span_doc_meta_artifact_au
+AFTER UPDATE OF freshness_status, deleted_at, clean_room_tier ON artifact
+WHEN OLD.freshness_status <> NEW.freshness_status
+  OR COALESCE(OLD.deleted_at, -1) <> COALESCE(NEW.deleted_at, -1)
+  OR OLD.clean_room_tier <> NEW.clean_room_tier
+BEGIN
+  UPDATE span_doc_meta
+  SET freshness_status = NEW.freshness_status,
+      is_deleted = CASE WHEN NEW.deleted_at IS NOT NULL THEN 1 ELSE 0 END,
+      clean_room_tier = COALESCE(
+        (SELECT CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(NEW.clean_room_tier, 'unknown') END
+         FROM item i WHERE i.id = span_doc_meta.item_id),
+        COALESCE(NEW.clean_room_tier, 'unknown')
+      )
+  WHERE artifact_id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS span_doc_meta_item_au
+AFTER UPDATE OF branch_status, deleted_at, clean_room_tier ON item
+WHEN OLD.branch_status <> NEW.branch_status
+  OR COALESCE(OLD.deleted_at, -1) <> COALESCE(NEW.deleted_at, -1)
+  OR OLD.clean_room_tier <> NEW.clean_room_tier
+BEGIN
+  UPDATE span_doc_meta
+  SET branch_status = NEW.branch_status,
+      is_deleted = CASE WHEN NEW.deleted_at IS NOT NULL THEN 1 ELSE is_deleted END,
+      clean_room_tier = CASE
+        WHEN NEW.clean_room_tier <> 'unknown' THEN NEW.clean_room_tier
+        ELSE COALESCE((SELECT a.clean_room_tier FROM artifact a WHERE a.id = span_doc_meta.artifact_id), 'unknown')
+      END
+  WHERE item_id = NEW.id;
+END;
+
+CREATE TABLE IF NOT EXISTS span_term_posting (
+  scope    TEXT NOT NULL,
+  kind     TEXT NOT NULL CHECK (kind IN ('e','s','b')),
+  term     TEXT NOT NULL,
+  span_seq INTEGER NOT NULL REFERENCES span(seq) ON DELETE CASCADE,
+  tf       INTEGER NOT NULL CHECK (tf >= 1),
+  PRIMARY KEY (scope, kind, term, span_seq)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS span_term_posting_seq
+  ON span_term_posting(span_seq);

@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStudioDatabase } from "../../src/db/database.js";
+import { documentTerms } from "relembra";
+import { openStudioDatabase, tokenizeSearchQuery } from "../../src/db/database.js";
 import { StudioHub } from "../../src/db/hub.js";
+import { extractSpanPostingTerms } from "../../src/db/term-index.js";
 import {
   consumeAttachmentTicketState,
   expireAttachmentTicketState,
@@ -296,6 +298,175 @@ describe("Property suite: Explicit State Machines, Per-Scope BM25 Isolation & L2
             Array.from({ length: count }, (_, i) => i),
           );
           expect(readA.turns.some((t) => t.content.includes(secret))).toBe(false);
+        } finally {
+          await studioDb.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test("H1 inverted term index matches independent full-scan reference BM25 scores within 1e-12 across scopes, deletes, updates & filters", async () => {
+    const vocab = [
+      "sqlite",
+      "wal",
+      "checkpoint",
+      "truncate",
+      "migration",
+      "memory",
+      "kernel",
+      "btree",
+      "vault",
+      "cipher",
+    ];
+    await forAll("bm25-index-reference-parity", 10, async (rng) => {
+      const dir = mkdtempSync(join(tmpdir(), "rst-prop-idx-"));
+      try {
+        const studioDb = openStudioDatabase({
+          dbPath: join(dir, "studio.db"),
+          vaultDir: join(dir, "vault"),
+        });
+        try {
+          const hub = new StudioHub({ studioDb });
+          const admin = makePrincipal("admin", ["research/a", "research/b"], {
+            cleanRoomMode: "unrestricted",
+          });
+          const mode = rng.bool() ? "strict_mit" : "standard";
+          const reader = makePrincipal("reader", ["research/a", "research/b"], {
+            cleanRoomMode: mode,
+          });
+
+          let targetPurgeId: string | undefined;
+          for (let i = 0; i < 14; i++) {
+            const scope = rng.bool() ? "research/a" : "research/b";
+            const words = Array.from({ length: rng.between(4, 14) }, () => rng.pick(vocab));
+            const key = i < 2 ? "note:updated-key" : `note:par-${i}`;
+            const isRepo = rng.bool();
+            const ing = hub.ingestExtractedArtifact(admin, {
+              opId: `op-par-${i}`,
+              scope,
+              modality: isRepo ? "github_repo" : "agent_note",
+              canonicalKey: key,
+              rawSubmittedRef: isRepo ? `https://github.com/acme/repo-${i}` : key,
+              ...(isRepo
+                ? {
+                    repoFullName: `acme/repo-${i}`,
+                    repoCommitSha: `sha${i}abc`,
+                    licenseSpdx: rng.bool() ? "MIT" : "AGPL-3.0-only",
+                  }
+                : {}),
+              whySaved: "Parity corpus entry comparing inverted index vs reference scan",
+              title: `Parity ${i}`,
+              items: [
+                {
+                  itemKind: isRepo ? "github_doc" : "agent_note",
+                  text: words.join(" "),
+                  spans: [],
+                },
+              ],
+              extractorUsed: isRepo ? "git_sparse" : "inline_note",
+              ssrfPolicyOk: true,
+            });
+            if (i === 5) targetPurgeId = ing.artifact.id;
+          }
+
+          if (targetPurgeId) {
+            const plan = hub.planPurge(admin, targetPurgeId);
+            await hub.executePurge(admin, targetPurgeId, plan.confirmToken);
+          }
+
+          const qWords = [rng.pick(vocab), rng.pick(vocab), rng.pick(vocab)];
+          const query = qWords.join(" ");
+          const scopes = rng.bool() ? ["research/a"] : ["research/a", "research/b"];
+          const freshness = rng.bool() ? "fresh_only" : "all";
+          const res = await hub.search(reader, {
+            query,
+            scopes,
+            cleanRoomMode: mode,
+            freshness,
+            limit: 10,
+            maxPerArtifact: 2,
+          });
+
+          const phScopes = scopes.map(() => "?").join(", ");
+          const freshSql = freshness === "fresh_only" ? " AND a.freshness_status = 'fresh'" : "";
+          const tierExpr =
+            "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
+          const cleanRoomSql =
+            mode === "standard"
+              ? `(a.modality NOT IN ('github_repo','local_doc') OR ${tierExpr} IN ('permissive','weak_copyleft','strong_copyleft','owner_authored'))`
+              : `(a.modality NOT IN ('github_repo','local_doc') OR ${tierExpr} IN ('permissive','owner_authored') OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
+          const rawRows = studioDb.db
+            .prepare(
+              `SELECT s.id AS span_id, a.id AS artifact_id, s.context_header, s.text
+               FROM span s
+               JOIN item i ON i.id = s.item_id AND i.scope = s.scope
+               JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
+               WHERE s.scope IN (${phScopes}) AND a.deleted_at IS NULL AND i.deleted_at IS NULL AND i.branch_status = 'canonical'${freshSql} AND ${cleanRoomSql}`,
+            )
+            .all(...scopes) as {
+            span_id: string;
+            artifact_id: string;
+            context_header: string | null;
+            text: string;
+          }[];
+
+          const qToks = tokenizeSearchQuery(query).map((t) => {
+            const dt = documentTerms(t);
+            const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
+            const stem = [...dt.stems.keys()][0] ?? exact;
+            return { exact, stem };
+          });
+          const parsedDocs = rawRows.map((r) => ({
+            spanId: r.span_id,
+            artifactId: r.artifact_id,
+            ...extractSpanPostingTerms(r.context_header, r.text),
+          }));
+          const n = parsedDocs.length;
+          const avgdl = n === 0 ? 1 : parsedDocs.reduce((a, d) => a + d.dl, 0) / n;
+          const idfE = qToks.map((q) => {
+            const df = parsedDocs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+            return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+          });
+          const idfS = qToks.map((q) => {
+            const df = parsedDocs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+            return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+          });
+          const refRanked = parsedDocs
+            .map((d) => {
+              const norm = 1.2 * (1 - 0.75 + (0.75 * d.dl) / avgdl);
+              let s = 0;
+              for (let k = 0; k < qToks.length; k++) {
+                const qt = qToks[k] as { exact: string; stem: string };
+                const ef = d.exact.get(qt.exact) ?? 0;
+                if (ef > 0) {
+                  s += ((idfE[k] as number) * ef * 2.2) / (ef + norm);
+                } else {
+                  const sf = d.stems.get(qt.stem) ?? 0;
+                  if (sf > 0) s += 0.5 * (((idfS[k] as number) * sf * 2.2) / (sf + norm));
+                }
+              }
+              return { spanId: d.spanId, artifactId: d.artifactId, score: s };
+            })
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score || (a.spanId < b.spanId ? -1 : 1));
+          const expectedHits: typeof refRanked = [];
+          const seenArt = new Map<string, number>();
+          for (const h of refRanked) {
+            const c = seenArt.get(h.artifactId) ?? 0;
+            if (c >= 2) continue;
+            seenArt.set(h.artifactId, c + 1);
+            expectedHits.push(h);
+            if (expectedHits.length >= 10) break;
+          }
+
+          expect(res.hits.map((h) => h.spanId)).toEqual(expectedHits.map((h) => h.spanId));
+          for (let k = 0; k < res.hits.length; k++) {
+            expect(
+              Math.abs((res.hits[k]?.score ?? 0) - (expectedHits[k]?.score ?? 0)),
+            ).toBeLessThanOrEqual(1e-12);
+          }
         } finally {
           await studioDb.close();
         }

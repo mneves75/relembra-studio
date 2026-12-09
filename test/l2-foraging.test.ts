@@ -311,7 +311,7 @@ describe("Bitter Lesson L2 Immutable Session Log, Safe Foraging & Ontology Pruni
             value: string;
           }
         ).value;
-        expect(ver).toBe("3.2");
+        expect(ver).toBe("3.3");
         expect(studioDb.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         const preserved = studioDb.db
           .prepare("SELECT question FROM eval_question WHERE id = 'old_q1'")

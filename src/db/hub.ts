@@ -74,6 +74,7 @@ import {
   tokenizeSearchQuery,
   utf8Bytes,
 } from "./database.js";
+import { indexSpanRow } from "./term-index.js";
 
 const TRUST_RANK: Readonly<Record<Trust, number>> = { untrusted: 0, agent: 1, owner: 2 };
 const K1 = 1.2;
@@ -772,7 +773,7 @@ export class StudioHub {
           for (let idx = 0; idx < spansToInsert.length; idx++) {
             const sp = spansToInsert[idx] as BuiltSpan;
             const spanId = `spn_${randomUUID()}`;
-            insertSpan.run(
+            const spanInfo = insertSpan.run(
               spanId,
               input.scope,
               itemId,
@@ -791,6 +792,21 @@ export class StudioHub {
               sp.keyframeAttachmentId ? (attMap.get(sp.keyframeAttachmentId) ?? null) : null,
               subItem.parserVersion ?? input.extractorUsed,
             );
+            indexSpanRow(this.db, {
+              spanSeq: Number(spanInfo.lastInsertRowid),
+              spanId,
+              scope: input.scope,
+              artifactId,
+              itemId,
+              contextHeader: sp.contextHeader,
+              text: sp.text,
+              modality: input.modality,
+              itemKind: subItem.itemKind,
+              cleanRoomTier,
+              freshnessStatus: "fresh",
+              branchStatus: "canonical",
+              ingestedAt: now,
+            });
             totalSpans += 1;
           }
 
@@ -1030,83 +1046,63 @@ export class StudioHub {
     const maxPerArtifact = input.maxPerArtifact ?? 2;
     const minScore = input.minScore ?? 0;
 
-    // Fetch eligible spans STRICTLY filtered by scope, liveness, cutoff/asOf, modality, freshness,
-    // and clean_room_mode BEFORE computing BM25 IDF/avgdl (zero cross-scope/license leak).
     const phScopes = scopes.map(() => "?").join(", ");
-    const params: (string | number)[] = [...scopes];
-    let filterSql = `s.scope IN (${phScopes}) AND a.deleted_at IS NULL AND i.deleted_at IS NULL`;
-
-    if (input.asOf !== undefined) {
-      filterSql += `
-        AND i.ingested_at <= ?
-        AND i.revision = (
-          SELECT MAX(i2.revision)
-          FROM item i2
-          WHERE i2.logical_id = i.logical_id
-            AND i2.deleted_at IS NULL
-            AND i2.ingested_at <= ?
-        )`;
-      params.push(input.asOf, input.asOf);
-    } else {
-      filterSql += " AND i.branch_status = 'canonical'";
-    }
-
-    if (input.modality !== undefined) {
-      filterSql += " AND a.modality = ?";
-      params.push(input.modality);
-    }
-    if (input.freshness === "fresh_only") {
-      filterSql += " AND a.freshness_status = 'fresh'";
-    }
-
-    const tierExpr =
-      "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
-    const cleanRoomSql =
+    const cleanRoomMetaSql =
       effectiveMode === "unrestricted"
         ? "1=1"
         : effectiveMode === "standard"
-          ? `(a.modality NOT IN ('github_repo','local_doc') OR ${tierExpr} IN ('permissive','weak_copyleft','strong_copyleft','owner_authored'))`
-          : `(a.modality NOT IN ('github_repo','local_doc')
-              OR ${tierExpr} IN ('permissive','owner_authored')
-              OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
+          ? "(m.modality NOT IN ('github_repo','local_doc') OR m.clean_room_tier IN ('permissive','weak_copyleft','strong_copyleft','owner_authored'))"
+          : "(m.modality NOT IN ('github_repo','local_doc') OR m.clean_room_tier IN ('permissive','owner_authored') OR (m.clean_room_tier IN ('weak_copyleft','strong_copyleft') AND m.item_kind = 'github_release'))";
 
-    const candidates = this.db
-      .prepare(
-        `SELECT
-           s.id AS span_id,
-           s.item_id,
-           a.id AS artifact_id,
-           s.scope,
-           a.modality,
-           i.kind AS item_kind,
-           COALESCE(a.title, a.canonical_key) AS title,
-           a.canonical_url,
-           a.canonical_key,
-           a.repo_full_name,
-           a.repo_commit_sha,
-           COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
-           ${tierExpr} AS clean_room_tier,
-           a.freshness_status,
-           i.trust,
-           i.revision,
-           s.ordinal,
-           s.section_path,
-           s.page_number,
-           s.time_start_ms,
-           s.time_end_ms,
-           s.file_path,
-           s.symbol_name,
-           s.keyframe_attachment_id,
-           s.text,
-           s.context_header
-         FROM span s
-         JOIN item i ON i.id = s.item_id AND i.scope = s.scope
-         JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
-         WHERE ${filterSql} AND ${cleanRoomSql}`,
-      )
-      .all(...params) as Record<string, unknown>[];
+    let aggRow: { n: number; sum_dl: number };
+    const postingParams: (string | number)[] = [...scopes];
+    let postingFilterSql: string;
+    if (input.asOf !== undefined) {
+      const asOfParams: (string | number)[] = [...scopes, input.asOf, input.asOf];
+      let extraSql = "";
+      if (input.modality !== undefined) {
+        extraSql += " AND m.modality = ?";
+        asOfParams.push(input.modality);
+      }
+      if (input.freshness === "fresh_only") {
+        extraSql += " AND m.freshness_status = 'fresh'";
+      }
+      const asOfJoin = `
+        FROM span_doc_meta m
+        JOIN item i ON i.id = m.item_id
+        WHERE m.scope IN (${phScopes})
+          AND m.is_deleted = 0
+          AND i.ingested_at <= ?
+          AND i.revision = (
+            SELECT MAX(i2.revision) FROM item i2
+            WHERE i2.logical_id = i.logical_id AND i2.deleted_at IS NULL AND i2.ingested_at <= ?
+          )${extraSql} AND ${cleanRoomMetaSql}`;
+      aggRow = this.db
+        .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(m.dl), 0) AS sum_dl ${asOfJoin}`)
+        .get(...asOfParams) as { n: number; sum_dl: number };
+      postingFilterSql = `p.scope IN (${phScopes}) AND m.scope IN (${phScopes}) AND m.is_deleted = 0 AND i.ingested_at <= ? AND i.revision = (SELECT MAX(i2.revision) FROM item i2 WHERE i2.logical_id = i.logical_id AND i2.deleted_at IS NULL AND i2.ingested_at <= ?)${extraSql} AND ${cleanRoomMetaSql}`;
+      postingParams.push(...asOfParams);
+    } else {
+      const metaParams: (string | number)[] = [...scopes];
+      let metaWhere = `m.scope IN (${phScopes}) AND m.is_deleted = 0 AND m.branch_status = 'canonical'`;
+      if (input.modality !== undefined) {
+        metaWhere += " AND m.modality = ?";
+        metaParams.push(input.modality);
+      }
+      if (input.freshness === "fresh_only") {
+        metaWhere += " AND m.freshness_status = 'fresh'";
+      }
+      metaWhere += ` AND ${cleanRoomMetaSql}`;
+      aggRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(m.dl), 0) AS sum_dl FROM span_doc_meta m WHERE ${metaWhere}`,
+        )
+        .get(...metaParams) as { n: number; sum_dl: number };
+      postingFilterSql = `p.scope IN (${phScopes}) AND ${metaWhere}`;
+      postingParams.push(...metaParams);
+    }
 
-    if (candidates.length === 0) {
+    if (aggRow.n === 0) {
       this.recordAudit({
         actor: principal.id,
         action: "search",
@@ -1125,27 +1121,6 @@ export class StudioHub {
       };
     }
 
-    // Check FTS5 & trigram for fast candidate verification / safety proof too.
-    const ftsQuery = buildSafeFtsQuery(input.query, "or");
-    const ftsMatchIds = new Set<string>();
-    if (ftsQuery !== "" && input.asOf === undefined) {
-      try {
-        const ftsRows = this.db
-          .prepare(
-            `SELECT s.id AS span_id FROM span_fts f
-             JOIN span s ON s.seq = f.rowid
-             JOIN v_clean_room_spans vcs ON vcs.id = s.id AND vcs.scope = s.scope
-             WHERE span_fts MATCH ? AND vcs.scope IN (${phScopes})
-             ORDER BY f.rank LIMIT 200`,
-          )
-          .all(ftsQuery, ...scopes) as { span_id: string }[];
-        for (const r of ftsRows) ftsMatchIds.add(r.span_id);
-      } catch {
-        // Fallback smoothly to isolated tokenizer scoring below.
-      }
-    }
-
-    // Isolated per-scope BM25 using relembra's own documentTerms().
     const queryParsed = queryTokens.map((t) => {
       const dt = documentTerms(t);
       const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
@@ -1153,36 +1128,100 @@ export class StudioHub {
       return { exact, stem };
     });
 
-    interface ScoredCandidate {
-      readonly row: Record<string, unknown>;
-      readonly dl: number;
-      readonly exact: ReadonlyMap<string, number>;
-      readonly stems: ReadonlyMap<string, number>;
-      bm25: number;
+    const uniqueExact = [...new Set(queryParsed.map((q) => q.exact))];
+    const uniqueStem = [...new Set(queryParsed.map((q) => q.stem))];
+    const uniqueExactSet = new Set(uniqueExact);
+    const uniqueStemSet = new Set(uniqueStem);
+    const termPreds: string[] = [];
+    const termParams: string[] = [];
+    if (uniqueExact.length > 0) {
+      termPreds.push(
+        `(p.kind IN ('e','b') AND p.term IN (${uniqueExact.map(() => "?").join(", ")}))`,
+      );
+      termParams.push(...uniqueExact);
+    }
+    if (uniqueStem.length > 0) {
+      termPreds.push(
+        `(p.kind IN ('s','b') AND p.term IN (${uniqueStem.map(() => "?").join(", ")}))`,
+      );
+      termParams.push(...uniqueStem);
     }
 
-    const docs: ScoredCandidate[] = candidates.map((row) => {
-      const fullText = `${row["context_header"] as string} ${row["text"] as string}`;
-      const dt = documentTerms(fullText);
-      const exact = new Map<string, number>();
-      const stems = new Map<string, number>();
-      for (const [k, v] of dt.exact) exact.set(k, v.kept || v.all);
-      for (const [k, v] of dt.stems) stems.set(k, v.kept || v.all);
-      return { row, dl: Math.max(1, dt.lengthKept || dt.lengthAll), exact, stems, bm25: 0 };
-    });
+    const fromPostings =
+      input.asOf !== undefined
+        ? "FROM span_term_posting p JOIN span_doc_meta m ON m.span_seq = p.span_seq JOIN item i ON i.id = m.item_id"
+        : "FROM span_term_posting p JOIN span_doc_meta m ON m.span_seq = p.span_seq";
 
-    const n = docs.length;
-    const avgdl = docs.reduce((s, d) => s + d.dl, 0) / n;
+    const postingRows =
+      termPreds.length === 0
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT m.span_id, m.artifact_id, m.dl, p.kind, p.term, p.tf
+               ${fromPostings}
+               WHERE ${postingFilterSql}
+                 AND (${termPreds.join(" OR ")})`,
+            )
+            .all(...postingParams, ...termParams) as {
+            span_id: string;
+            artifact_id: string;
+            dl: number;
+            kind: "e" | "s" | "b";
+            term: string;
+            tf: number;
+          }[]);
+
+    interface PostingDoc {
+      readonly spanId: string;
+      readonly artifactId: string;
+      readonly dl: number;
+      readonly exact: Map<string, number>;
+      readonly stems: Map<string, number>;
+    }
+    const matchedDocs = new Map<string, PostingDoc>();
+    const dfExact = new Map<string, number>();
+    const dfStem = new Map<string, number>();
+
+    for (const pr of postingRows) {
+      let doc = matchedDocs.get(pr.span_id);
+      if (!doc) {
+        doc = {
+          spanId: pr.span_id,
+          artifactId: pr.artifact_id,
+          dl: pr.dl,
+          exact: new Map<string, number>(),
+          stems: new Map<string, number>(),
+        };
+        matchedDocs.set(pr.span_id, doc);
+      }
+      if ((pr.kind === "e" || pr.kind === "b") && uniqueExactSet.has(pr.term)) {
+        doc.exact.set(pr.term, pr.tf);
+        dfExact.set(pr.term, (dfExact.get(pr.term) ?? 0) + 1);
+      }
+      if ((pr.kind === "s" || pr.kind === "b") && uniqueStemSet.has(pr.term)) {
+        doc.stems.set(pr.term, pr.tf);
+        dfStem.set(pr.term, (dfStem.get(pr.term) ?? 0) + 1);
+      }
+    }
+
+    const n = aggRow.n;
+    const avgdl = aggRow.sum_dl / n;
     const idfExact = queryParsed.map((q) => {
-      const df = docs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+      const df = dfExact.get(q.exact) ?? 0;
       return Math.log(1 + (n - df + 0.5) / (df + 0.5));
     });
     const idfStem = queryParsed.map((q) => {
-      const df = docs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+      const df = dfStem.get(q.stem) ?? 0;
       return Math.log(1 + (n - df + 0.5) / (df + 0.5));
     });
 
-    for (const d of docs) {
+    interface RankedCandidate {
+      readonly spanId: string;
+      readonly artifactId: string;
+      readonly score: number;
+    }
+    const ranked: RankedCandidate[] = [];
+    for (const d of matchedDocs.values()) {
       const norm = K1 * (1 - B + (B * d.dl) / avgdl);
       let s = 0;
       for (let i = 0; i < queryParsed.length; i++) {
@@ -1195,71 +1234,115 @@ export class StudioHub {
           if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
         }
       }
-      if (s > 0 && ftsMatchIds.has(d.row["span_id"] as string)) {
-        s *= 1.05;
-      }
-      d.bm25 = s;
+      ranked.push({ spanId: d.spanId, artifactId: d.artifactId, score: s });
     }
+    ranked.sort((a, b) => b.score - a.score || (a.spanId < b.spanId ? -1 : 1));
 
-    const scoredHits: SpanHit[] = docs
-      .map((d) => {
-        const spanId = d.row["span_id"] as string;
-        const score = d.bm25;
-
-        return {
-          spanId,
-          itemId: d.row["item_id"] as string,
-          artifactId: d.row["artifact_id"] as string,
-          scope: d.row["scope"] as string,
-          modality: d.row["modality"] as Modality,
-          itemKind: d.row["item_kind"] as ItemKind,
-          title: d.row["title"] as string,
-          canonicalUrl: (d.row["canonical_url"] as string | null) ?? null,
-          canonicalKey: d.row["canonical_key"] as string,
-          repoFullName: (d.row["repo_full_name"] as string | null) ?? null,
-          repoCommitSha: (d.row["repo_commit_sha"] as string | null) ?? null,
-          licenseSpdx: (d.row["license_spdx"] as string | null) ?? null,
-          cleanRoomTier: d.row["clean_room_tier"] as CleanRoomTier,
-          freshnessStatus: d.row["freshness_status"] as FreshnessStatus,
-          trust: d.row["trust"] as Trust,
-          revision: d.row["revision"] as number,
-          ordinal: d.row["ordinal"] as number,
-          sectionPath: (d.row["section_path"] as string | null) ?? null,
-          pageNumber: (d.row["page_number"] as number | null) ?? null,
-          timeStartMs: (d.row["time_start_ms"] as number | null) ?? null,
-          timeEndMs: (d.row["time_end_ms"] as number | null) ?? null,
-          filePath: (d.row["file_path"] as string | null) ?? null,
-          symbolName: (d.row["symbol_name"] as string | null) ?? null,
-          keyframeAttachmentId: (d.row["keyframe_attachment_id"] as string | null) ?? null,
-          citation: buildSpanCitation({
-            modality: d.row["modality"] as Modality,
-            canonicalKey: d.row["canonical_key"] as string,
-            sectionPath: (d.row["section_path"] as string | null) ?? null,
-            pageNumber: (d.row["page_number"] as number | null) ?? null,
-            timeStartMs: (d.row["time_start_ms"] as number | null) ?? null,
-            repoFullName: (d.row["repo_full_name"] as string | null) ?? null,
-            repoCommitSha: (d.row["repo_commit_sha"] as string | null) ?? null,
-            filePath: (d.row["file_path"] as string | null) ?? null,
-            symbolName: (d.row["symbol_name"] as string | null) ?? null,
-          }),
-          text: d.row["text"] as string,
-          score,
-        };
-      })
-      .sort((a, b) => b.score - a.score || (a.spanId < b.spanId ? -1 : 1));
-
-    const passing = scoredHits.filter((h) => h.score > minScore && h.score > 0);
-    const hits: SpanHit[] = [];
+    const passingRanked = ranked.filter((h) => h.score > minScore && h.score > 0);
+    const chosenRanked: RankedCandidate[] = [];
     const perArt = new Map<string, number>();
-    for (const h of passing) {
+    for (const h of passingRanked) {
       const cnt = perArt.get(h.artifactId) ?? 0;
       if (cnt >= maxPerArtifact) continue;
       perArt.set(h.artifactId, cnt + 1);
-      hits.push(h);
-      if (hits.length >= limit) break;
+      chosenRanked.push(h);
+      if (chosenRanked.length >= limit) break;
     }
 
-    const nearMisses = hits.length === 0 ? scoredHits.slice(0, 3) : [];
+    const nearMissRanked = chosenRanked.length === 0 ? ranked.slice(0, 3) : [];
+    const toHydrate = chosenRanked.length > 0 ? chosenRanked : nearMissRanked;
+
+    const hydratedMap = new Map<string, Record<string, unknown>>();
+    if (toHydrate.length > 0) {
+      const winPh = toHydrate.map(() => "?").join(", ");
+      const tierExprHyd =
+        "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
+      const winRows = this.db
+        .prepare(
+          `SELECT
+             s.id AS span_id,
+             s.item_id,
+             a.id AS artifact_id,
+             s.scope,
+             a.modality,
+             i.kind AS item_kind,
+             COALESCE(a.title, a.canonical_key) AS title,
+             a.canonical_url,
+             a.canonical_key,
+             a.repo_full_name,
+             a.repo_commit_sha,
+             COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
+             ${tierExprHyd} AS clean_room_tier,
+             a.freshness_status,
+             i.trust,
+             i.revision,
+             s.ordinal,
+             s.section_path,
+             s.page_number,
+             s.time_start_ms,
+             s.time_end_ms,
+             s.file_path,
+             s.symbol_name,
+             s.keyframe_attachment_id,
+             s.text
+           FROM span s
+           JOIN item i ON i.id = s.item_id AND i.scope = s.scope
+           JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
+           WHERE s.id IN (${winPh})`,
+        )
+        .all(...toHydrate.map((c) => c.spanId)) as Record<string, unknown>[];
+      for (const r of winRows) hydratedMap.set(r["span_id"] as string, r);
+    }
+
+    const toSpanHit = (c: RankedCandidate): SpanHit | null => {
+      const row = hydratedMap.get(c.spanId);
+      if (!row) return null;
+      return {
+        spanId: c.spanId,
+        itemId: row["item_id"] as string,
+        artifactId: row["artifact_id"] as string,
+        scope: row["scope"] as string,
+        modality: row["modality"] as Modality,
+        itemKind: row["item_kind"] as ItemKind,
+        title: row["title"] as string,
+        canonicalUrl: (row["canonical_url"] as string | null) ?? null,
+        canonicalKey: row["canonical_key"] as string,
+        repoFullName: (row["repo_full_name"] as string | null) ?? null,
+        repoCommitSha: (row["repo_commit_sha"] as string | null) ?? null,
+        licenseSpdx: (row["license_spdx"] as string | null) ?? null,
+        cleanRoomTier: row["clean_room_tier"] as CleanRoomTier,
+        freshnessStatus: row["freshness_status"] as FreshnessStatus,
+        trust: row["trust"] as Trust,
+        revision: row["revision"] as number,
+        ordinal: row["ordinal"] as number,
+        sectionPath: (row["section_path"] as string | null) ?? null,
+        pageNumber: (row["page_number"] as number | null) ?? null,
+        timeStartMs: (row["time_start_ms"] as number | null) ?? null,
+        timeEndMs: (row["time_end_ms"] as number | null) ?? null,
+        filePath: (row["file_path"] as string | null) ?? null,
+        symbolName: (row["symbol_name"] as string | null) ?? null,
+        keyframeAttachmentId: (row["keyframe_attachment_id"] as string | null) ?? null,
+        citation: buildSpanCitation({
+          modality: row["modality"] as Modality,
+          canonicalKey: row["canonical_key"] as string,
+          sectionPath: (row["section_path"] as string | null) ?? null,
+          pageNumber: (row["page_number"] as number | null) ?? null,
+          timeStartMs: (row["time_start_ms"] as number | null) ?? null,
+          repoFullName: (row["repo_full_name"] as string | null) ?? null,
+          repoCommitSha: (row["repo_commit_sha"] as string | null) ?? null,
+          filePath: (row["file_path"] as string | null) ?? null,
+          symbolName: (row["symbol_name"] as string | null) ?? null,
+        }),
+        text: row["text"] as string,
+        score: c.score,
+      };
+    };
+
+    const hits = chosenRanked.map(toSpanHit).filter((h): h is SpanHit => h !== null);
+    const nearMisses =
+      hits.length === 0
+        ? nearMissRanked.map(toSpanHit).filter((h): h is SpanHit => h !== null)
+        : [];
     const now = this.clock.now();
     const usedArtifacts = new Set<string>();
     for (const h of hits) {
@@ -1282,7 +1365,7 @@ export class StudioHub {
     });
 
     if (hits.length === 0) {
-      const topScored = scoredHits[0];
+      const topScored = ranked[0];
       return {
         query: input.query,
         scopes,

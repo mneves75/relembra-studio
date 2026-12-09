@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { openSqliteStore, type SqliteStore } from "relembra/sqlite";
 import { ensurePrivateDir } from "../security/vault.js";
+import { backfillTermIndex } from "./term-index.js";
 
 export interface StudioDatabaseOptions {
   readonly dbPath: string;
@@ -302,6 +303,92 @@ function migrateStudio31To32(db: DatabaseSync): void {
   }
 }
 
+const TERM_INDEX_DDL = `
+CREATE TABLE IF NOT EXISTS span_doc_meta (
+  span_seq         INTEGER PRIMARY KEY REFERENCES span(seq) ON DELETE CASCADE,
+  span_id          TEXT NOT NULL UNIQUE,
+  scope            TEXT NOT NULL,
+  artifact_id      TEXT NOT NULL,
+  item_id          TEXT NOT NULL,
+  dl               INTEGER NOT NULL CHECK (dl >= 1),
+  modality         TEXT NOT NULL,
+  item_kind        TEXT NOT NULL,
+  clean_room_tier  TEXT NOT NULL,
+  freshness_status TEXT NOT NULL,
+  branch_status    TEXT NOT NULL,
+  ingested_at      INTEGER NOT NULL,
+  is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1))
+);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_agg
+  ON span_doc_meta(scope, is_deleted, branch_status, clean_room_tier, modality, freshness_status, item_kind, dl);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_item
+  ON span_doc_meta(item_id);
+
+CREATE INDEX IF NOT EXISTS span_doc_meta_art
+  ON span_doc_meta(artifact_id);
+
+CREATE TRIGGER IF NOT EXISTS span_doc_meta_artifact_au
+AFTER UPDATE OF freshness_status, deleted_at, clean_room_tier ON artifact
+WHEN OLD.freshness_status <> NEW.freshness_status
+  OR COALESCE(OLD.deleted_at, -1) <> COALESCE(NEW.deleted_at, -1)
+  OR OLD.clean_room_tier <> NEW.clean_room_tier
+BEGIN
+  UPDATE span_doc_meta
+  SET freshness_status = NEW.freshness_status,
+      is_deleted = CASE WHEN NEW.deleted_at IS NOT NULL THEN 1 ELSE 0 END,
+      clean_room_tier = COALESCE(
+        (SELECT CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(NEW.clean_room_tier, 'unknown') END
+         FROM item i WHERE i.id = span_doc_meta.item_id),
+        COALESCE(NEW.clean_room_tier, 'unknown')
+      )
+  WHERE artifact_id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS span_doc_meta_item_au
+AFTER UPDATE OF branch_status, deleted_at, clean_room_tier ON item
+WHEN OLD.branch_status <> NEW.branch_status
+  OR COALESCE(OLD.deleted_at, -1) <> COALESCE(NEW.deleted_at, -1)
+  OR OLD.clean_room_tier <> NEW.clean_room_tier
+BEGIN
+  UPDATE span_doc_meta
+  SET branch_status = NEW.branch_status,
+      is_deleted = CASE WHEN NEW.deleted_at IS NOT NULL THEN 1 ELSE is_deleted END,
+      clean_room_tier = CASE
+        WHEN NEW.clean_room_tier <> 'unknown' THEN NEW.clean_room_tier
+        ELSE COALESCE((SELECT a.clean_room_tier FROM artifact a WHERE a.id = span_doc_meta.artifact_id), 'unknown')
+      END
+  WHERE item_id = NEW.id;
+END;
+
+CREATE TABLE IF NOT EXISTS span_term_posting (
+  scope    TEXT NOT NULL,
+  kind     TEXT NOT NULL CHECK (kind IN ('e','s','b')),
+  term     TEXT NOT NULL,
+  span_seq INTEGER NOT NULL REFERENCES span(seq) ON DELETE CASCADE,
+  tf       INTEGER NOT NULL CHECK (tf >= 1),
+  PRIMARY KEY (scope, kind, term, span_seq)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS span_term_posting_seq
+  ON span_term_posting(span_seq);
+`;
+
+function migrateStudio32To33(db: DatabaseSync): void {
+  const metaCols = db.prepare("PRAGMA table_info(span_doc_meta)").all() as { name: string }[];
+  if (metaCols.length > 0 && !metaCols.some((c) => c.name === "span_seq")) {
+    db.exec("DROP TABLE IF EXISTS span_term_posting");
+    db.exec("DROP TABLE IF EXISTS span_doc_meta");
+  }
+  db.exec(TERM_INDEX_DDL);
+  backfillTermIndex(db);
+  db.prepare(
+    `INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3.3')
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run();
+}
+
 function assertPragma(db: DatabaseSync, pragma: string, expected: string | number): void {
   const row = db.prepare(`PRAGMA ${pragma}`).get() as Record<string, unknown> | undefined;
   const val = row?.[pragma];
@@ -354,8 +441,22 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
             )
             .get() as { cnt: number }
         ).cnt > 0;
-      if (verRow?.value !== "3.2" || !hasSessionLog) {
+      if ((verRow?.value !== "3.2" && verRow?.value !== "3.3") || !hasSessionLog) {
         migrateStudio31To32(db);
+      }
+      const postVerRow = db
+        .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        .get() as { value: string } | undefined;
+      const hasTermSeq =
+        (
+          db
+            .prepare(
+              "SELECT count(*) AS cnt FROM pragma_table_info('span_doc_meta') WHERE name = 'span_seq'",
+            )
+            .get() as { cnt: number }
+        ).cnt > 0;
+      if (postVerRow?.value !== "3.3" || !hasTermSeq) {
+        migrateStudio32To33(db);
       }
     }
 
