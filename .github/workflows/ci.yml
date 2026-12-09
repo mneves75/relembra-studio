@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-typecheck:
+    name: lint and typecheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: relembra-studio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mneves75/relembra
+          path: relembra
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: |
+          (cd relembra && bun install --frozen-lockfile && bun run build)
+          (cd relembra-studio && bun install --frozen-lockfile && bun run build && bun run typecheck && bun run lint)
+
+  test-bun-and-node:
+    name: test (bun + node)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: relembra-studio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mneves75/relembra
+          path: relembra
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - run: |
+          (cd relembra && bun install --frozen-lockfile && bun run build)
+          (cd relembra-studio && bun install --frozen-lockfile && bun run build && bun test && bun run test:node)
+
+  eval-gate:
+    name: eval gate (44Q deterministic)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: relembra-studio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mneves75/relembra
+          path: relembra
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - run: |
+          (cd relembra && bun install --frozen-lockfile && bun run build)
+          cd relembra-studio
+          bun install --frozen-lockfile
+          bun run build
+          node dist/cli/main.js eval --db "$RUNNER_TEMP/eval.db" --vault "$RUNNER_TEMP/eval-vault" --json > "$RUNNER_TEMP/eval.json"
+          node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/eval.json", "utf8")); if (r.correctCount < 40 || r.camelInjectionsExecuted !== 0 || r.cleanRoomLeaks !== 0) { console.error(r); process.exit(1); }'
+
+  formal-check:
+    name: formal specs & property checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: relembra-studio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mneves75/relembra
+          path: relembra
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: |
+          (cd relembra && bun install --frozen-lockfile && bun run build)
+          cd relembra-studio
+          bun install --frozen-lockfile
+          bun run build
+          bun test test/properties/
+          if command -v everystate >/dev/null 2>&1; then
+            bun run check:formal
+          else
+            echo "everystate not preinstalled on runner; ran property conformance suite"
+          fi

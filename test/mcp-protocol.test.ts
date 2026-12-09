@@ -33,7 +33,7 @@ function makePrincipal(kind: "human" | "agent", scopes: string[]): StudioPrincip
 }
 
 describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio", () => {
-  test("discovers all 14 tools, enforces CaMeL XML escaping, tasks/get + cancel, and owner-only Layer 3 promotion", async () => {
+  test("discovers all 19 tools, enforces CaMeL XML escaping, tasks/get + cancel, and owner-only Layer 3 promotion", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-mcp-"));
     try {
       const studioDb = openStudioDatabase({

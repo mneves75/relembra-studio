@@ -114,7 +114,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
       try {
         let ready = false;
         const baseUrl = `http://127.0.0.1:${testPort}`;
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < 160; i++) {
           try {
             const h = await fetch(`${baseUrl}/api/health`);
             if (h.ok) {
@@ -122,7 +122,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
               break;
             }
           } catch {
-            await new Promise((r) => setTimeout(r, 40));
+            await new Promise((r) => setTimeout(r, 15));
           }
         }
         expect(ready).toBe(true);
