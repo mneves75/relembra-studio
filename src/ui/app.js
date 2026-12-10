@@ -1,3 +1,5 @@
+import { handoffTokenFromHash } from "./session-handoff.js";
+
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
@@ -37,23 +39,21 @@ function setToken(tok) {
 }
 
 // Loopback launch hands the token in #token=<tok>; strip it from the URL immediately.
+// Off loopback the fragment is dropped without being adopted (see session-handoff.js).
 function consumeTokenFromHash() {
-  if (!window.location.hash.startsWith("#token=")) {
-    return { found: false, hasToken: Boolean(getToken()) };
+  const handoff = handoffTokenFromHash(window.location.hash, window.location.hostname);
+  if (!handoff.present) {
+    return { found: false, refused: false, hasToken: Boolean(getToken()) };
   }
-  const rawToken = window.location.hash.slice("#token=".length);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
-  let decoded = rawToken;
-  try {
-    decoded = decodeURIComponent(rawToken);
-  } catch {
-    decoded = rawToken;
+  if (handoff.token === null) {
+    return { found: true, refused: true, hasToken: Boolean(getToken()) };
   }
-  setToken(decoded);
-  return { found: true, hasToken: Boolean(getToken()) };
+  setToken(handoff.token);
+  return { found: true, refused: false, hasToken: Boolean(getToken()) };
 }
 
-consumeTokenFromHash();
+const initialHandoff = consumeTokenFromHash();
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
@@ -169,6 +169,8 @@ function visibleTabs() {
 
 function activateTab(tab, { focusPanel = false } = {}) {
   const targetId = tab.getAttribute("aria-controls");
+  // A status line describes the area it came from; it must not follow the person to another one.
+  if (tab.getAttribute("aria-selected") !== "true") announceStatus("");
   for (const t of tabs) {
     const selected = t === tab;
     t.setAttribute("aria-selected", selected ? "true" : "false");
@@ -292,6 +294,26 @@ function makeButton(label, cls, onClick) {
     }
   });
   return btn;
+}
+
+const STAGE_LABEL = {
+  accepted: "Aceita",
+  extracting: "Extraindo",
+  indexed: "Indexada",
+  not_modified_304: "Sem mudança",
+  error: "Erro",
+  cancelled_by_principal: "Cancelada",
+};
+
+function stageLabel(stage) {
+  if (!stage) return "-";
+  return STAGE_LABEL[stage] ?? stage;
+}
+
+const CLEAN_ROOM_LABEL = { strict_mit: "Estrita (MIT)", standard: "Padrão" };
+
+function cleanRoomLabel(mode) {
+  return CLEAN_ROOM_LABEL[mode] ?? mode;
 }
 
 function chip(text, tone = "quiet") {
@@ -542,7 +564,7 @@ async function loadInbox() {
       td("Escopo", j.scope),
       td("Tipo", modalityLabel(j.modality)),
       td("Estado", state),
-      td("Etapa", j.errorCode || j.stage || "-"),
+      td("Etapa", j.errorCode || stageLabel(j.stage)),
     );
     return tr;
   });
@@ -859,7 +881,7 @@ async function loadGovernance() {
     let action = el("span", "muted-text", isOwner() ? "-" : "Só o dono altera");
     if (isOwner() && canOwn(p.scope)) {
       const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
-      action = makeButton(`Mudar para ${nextMode}`, "btn-secondary", async () => {
+      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", async () => {
         const btnEpoch = sessionEpoch;
         try {
           await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
@@ -867,7 +889,7 @@ async function loadGovernance() {
             body: JSON.stringify({ cleanRoomMode: nextMode }),
           });
           if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Política de ${p.scope} agora é ${nextMode}.`);
+          announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
           await loadGovernance();
         } catch (err) {
           if (!isSessionCurrent(btnEpoch)) return;
@@ -879,7 +901,10 @@ async function loadGovernance() {
       td("Escopo", p.scope, "cell-strong"),
       td("Busca externa", p.allowExternalFetch ? chip("Permitida", "ok") : chip("Bloqueada")),
       td("APIs externas", p.allowExternalApis ? chip("Permitidas", "ok") : chip("Desligadas")),
-      td("Clean-room", chip(p.cleanRoomMode, p.cleanRoomMode === "strict_mit" ? "ok" : "quiet")),
+      td(
+        "Licenças",
+        chip(cleanRoomLabel(p.cleanRoomMode), p.cleanRoomMode === "strict_mit" ? "ok" : "quiet"),
+      ),
       td("Ação", action),
     );
     return tr;
@@ -1053,7 +1078,7 @@ function renderFocus() {
   } else {
     const tag = el("span", "focus-tag is-calm", "nada pendente");
     nodes.push(
-      el("div", "focus-figure", latest.artifacts.length),
+      el("div", "focus-figure", 0),
       tag,
       el(
         "p",
@@ -1630,10 +1655,16 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async (ev) =>
 });
 
 window.addEventListener("hashchange", () => {
-  if (!window.location.hash.startsWith("#token=")) return;
-  clearProtectedViews();
   const hashState = consumeTokenFromHash();
   if (!hashState.found) return;
+  if (hashState.refused) {
+    announceStatus(
+      "Link com token ignorado: fora desta máquina, cole o token na tela de entrada.",
+      "error",
+    );
+    return;
+  }
+  clearProtectedViews();
   if (!hashState.hasToken) {
     announceStatus("Sessão encerrada.");
     return;
@@ -1648,6 +1679,12 @@ window.addEventListener("hashchange", () => {
 });
 
 applySession(null);
+if (initialHandoff.refused) {
+  announceStatus(
+    "Link com token ignorado: fora desta máquina, cole o token na tela de entrada.",
+    "error",
+  );
+}
 if (getToken()) {
   const epoch = sessionEpoch;
   void connectSession().catch((err) => {

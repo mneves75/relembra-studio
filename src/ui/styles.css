@@ -15,7 +15,7 @@
   --sidebar: light-dark(#fafaf8, #10131a);
   --ink: light-dark(#15181e, #f1f0ec);
   --ink-soft: light-dark(#5b616c, #a3aab7);
-  --ink-faint: light-dark(#7a808b, #8a92a1);
+  --ink-faint: light-dark(#646a75, #8a92a1);
   --line: light-dark(rgb(21 24 30 / 0.08), rgb(255 255 255 / 0.08));
   --line-strong: light-dark(rgb(21 24 30 / 0.16), rgb(255 255 255 / 0.16));
   --hover: light-dark(rgb(21 24 30 / 0.045), rgb(255 255 255 / 0.05));
@@ -725,13 +725,19 @@ textarea::placeholder {
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: none;
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+  border-color: var(--ink);
+}
+
+[aria-invalid="true"],
+[aria-invalid="true"]:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-[aria-invalid="true"] {
-  border-color: var(--accent);
+input[type="search"]::-webkit-search-cancel-button {
+  appearance: none;
 }
 
 .field-hint {
@@ -1567,6 +1573,8 @@ dialog[open] {
   }
 
   .stat {
+    grid-template-rows: minmax(3em, auto) auto auto;
+    align-content: start;
     min-height: 112px;
     padding: 14px;
   }

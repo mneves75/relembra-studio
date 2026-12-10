@@ -178,6 +178,10 @@
                 para a URL nem para o armazenamento permanente do navegador. O token aparece uma única vez na emissão; se perder,
                 peça outro.
               </p>
+              <p>
+                No endereço da empresa, links que trazem <code>#token=</code> são ignorados de propósito: assim ninguém consegue
+                mandar um link que conecte você à conta de outra pessoa. Sempre cole o seu próprio token.
+              </p>
             </div>
             <div class="note">
               <p class="note-title">Validade</p>
@@ -357,7 +361,7 @@
                 <tbody>
                   <tr><td data-label="Política">Busca externa</td><td data-label="O que controla">Se o servidor pode buscar URLs para este escopo.</td><td data-label="Padrão">Permitida; bloqueada em <code>client/*</code></td></tr>
                   <tr><td data-label="Política">APIs externas</td><td data-label="O que controla">Se o escopo pode usar serviços de terceiros.</td><td data-label="Padrão">Desligadas</td></tr>
-                  <tr><td data-label="Política">Clean-room</td><td data-label="O que controla"><code>strict_mit</code> só devolve conteúdo com licença permissiva conhecida; <code>standard</code> devolve tudo com a licença marcada.</td><td data-label="Padrão"><code>standard</code>; <code>strict_mit</code> em <code>client/*</code></td></tr>
+                  <tr><td data-label="Política">Licenças (clean-room)</td><td data-label="O que controla"><strong>Estrita (MIT)</strong> (<code>strict_mit</code>) só devolve conteúdo com licença permissiva conhecida; <strong>Padrão</strong> (<code>standard</code>) devolve tudo com a licença marcada.</td><td data-label="Padrão">Padrão; Estrita (MIT) em <code>client/*</code></td></tr>
                 </tbody>
               </table>
             </div>
@@ -620,7 +624,7 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
               <div><dt>Trecho</dt><dd>Pedaço citável de um artefato, com posição e revisão fixas.</dd></div>
               <div><dt>Escopo</dt><dd>Espaço de conhecimento com acesso próprio, como <code>empresa/geral</code> ou <code>research/global</code>.</dd></div>
               <div><dt>Frescor</dt><dd>Se o artefato ainda corresponde à origem.</dd></div>
-              <div><dt>Clean-room</dt><dd>Regra de licença que decide o que pode ser devolvido numa resposta.</dd></div>
+              <div><dt>Clean-room</dt><dd>Regra de licença que decide o que pode ser devolvido numa resposta. Na tela aparece na coluna <strong>Licenças</strong>, como Padrão ou Estrita (MIT).</dd></div>
               <div><dt>Abstenção</dt><dd>Quando o Studio diz que não tem evidência suficiente em vez de responder.</dd></div>
               <div><dt>Fato candidato</dt><dd>Trecho proposto para virar memória curada, aguardando o dono.</dd></div>
               <div><dt>Wake</dt><dd>Bloco de memória curada que um agente lê ao começar uma sessão.</dd></div>

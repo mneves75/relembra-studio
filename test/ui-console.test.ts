@@ -28,6 +28,7 @@ const UI_ASSETS: ReadonlyArray<readonly [string, string]> = [
   ["/manual.css", "text/css"],
   ["/manual.js", "application/javascript"],
   ["/fonts/inter-tight.woff2", "font/woff2"],
+  ["/session-handoff.js", "application/javascript"],
 ];
 
 function ownerPrincipal(): StudioPrincipal {
@@ -285,5 +286,46 @@ describe("console markup contract", () => {
         found: true,
       });
     }
+  });
+});
+
+describe("token handoff through the URL fragment", () => {
+  test("only loopback hosts adopt a #token= fragment, so a public link cannot sign a member into another account", async () => {
+    const { handoffTokenFromHash, isLoopbackHost } = await import("../src/ui/session-handoff.js");
+    for (const host of ["127.0.0.1", "localhost", "[::1]", "::1"]) {
+      expect(isLoopbackHost(host)).toBe(true);
+    }
+    for (const host of [
+      PUBLIC_HOST,
+      "127.0.0.1.evil.test",
+      "localhost.evil.test",
+      "10.0.0.5",
+      "",
+    ]) {
+      expect(isLoopbackHost(host)).toBe(false);
+    }
+    expect(handoffTokenFromHash("#token=rsm_abc%2Bdef", "127.0.0.1")).toEqual({
+      present: true,
+      token: "rsm_abc+def",
+    });
+    expect(handoffTokenFromHash("#token=rsm_attacker", PUBLIC_HOST)).toEqual({
+      present: true,
+      token: null,
+    });
+    expect(handoffTokenFromHash("#token=%E0%A4%A", "localhost")).toEqual({
+      present: true,
+      token: "%E0%A4%A",
+    });
+    expect(handoffTokenFromHash("#outra-coisa", "localhost")).toEqual({
+      present: false,
+      token: null,
+    });
+  });
+
+  test("app.js routes every fragment read through the loopback gate", () => {
+    const app = readFileSync(join(uiDir, "app.js"), "utf8");
+    expect(app).toContain('from "./session-handoff.js"');
+    expect(app).not.toContain('hash.slice("#token=".length)');
+    expect(app).toContain("handoffTokenFromHash(window.location.hash, window.location.hostname)");
   });
 });
