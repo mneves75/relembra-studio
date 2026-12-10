@@ -4,6 +4,7 @@ import type { IngestJobRunner } from "../connectors/runner.js";
 import { escapeXmlEvidence } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { LicenseFirewallError } from "../security/policy.js";
+import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import {
@@ -147,7 +148,7 @@ export class StudioMcpDispatcher {
         id,
         error: {
           code: typeof rpcErr.code === "number" ? rpcErr.code : -32602,
-          message: escapeXmlEvidence(rpcErr.message ?? String(err)),
+          message: escapeXmlEvidence(sanitizeDiagnosticMessage(rpcErr.message ?? String(err))),
         },
       };
     } finally {
@@ -293,7 +294,9 @@ export class StudioMcpDispatcher {
               : err instanceof Error
                 ? err.name
                 : "tool_error";
-      const message = escapeXmlEvidence(err instanceof Error ? err.message : String(err));
+      const message = escapeXmlEvidence(
+        sanitizeDiagnosticMessage(err instanceof Error ? err.message : String(err)),
+      );
       return {
         isError: true,
         content: [{ type: "text", text: `${code}: ${message}` }],

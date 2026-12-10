@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import { ScopeDeniedError } from "relembra";
 import type { StudioHub } from "../db/hub.js";
-import { canonicalizeRef, redactUrlSecrets, redactUrlsInText } from "../security/canonicalize.js";
-import { LicenseFirewallError, strictestCleanRoomMode } from "../security/policy.js";
-import { scanAndRedactSecrets } from "../security/secrets.js";
+import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
+import {
+  canPrincipalViewJob,
+  LicenseFirewallError,
+  strictestCleanRoomMode,
+} from "../security/policy.js";
+import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { Artifact, IngestJob, JobState, Modality, StudioPrincipal } from "../types.js";
 import { checkArtifactFreshness, extractGitHubRepo } from "./github.js";
 import { buildLocalNotePayload } from "./note.js";
-import { extractPdfArtifact } from "./pdf.js";
+import { extractPdfArtifact, isValidPdfHeader } from "./pdf.js";
 import type {
   ConnectorExtractResult,
   ConnectorRuntimeOptions,
@@ -33,7 +37,7 @@ export class IngestRateLimitError extends Error {
 }
 
 function sanitizeErrorDetail(raw: string): string {
-  return scanAndRedactSecrets(redactUrlsInText(raw)).redactedText.slice(0, 300);
+  return sanitizeDiagnosticMessage(raw, 300);
 }
 
 function assertAllowedImportPath(
@@ -142,11 +146,8 @@ export class IngestJobRunner {
       | undefined;
     if (!row) return undefined;
     const scope = row["scope"] as string;
-    if (!principal.readable.includes(scope) && !principal.writable.includes(scope)) {
-      return undefined;
-    }
-    const isOwner = principal.actorKind === "human" && principal.owned.includes(scope);
-    if (!isOwner && row["principal_id"] !== principal.id) {
+    const authorId = row["principal_id"] as string;
+    if (!canPrincipalViewJob(principal, scope, authorId)) {
       return undefined;
     }
     return this.mapJob(row);
@@ -177,7 +178,12 @@ export class IngestJobRunner {
          WHERE task_id = ?`,
       )
       .run(now, taskId);
-    this.onEvent?.({ kind: "job_upsert", scope: existing.scope, id: taskId });
+    this.onEvent?.({
+      kind: "job_upsert",
+      scope: existing.scope,
+      id: taskId,
+      principalId: existing.principalId,
+    });
     return this.getJob(principal, taskId) as IngestJob;
   }
 
@@ -249,10 +255,21 @@ export class IngestJobRunner {
     if (typeof req.filePath === "string" && req.filePath.trim() !== "") {
       assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
     }
+    const modality = inferModality(req);
     if (req.rawBytesBase64 !== undefined) {
       const approx = Math.ceil((req.rawBytesBase64.length * 3) / 4);
       if (approx > MAX_UPLOAD_BYTES) {
         throw new RangeError("uploaded payload exceeds 4 MiB limit");
+      }
+      const decoded = Buffer.from(req.rawBytesBase64, "base64");
+      if (decoded.length === 0 || decoded.length > MAX_UPLOAD_BYTES) {
+        throw new RangeError("uploaded payload must be non-empty and within 4 MiB limit");
+      }
+      if (modality === "pdf_paper" && !isValidPdfHeader(decoded)) {
+        throw new RangeError("invalid PDF payload: missing %PDF- header");
+      }
+      if (modality === "local_doc" && decoded.includes(0)) {
+        throw new RangeError("invalid local_doc upload: binary content rejected");
       }
     }
 
@@ -263,7 +280,6 @@ export class IngestJobRunner {
       return { job: this.mapJob(existingOpJob), alreadyExisted: true };
     }
 
-    const modality = inferModality(req);
     const scopePolicy = this.hub.getScopePolicy(principal, req.scope);
     const hasExternalUrl = typeof req.url === "string" && req.url.trim() !== "";
     if (hasExternalUrl && (req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch)) {
@@ -306,7 +322,7 @@ export class IngestJobRunner {
       this.releaseJobSlot(taskId);
       throw err;
     }
-    this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
+    this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId, principalId: principal.id });
     return { job: this.getJob(principal, taskId) as IngestJob, alreadyExisted: false };
   }
 
@@ -349,6 +365,12 @@ export class IngestJobRunner {
             : runtime.filePath
               ? assertAllowedImportPath(runtime.filePath, runtime.allowedImportDirs)
               : undefined;
+        if (effectiveFilePath && (modality === "local_doc" || modality === "pdf_paper")) {
+          const st = statSync(effectiveFilePath);
+          if (st.size === 0 || st.size > MAX_UPLOAD_BYTES) {
+            throw new RangeError("imported file must be non-empty and within 4 MiB limit");
+          }
+        }
         const uploadedBytes =
           typeof req.rawBytesBase64 === "string" && req.rawBytesBase64.length > 0
             ? Buffer.from(req.rawBytesBase64, "base64")
@@ -362,11 +384,18 @@ export class IngestJobRunner {
               uploadedBytes !== undefined ||
               effectiveFilePath !== undefined))
         ) {
-          const docText =
-            req.text ??
-            (uploadedBytes !== undefined
-              ? uploadedBytes.toString("utf8")
-              : readFileSync(effectiveFilePath as string, "utf8"));
+          let docText: string;
+          if (req.text !== undefined) {
+            docText = req.text;
+          } else if (uploadedBytes !== undefined) {
+            docText = uploadedBytes.toString("utf8");
+          } else {
+            const fileBuf = readFileSync(effectiveFilePath as string);
+            if (fileBuf.includes(0)) {
+              throw new RangeError("invalid local_doc upload: binary content rejected");
+            }
+            docText = fileBuf.toString("utf8");
+          }
           extracted = buildLocalNotePayload({
             modality: modality === "local_doc" ? "local_doc" : "agent_note",
             title: req.title ?? `Note ${req.opId}`,
@@ -429,7 +458,12 @@ export class IngestJobRunner {
               Date.now(),
               taskId,
             );
-          this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
+          this.onEvent?.({
+            kind: "job_upsert",
+            scope: req.scope,
+            id: taskId,
+            principalId: principal.id,
+          });
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
 
@@ -448,7 +482,12 @@ export class IngestJobRunner {
               Date.now(),
               taskId,
             );
-          this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
+          this.onEvent?.({
+            kind: "job_upsert",
+            scope: req.scope,
+            id: taskId,
+            principalId: principal.id,
+          });
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
 
@@ -497,8 +536,18 @@ export class IngestJobRunner {
             taskId,
           );
 
-        this.onEvent?.({ kind: "artifact_upsert", scope: req.scope, id: ingested.artifact.id });
-        this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
+        this.onEvent?.({
+          kind: "artifact_upsert",
+          scope: req.scope,
+          id: ingested.artifact.id,
+          principalId: principal.id,
+        });
+        this.onEvent?.({
+          kind: "job_upsert",
+          scope: req.scope,
+          id: taskId,
+          principalId: principal.id,
+        });
 
         return {
           job: this.getJob(principal, taskId) as IngestJob,
@@ -526,7 +575,12 @@ export class IngestJobRunner {
              WHERE task_id = ?`,
             )
             .run(code, message, Date.now(), taskId);
-          this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId });
+          this.onEvent?.({
+            kind: "job_upsert",
+            scope: req.scope,
+            id: taskId,
+            principalId: principal.id,
+          });
         }
         throw err;
       } finally {
@@ -556,10 +610,21 @@ export class IngestJobRunner {
         `external refresh is blocked in scope "${zoom.artifact.scope}"`,
       );
     }
-    const runtime = { ...this.defaultRuntime, ...runtimeOverride };
-    const result = await checkArtifactFreshness(this.hub, principal, artifactId, runtime);
-    this.onEvent?.({ kind: "refresh_done", scope: zoom.artifact.scope, id: artifactId });
-    return result;
+    const slotId = `ref_${randomUUID()}`;
+    this.reserveJobSlot(slotId, principal.id);
+    try {
+      const runtime = { ...this.defaultRuntime, ...runtimeOverride };
+      const result = await checkArtifactFreshness(this.hub, principal, artifactId, runtime);
+      this.onEvent?.({
+        kind: "refresh_done",
+        scope: zoom.artifact.scope,
+        id: artifactId,
+        principalId: principal.id,
+      });
+      return result;
+    } finally {
+      this.releaseJobSlot(slotId);
+    }
   }
 
   private updateProgress(taskId: string, state: JobState, pct: number, stage: string): void {

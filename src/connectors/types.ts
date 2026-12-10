@@ -104,4 +104,5 @@ export type JobEventNotification = {
   readonly kind: "job_upsert" | "artifact_upsert" | "refresh_done";
   readonly scope: string;
   readonly id: string;
+  readonly principalId: string;
 };

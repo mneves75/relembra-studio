@@ -16,16 +16,18 @@ import {
 } from "relembra";
 import { redactUrlSecrets } from "../security/canonicalize.js";
 import {
+  canPrincipalViewJob,
   isCleanRoomVisible,
   resolveSpdxAndTier,
   strictestCleanRoomMode,
 } from "../security/policy.js";
-import { scanAndRedactSecrets } from "../security/secrets.js";
+import { sanitizeDiagnosticMessage, scanAndRedactSecrets } from "../security/secrets.js";
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js";
 import type {
   Artifact,
   AttachmentTicketRecord,
   AuditReadEntry,
+  BackupErasureReplayResult,
   CaptureEvent,
   CemeteryStat,
   CleanRoomMode,
@@ -35,14 +37,17 @@ import type {
   DossierClaimInput,
   DossierRecord,
   Embedder,
+  ErasureTombstone,
   FreshnessStatus,
   IngestJob,
   ItemKind,
   Modality,
+  PartialPurgeResumeResult,
   PurgePlan,
   PurgeReceipt,
   ScopePolicy,
   SearchResult,
+  SecurityAuditEvent,
   SetScopePolicyInput,
   SnapshotFormat,
   SpanHit,
@@ -219,6 +224,7 @@ export class StudioHub {
   private readonly clock: Clock;
   private readonly embedder: Embedder | undefined;
   private readonly defaultEgress: EgressFilter;
+  private readonly inProcessPromotions = new Set<string>();
 
   constructor(options: StudioHubOptions) {
     this.studioDb = options.studioDb;
@@ -365,7 +371,60 @@ export class StudioHub {
         now,
       );
 
+    this.recordSecurityEvent({
+      actor: principal.id,
+      eventType: "policy_updated",
+      scope: input.scope,
+      outcome: "ok",
+      detail: `mode=${cleanRoomMode} fetch=${allowExternalFetch ? 1 : 0} apis=${allowExternalApis ? 1 : 0}`,
+    });
+
     return this.resolveScopePolicyRow(input.scope);
+  }
+
+  recordSecurityEvent(entry: {
+    readonly actor: string;
+    readonly eventType: string;
+    readonly scope?: string | null | undefined;
+    readonly outcome: string;
+    readonly detail?: string | null | undefined;
+  }): void {
+    const safeDetail =
+      entry.detail === undefined || entry.detail === null
+        ? null
+        : sanitizeDiagnosticMessage(entry.detail, 240);
+    this.db
+      .prepare(
+        `INSERT INTO security_audit_event(id, at, actor, event_type, scope, outcome, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `sec_${randomUUID()}`,
+        this.clock.now(),
+        entry.actor,
+        entry.eventType,
+        entry.scope ?? null,
+        entry.outcome,
+        safeDetail,
+      );
+  }
+
+  listSecurityEvents(principal: StudioPrincipal, limit = 100): SecurityAuditEvent[] {
+    if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+      return [];
+    }
+    const rows = this.db
+      .prepare("SELECT * FROM security_audit_event ORDER BY at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: r["id"] as string,
+      at: r["at"] as number,
+      actor: r["actor"] as string,
+      eventType: r["event_type"] as string,
+      scope: (r["scope"] as string | null) ?? null,
+      outcome: r["outcome"] as string,
+      detail: (r["detail"] as string | null) ?? null,
+    }));
   }
 
   recordAudit(entry: {
@@ -995,9 +1054,10 @@ export class StudioHub {
     const rows = this.db
       .prepare(`SELECT * FROM ingest_job WHERE scope IN (${ph}) ORDER BY updated_at DESC LIMIT ?`)
       .all(...scopes, limit) as Record<string, unknown>[];
-    const ownedSet = new Set(principal.actorKind === "human" ? principal.owned : []);
     return rows
-      .filter((r) => ownedSet.has(r["scope"] as string) || r["principal_id"] === principal.id)
+      .filter((r) =>
+        canPrincipalViewJob(principal, r["scope"] as string, r["principal_id"] as string),
+      )
       .map((r) => ({
         taskId: r["task_id"] as string,
         scope: r["scope"] as string,
@@ -2101,6 +2161,7 @@ export class StudioHub {
     };
 
     const promLedgerId = `prom_${randomUUID()}`;
+    const opId = `promote_${input.factId}`;
     const startAt = this.clock.now();
     const { artifactId } = this.runImmediate(() => {
       const srcRow = this.db.prepare(sourceAliveQuery).get(itemId) as
@@ -2121,105 +2182,114 @@ export class StudioHub {
             factId: input.factId,
             itemId,
             artifactId: srcRow.artifact_id,
+            opId,
+            principalId: principal.id,
           }),
         );
       return { artifactId: srcRow.artifact_id };
     });
 
-    const noted = await this.relembra
-      .note(principal, {
-        scope: fScope,
-        text: textToPromote,
-        opId: `promote_${input.factId}`,
-        provenance: {
-          ...principal.provenance,
-          trust: "owner",
-          source: `studio:${itemId}${spanId ? `:${spanId}` : ""}`,
-        },
-      })
-      .catch((err) => {
-        this.db
-          .prepare("UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ?")
-          .run(this.clock.now(), promLedgerId);
-        throw err;
-      });
+    this.inProcessPromotions.add(promLedgerId);
+    try {
+      const noted = await this.relembra
+        .note(principal, {
+          scope: fScope,
+          text: textToPromote,
+          opId,
+          provenance: {
+            ...principal.provenance,
+            trust: "owner",
+            source: `studio:${itemId}${spanId ? `:${spanId}` : ""}`,
+          },
+        })
+        .catch((err) => {
+          this.db
+            .prepare("UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ?")
+            .run(this.clock.now(), promLedgerId);
+          throw err;
+        });
 
-    const bridgeId = `brg_${randomUUID()}`;
-    const now = this.clock.now();
-    const orphanTargetId = `dt_${randomUUID()}`;
-    let sourceStillAlive = true;
-    this.runImmediate(() => {
-      const aliveRow = this.db.prepare(sourceAliveQuery).get(itemId) as
-        | { id: string; artifact_id: string | null }
-        | undefined;
-      if (!aliveRow || hasActivePurgeForArtifact(aliveRow.artifact_id ?? artifactId)) {
-        sourceStillAlive = false;
-        this.db
-          .prepare("UPDATE deletion_ledger SET status = 'pending', proof_json = ? WHERE id = ?")
-          .run(
-            JSON.stringify({
-              factId: input.factId,
-              itemId,
-              artifactId: artifactId ?? null,
-              orphanMemoryId: noted.id,
-            }),
-            promLedgerId,
-          );
+      const bridgeId = `brg_${randomUUID()}`;
+      const now = this.clock.now();
+      const orphanTargetId = `dt_${randomUUID()}`;
+      let sourceStillAlive = true;
+      this.runImmediate(() => {
+        const aliveRow = this.db.prepare(sourceAliveQuery).get(itemId) as
+          | { id: string; artifact_id: string | null }
+          | undefined;
+        if (!aliveRow || hasActivePurgeForArtifact(aliveRow.artifact_id ?? artifactId)) {
+          sourceStillAlive = false;
+          this.db
+            .prepare("UPDATE deletion_ledger SET status = 'pending', proof_json = ? WHERE id = ?")
+            .run(
+              JSON.stringify({
+                factId: input.factId,
+                itemId,
+                artifactId: artifactId ?? null,
+                opId,
+                principalId: principal.id,
+                orphanMemoryId: noted.id,
+              }),
+              promLedgerId,
+            );
+          this.db
+            .prepare(
+              `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
+               VALUES (?, ?, 'relembra_memory', ?, 'pending', 'relembra_redact', 'source_purged_during_promotion', ?)`,
+            )
+            .run(orphanTargetId, promLedgerId, noted.id, now);
+          return;
+        }
+        this.db.prepare("UPDATE fact SET status = 'accepted' WHERE id = ?").run(input.factId);
         this.db
           .prepare(
-            `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
-             VALUES (?, ?, 'relembra_memory', ?, 'pending', 'relembra_redact', 'source_purged_during_promotion', ?)`,
+            `INSERT INTO memory_citation_bridge(
+               id, relembra_memory_id, relembra_scope, relembra_revision, fact_id, item_id, span_id, promoted_by, promoted_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(orphanTargetId, promLedgerId, noted.id, now);
-        return;
+          .run(
+            bridgeId,
+            noted.id,
+            fScope,
+            noted.revision.number,
+            input.factId,
+            itemId,
+            spanId,
+            principal.id,
+            now,
+          );
+        this.db
+          .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
+          .run(now, promLedgerId);
+      });
+      if (!sourceStillAlive) {
+        let redacted = false;
+        let redactErr = "redact_failed";
+        try {
+          await this.relembra.redact(principal, { memoryId: noted.id });
+          redacted = true;
+        } catch (err) {
+          redactErr = err instanceof Error ? err.message.slice(0, 200) : "redact_failed";
+        }
+        const finishAt = this.clock.now();
+        this.db
+          .prepare("UPDATE deletion_target SET state = ?, detail = ?, updated_at = ? WHERE id = ?")
+          .run(
+            redacted ? "purged" : "failed",
+            redacted ? "rolled_back_on_purge" : redactErr,
+            finishAt,
+            orphanTargetId,
+          );
+        this.db
+          .prepare("UPDATE deletion_ledger SET status = ?, completed_at = ? WHERE id = ?")
+          .run(redacted ? "done" : "failed", redacted ? finishAt : null, promLedgerId);
+        throw new MemoryNotFoundError();
       }
-      this.db.prepare("UPDATE fact SET status = 'accepted' WHERE id = ?").run(input.factId);
-      this.db
-        .prepare(
-          `INSERT INTO memory_citation_bridge(
-             id, relembra_memory_id, relembra_scope, relembra_revision, fact_id, item_id, span_id, promoted_by, promoted_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          bridgeId,
-          noted.id,
-          fScope,
-          noted.revision.number,
-          input.factId,
-          itemId,
-          spanId,
-          principal.id,
-          now,
-        );
-      this.db
-        .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
-        .run(now, promLedgerId);
-    });
-    if (!sourceStillAlive) {
-      let redacted = false;
-      let redactErr = "redact_failed";
-      try {
-        await this.relembra.redact(principal, { memoryId: noted.id });
-        redacted = true;
-      } catch (err) {
-        redactErr = err instanceof Error ? err.message.slice(0, 200) : "redact_failed";
-      }
-      const finishAt = this.clock.now();
-      this.db
-        .prepare("UPDATE deletion_target SET state = ?, detail = ?, updated_at = ? WHERE id = ?")
-        .run(
-          redacted ? "purged" : "failed",
-          redacted ? "rolled_back_on_purge" : redactErr,
-          finishAt,
-          orphanTargetId,
-        );
-      this.db
-        .prepare("UPDATE deletion_ledger SET status = ?, completed_at = ? WHERE id = ?")
-        .run(redacted ? "done" : "failed", redacted ? finishAt : null, promLedgerId);
-      throw new MemoryNotFoundError();
-    }
 
-    return { memoryId: noted.id, bridgeId, scope: fScope };
+      return { memoryId: noted.id, bridgeId, scope: fScope };
+    } finally {
+      this.inProcessPromotions.delete(promLedgerId);
+    }
   }
 
   rejectFactCandidate(principal: StudioPrincipal, factId: string): void {
@@ -2343,10 +2413,34 @@ export class StudioHub {
     };
   }
 
+  private lookupCommittedOpMemoryId(principalId: string, opId: string): string | null {
+    if (!principalId || !opId) return null;
+    try {
+      const row = this.db
+        .prepare("SELECT memory_id FROM ops WHERE principal_id = ? AND op_id = ? LIMIT 1")
+        .get(principalId, opId) as { memory_id: string | null } | undefined;
+      return row?.memory_id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isMemoryAlreadyRedacted(memoryId: string): boolean {
+    try {
+      const row = this.db.prepare("SELECT status FROM memories WHERE id = ?").get(memoryId) as
+        | { status: string }
+        | undefined;
+      return !row || row.status === "redacted";
+    } catch {
+      return false;
+    }
+  }
+
   private collectArtifactPurgeDeps(artifactId: string): {
     readonly envelopeIds: string[];
     readonly itemIds: string[];
     readonly bridgedMemoryIds: string[];
+    readonly bridgedOpRefs: { readonly principalId: string; readonly opId: string }[];
     readonly affectedDossierIds: string[];
     readonly affectedMatrixIds: string[];
   } {
@@ -2365,6 +2459,7 @@ export class StudioHub {
     });
 
     let bridgedMemoryIds: string[] = [];
+    const bridgedOpRefs: { readonly principalId: string; readonly opId: string }[] = [];
     let affectedDossierIds: string[] = [];
     if (itemIds.length > 0) {
       const ph = itemIds.map(() => "?").join(", ");
@@ -2377,11 +2472,20 @@ export class StudioHub {
 
       const bridgeRows = this.db
         .prepare(
-          `SELECT DISTINCT relembra_memory_id FROM memory_citation_bridge
+          `SELECT DISTINCT relembra_memory_id, fact_id, promoted_by FROM memory_citation_bridge
            WHERE item_id IN (${ph}) AND redacted_at IS NULL`,
         )
-        .all(...itemIds) as { relembra_memory_id: string }[];
-      bridgedMemoryIds = bridgeRows.map((r) => r.relembra_memory_id);
+        .all(...itemIds) as {
+        relembra_memory_id: string;
+        fact_id: string;
+        promoted_by: string;
+      }[];
+      bridgedMemoryIds = [...new Set(bridgeRows.map((r) => r.relembra_memory_id))];
+      for (const b of bridgeRows) {
+        if (b.promoted_by && b.fact_id) {
+          bridgedOpRefs.push({ principalId: b.promoted_by, opId: `promote_${b.fact_id}` });
+        }
+      }
 
       const dRows = this.db
         .prepare(
@@ -2407,6 +2511,7 @@ export class StudioHub {
       envelopeIds: [...new Set(envelopeIds)],
       itemIds,
       bridgedMemoryIds,
+      bridgedOpRefs,
       affectedDossierIds,
       affectedMatrixIds,
     };
@@ -2417,7 +2522,11 @@ export class StudioHub {
     artifactId: string,
     itemIds: readonly string[],
   ): {
-    readonly orphanEntries: { readonly ledgerId: string; readonly memoryId: string }[];
+    readonly orphanEntries: {
+      readonly ledgerId: string;
+      readonly memoryId: string;
+      readonly opRef?: { readonly principalId: string; readonly opId: string } | undefined;
+    }[];
     readonly runningLedgerIds: string[];
   } {
     const itemSet = new Set(itemIds);
@@ -2427,7 +2536,11 @@ export class StudioHub {
          WHERE scope = ? AND reason = 'pending_fact_promotion' AND status IN ('running', 'pending', 'failed')`,
       )
       .all(scope) as { id: string; status: string; proof_json: string | null }[];
-    const orphanEntries: { readonly ledgerId: string; readonly memoryId: string }[] = [];
+    const orphanEntries: {
+      readonly ledgerId: string;
+      readonly memoryId: string;
+      readonly opRef?: { readonly principalId: string; readonly opId: string } | undefined;
+    }[] = [];
     const runningLedgerIds: string[] = [];
     for (const row of rows) {
       if (!row.proof_json) continue;
@@ -2435,13 +2548,28 @@ export class StudioHub {
         const meta = JSON.parse(row.proof_json) as {
           artifactId?: string | null;
           itemId?: string;
+          factId?: string;
+          opId?: string;
+          principalId?: string;
           orphanMemoryId?: string;
         };
         const matchesArtifact =
           meta.artifactId === artifactId || (meta.itemId !== undefined && itemSet.has(meta.itemId));
         if (!matchesArtifact) continue;
-        if (meta.orphanMemoryId) {
-          orphanEntries.push({ ledgerId: row.id, memoryId: meta.orphanMemoryId });
+        const opId = meta.opId ?? (meta.factId ? `promote_${meta.factId}` : undefined);
+        const opRef =
+          meta.principalId && opId ? { principalId: meta.principalId, opId } : undefined;
+        const recoveredMemoryId =
+          meta.orphanMemoryId ??
+          (opRef && !this.inProcessPromotions.has(row.id)
+            ? (this.lookupCommittedOpMemoryId(opRef.principalId, opRef.opId) ?? undefined)
+            : undefined);
+        if (recoveredMemoryId) {
+          orphanEntries.push({
+            ledgerId: row.id,
+            memoryId: recoveredMemoryId,
+            ...(opRef ? { opRef } : {}),
+          });
         } else if (row.status === "running") {
           runningLedgerIds.push(row.id);
         }
@@ -2464,37 +2592,104 @@ export class StudioHub {
     const ph = scopes.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT id, scope, proof_json FROM deletion_ledger
-         WHERE scope IN (${ph}) AND reason = 'pending_fact_promotion' AND status IN ('pending', 'failed')`,
+        `SELECT id, scope, status, proof_json FROM deletion_ledger
+         WHERE scope IN (${ph}) AND reason = 'pending_fact_promotion' AND status IN ('running', 'pending', 'failed')`,
       )
-      .all(...scopes) as { id: string; scope: string; proof_json: string | null }[];
+      .all(...scopes) as { id: string; scope: string; status: string; proof_json: string | null }[];
 
     let attempted = 0;
     let redacted = 0;
     let failed = 0;
     for (const r of rows) {
       if (!r.proof_json) continue;
-      let memoryId: string | undefined;
-      try {
-        const meta = JSON.parse(r.proof_json) as { orphanMemoryId?: string };
-        memoryId = meta.orphanMemoryId;
-      } catch {
-        memoryId = undefined;
+      if (r.status === "running" && this.inProcessPromotions.has(r.id)) {
+        continue;
       }
-      if (!memoryId) continue;
-      attempted += 1;
-      const now = this.clock.now();
+      let meta: {
+        factId?: string;
+        itemId?: string;
+        artifactId?: string | null;
+        opId?: string;
+        principalId?: string;
+        orphanMemoryId?: string;
+      };
       try {
-        await this.relembra.redact(principal, { memoryId });
+        meta = JSON.parse(r.proof_json) as typeof meta;
+      } catch {
+        continue;
+      }
+      const opId = meta.opId ?? (meta.factId ? `promote_${meta.factId}` : undefined);
+      const memoryId =
+        meta.orphanMemoryId ??
+        (opId
+          ? (this.lookupCommittedOpMemoryId(meta.principalId ?? principal.id, opId) ?? undefined)
+          : undefined);
+
+      const now = this.clock.now();
+      if (!memoryId) {
+        if (r.status === "running" || r.status === "failed") {
+          const srcAlive = meta.itemId
+            ? Boolean(
+                this.db
+                  .prepare(
+                    "SELECT 1 FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
+                  )
+                  .get(meta.itemId),
+              )
+            : false;
+          if (!srcAlive || r.status === "running") {
+            this.db
+              .prepare(
+                "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
+              )
+              .run(now, JSON.stringify({ ...meta, neverCommitted: true }), r.id);
+          }
+        }
+        continue;
+      }
+
+      // Skip already-completed healthy promotions where fact was accepted & bridged unless source is deleted
+      const srcGone = meta.itemId
+        ? !this.db
+            .prepare(
+              "SELECT 1 FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
+            )
+            .get(meta.itemId)
+        : true;
+      const factRow = meta.factId
+        ? (this.db.prepare("SELECT status FROM fact WHERE id = ?").get(meta.factId) as
+            | { status: string }
+            | undefined)
+        : undefined;
+      const unbridgedInterrupted = factRow?.status !== "accepted";
+      if (!srcGone && !unbridgedInterrupted && r.status !== "pending") {
+        continue;
+      }
+
+      attempted += 1;
+      try {
+        if (!this.isMemoryAlreadyRedacted(memoryId)) {
+          await this.relembra.redact(principal, { memoryId });
+        }
         redacted += 1;
         this.db
-          .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
-          .run(now, r.id);
-        this.db
+          .prepare(
+            "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
+          )
+          .run(now, JSON.stringify({ ...meta, orphanMemoryId: memoryId }), r.id);
+        const upd = this.db
           .prepare(
             "UPDATE deletion_target SET state = 'purged', detail = 'reconciled', updated_at = ? WHERE ledger_id = ? AND target_kind = 'relembra_memory'",
           )
           .run(now, r.id);
+        if (upd.changes === 0) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
+               VALUES (?, ?, 'relembra_memory', ?, 'purged', 'relembra_redact', 'reconciled', ?)`,
+            )
+            .run(`dt_${randomUUID()}`, r.id, memoryId, now);
+        }
       } catch {
         failed += 1;
       }
@@ -2614,8 +2809,20 @@ export class StudioHub {
         if (!list.includes(ledger)) list.push(ledger);
         promLedgerByMemory.set(memoryId, list);
       };
+      const opRefsByKey = new Map<
+        string,
+        { readonly principalId: string; readonly opId: string }
+      >();
+      const addOpRef = (
+        ref: { readonly principalId: string; readonly opId: string } | undefined,
+      ) => {
+        if (!ref) return;
+        opRefsByKey.set(`${ref.principalId}::${ref.opId}`, ref);
+      };
+      for (const r of initialDeps.deps.bridgedOpRefs) addOpRef(r);
       for (const o of initialDeps.pendingProms.orphanEntries) {
         recordOrphanProm(o.ledgerId, o.memoryId);
+        addOpRef(o.opRef);
       }
       let pendingMems = [
         ...new Set([
@@ -2630,7 +2837,9 @@ export class StudioHub {
         for (const memId of pendingMems) {
           if (memResults.has(memId)) continue;
           try {
-            await this.relembra.redact(principal, { memoryId: memId });
+            if (!this.isMemoryAlreadyRedacted(memId)) {
+              await this.relembra.redact(principal, { memoryId: memId });
+            }
             memResults.set(memId, true);
           } catch {
             memResults.set(memId, false);
@@ -2644,8 +2853,10 @@ export class StudioHub {
             artifactId,
             finalDeps.itemIds,
           );
+          for (const r of finalDeps.bridgedOpRefs) addOpRef(r);
           for (const o of finalProms.orphanEntries) {
             recordOrphanProm(o.ledgerId, o.memoryId);
+            addOpRef(o.opRef);
           }
           const allTrackedMems = [
             ...new Set([
@@ -2798,6 +3009,19 @@ export class StudioHub {
         integrity.dbOk &&
         integrity.ftsOk;
 
+      const purgeProofMeta = {
+        artifactId,
+        canonicalKey: art.canonicalKey,
+        envelopeIds: uniqueEnvs,
+        memoryIds: [...memResults.keys()],
+        inFlightPromLedgerIds: inFlightPromIds,
+        opRefs: [...opRefsByKey.values()],
+        walCheck1,
+        integrity,
+        envFailed,
+        memFailed,
+      };
+
       const finishedAt = this.clock.now();
       this.db
         .prepare(
@@ -2816,12 +3040,7 @@ export class StudioHub {
         .prepare(
           "UPDATE deletion_ledger SET status = ?, completed_at = ?, proof_json = ? WHERE id = ?",
         )
-        .run(
-          walPurged ? "done" : "partial",
-          finishedAt,
-          JSON.stringify({ walCheck1, integrity, envFailed, memFailed }),
-          ledgerId,
-        );
+        .run(walPurged ? "done" : "partial", finishedAt, JSON.stringify(purgeProofMeta), ledgerId);
 
       this.recordAudit({
         actor: principal.id,
@@ -2872,6 +3091,419 @@ export class StudioHub {
       }
       throw err;
     }
+  }
+
+  async resumePartialPurges(principal: StudioPrincipal): Promise<PartialPurgeResumeResult> {
+    if (principal.actorKind !== "human" || principal.owned.length === 0) {
+      throw new ScopeDeniedError("own");
+    }
+    await this.reconcilePendingPromotions(principal);
+
+    const scopes = principal.owned;
+    const ph = scopes.map(() => "?").join(", ");
+    const partialRows = this.db
+      .prepare(
+        `SELECT id, scope, proof_json FROM deletion_ledger
+         WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('partial', 'failed')`,
+      )
+      .all(...scopes) as { id: string; scope: string; proof_json: string | null }[];
+
+    let resumed = 0;
+    let completed = 0;
+    for (const row of partialRows) {
+      resumed += 1;
+      const now = this.clock.now();
+      let meta: {
+        artifactId?: string;
+        canonicalKey?: string;
+        envelopeIds?: string[];
+        memoryIds?: string[];
+        inFlightPromLedgerIds?: string[];
+        opRefs?: { readonly principalId: string; readonly opId: string }[];
+      } = {};
+      if (row.proof_json) {
+        try {
+          meta = JSON.parse(row.proof_json) as typeof meta;
+        } catch {
+          meta = {};
+        }
+      }
+
+      const failedTargets = this.db
+        .prepare(
+          `SELECT id, target_kind, target_id FROM deletion_target
+           WHERE ledger_id = ? AND target_kind <> 'wal_truncate' AND state = 'failed'`,
+        )
+        .all(row.id) as { id: string; target_kind: string; target_id: string }[];
+
+      for (const ft of failedTargets) {
+        if (ft.target_kind === "relembra_memory") {
+          if (ft.target_id.startsWith("prom_")) {
+            const pRow = this.db
+              .prepare("SELECT status, proof_json FROM deletion_ledger WHERE id = ?")
+              .get(ft.target_id) as { status: string; proof_json: string | null } | undefined;
+            if (
+              !pRow ||
+              (pRow.status === "running" && this.inProcessPromotions.has(ft.target_id))
+            ) {
+              continue;
+            }
+            let pMeta: {
+              factId?: string;
+              opId?: string;
+              principalId?: string;
+              orphanMemoryId?: string;
+              neverCommitted?: boolean;
+            } = {};
+            if (pRow.proof_json) {
+              try {
+                pMeta = JSON.parse(pRow.proof_json) as typeof pMeta;
+              } catch {
+                pMeta = {};
+              }
+            }
+            const opId = pMeta.opId ?? (pMeta.factId ? `promote_${pMeta.factId}` : undefined);
+            const memId =
+              pMeta.orphanMemoryId ??
+              (opId
+                ? (this.lookupCommittedOpMemoryId(pMeta.principalId ?? principal.id, opId) ??
+                  undefined)
+                : undefined);
+            try {
+              if (memId && !this.isMemoryAlreadyRedacted(memId)) {
+                await this.relembra.redact(principal, { memoryId: memId });
+              }
+              this.db
+                .prepare(
+                  "UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?",
+                )
+                .run(now, ft.target_id);
+              this.db
+                .prepare(
+                  "UPDATE deletion_target SET state = 'purged', detail = 'resumed_reconciled', updated_at = ? WHERE id = ?",
+                )
+                .run(now, ft.id);
+            } catch {
+              // remains failed until next resume attempt
+            }
+          } else {
+            try {
+              if (!this.isMemoryAlreadyRedacted(ft.target_id)) {
+                await this.relembra.redact(principal, { memoryId: ft.target_id });
+              }
+              this.db
+                .prepare(
+                  "UPDATE deletion_target SET state = 'purged', detail = 'resumed', updated_at = ? WHERE id = ?",
+                )
+                .run(now, ft.id);
+            } catch {
+              // remains failed
+            }
+          }
+        } else if (ft.target_kind === "envelope") {
+          try {
+            shredEnvelope(this.studioDb.vaultDir, ft.target_id);
+            this.db
+              .prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?")
+              .run(now, ft.target_id);
+            this.db
+              .prepare(
+                "UPDATE deletion_target SET state = 'envelope_shredded', detail = 'resumed', updated_at = ? WHERE id = ?",
+              )
+              .run(now, ft.id);
+          } catch {
+            // remains failed
+          }
+        }
+      }
+
+      if (meta.artifactId) {
+        const stillExists = this.db
+          .prepare("SELECT 1 FROM artifact WHERE id = ?")
+          .get(meta.artifactId);
+        if (stillExists) {
+          const deps = this.collectArtifactPurgeDeps(meta.artifactId);
+          for (const mid of deps.bridgedMemoryIds) {
+            if (!this.isMemoryAlreadyRedacted(mid)) {
+              try {
+                await this.relembra.redact(principal, { memoryId: mid });
+              } catch {
+                // ignore if still locked; checked below
+              }
+            }
+          }
+          const remainingFailNow = (
+            this.db
+              .prepare(
+                "SELECT count(*) AS cnt FROM deletion_target WHERE ledger_id = ? AND target_kind <> 'wal_truncate' AND state = 'failed'",
+              )
+              .get(row.id) as { cnt: number }
+          ).cnt;
+          if (remainingFailNow === 0) {
+            this.runImmediate(() => {
+              for (const did of deps.affectedDossierIds) {
+                this.db
+                  .prepare(
+                    "UPDATE dossier SET status = 'stale', stale_reason = 'source_purged', body_markdown = '[Conteúdo removido após purga verificável do artefato-fonte]', updated_at = ? WHERE id = ?",
+                  )
+                  .run(now, did);
+              }
+              for (const mid of deps.affectedMatrixIds) {
+                this.db
+                  .prepare(
+                    "UPDATE comparison_cell SET value_text = '[purged]', verdict_status = CASE WHEN verdict_status = 'missing' THEN 'missing' ELSE 'stale' END, updated_at = ? WHERE matrix_id = ? AND artifact_id = ?",
+                  )
+                  .run(now, mid, meta.artifactId as string);
+              }
+              this.db.prepare("DELETE FROM artifact WHERE id = ?").run(meta.artifactId as string);
+            });
+            for (const envId of deps.envelopeIds) {
+              try {
+                shredEnvelope(this.studioDb.vaultDir, envId);
+                this.db
+                  .prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?")
+                  .run(now, envId);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+
+      const remainingFailed = (
+        this.db
+          .prepare(
+            "SELECT count(*) AS cnt FROM deletion_target WHERE ledger_id = ? AND target_kind <> 'wal_truncate' AND state = 'failed'",
+          )
+          .get(row.id) as { cnt: number }
+      ).cnt;
+
+      if (remainingFailed === 0) {
+        this.db.exec("VACUUM");
+        const walCheck1 = this.studioDb.walCheckpointTruncate();
+        const integrity = this.studioDb.checkIntegrity();
+        const cleanWal =
+          walCheck1[0] === 0 &&
+          walCheck1[1] === 0 &&
+          walCheck1[2] === 0 &&
+          integrity.dbOk &&
+          integrity.ftsOk;
+        if (cleanWal) {
+          this.db
+            .prepare(
+              "UPDATE deletion_target SET state = 'wal_purged', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+            )
+            .run(JSON.stringify({ resumed: true, walCheck1, integrity }), now, row.id);
+          this.db
+            .prepare(
+              "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
+            )
+            .run(now, JSON.stringify({ ...meta, walCheck1, integrity, resumedAt: now }), row.id);
+          this.recordSecurityEvent({
+            actor: principal.id,
+            eventType: "purge_resumed",
+            scope: row.scope,
+            outcome: "ok",
+            detail: `resumed ledger ${row.id}`,
+          });
+          completed += 1;
+        }
+      }
+    }
+
+    const remainingPartial = (
+      this.db
+        .prepare(
+          `SELECT count(*) AS cnt FROM deletion_ledger
+           WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('partial', 'failed')`,
+        )
+        .get(...scopes) as { cnt: number }
+    ).cnt;
+    const walCheck = this.studioDb.walCheckpointTruncate();
+    return { resumed, completed, remainingPartial, walCheck };
+  }
+
+  exportErasureTombstones(principal: StudioPrincipal): ErasureTombstone[] {
+    if (principal.actorKind !== "human" || principal.owned.length === 0) {
+      throw new ScopeDeniedError("own");
+    }
+    const scopes = principal.owned;
+    const ph = scopes.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, scope, reason, completed_at, proof_json FROM deletion_ledger
+         WHERE scope IN (${ph}) AND reason IN ('owner_purge', 'pending_fact_promotion') AND status IN ('done', 'partial', 'pending', 'failed')
+         ORDER BY requested_at ASC`,
+      )
+      .all(...scopes) as {
+      id: string;
+      scope: string;
+      reason: string;
+      completed_at: number | null;
+      proof_json: string | null;
+    }[];
+
+    const out: ErasureTombstone[] = [];
+    for (const row of rows) {
+      if (!row.proof_json) continue;
+      let meta: {
+        artifactId?: string | null;
+        canonicalKey?: string | null;
+        envelopeIds?: string[];
+        memoryIds?: string[];
+        orphanMemoryId?: string;
+        opId?: string;
+        factId?: string;
+        principalId?: string;
+        opRefs?: { readonly principalId: string; readonly opId: string }[];
+      };
+      try {
+        meta = JSON.parse(row.proof_json) as typeof meta;
+      } catch {
+        continue;
+      }
+      if (row.reason === "pending_fact_promotion") {
+        const mems = meta.orphanMemoryId ? [meta.orphanMemoryId] : [];
+        const opId = meta.opId ?? (meta.factId ? `promote_${meta.factId}` : undefined);
+        const opRefs = meta.principalId && opId ? [{ principalId: meta.principalId, opId }] : [];
+        if (mems.length === 0 && opRefs.length === 0) continue;
+        out.push({
+          ledgerId: row.id,
+          scope: row.scope,
+          artifactId: null,
+          canonicalKey: null,
+          envelopeIds: [],
+          memoryIds: mems,
+          opRefs,
+          completedAt: row.completed_at,
+        });
+        continue;
+      }
+      out.push({
+        ledgerId: row.id,
+        scope: row.scope,
+        artifactId: meta.artifactId ?? null,
+        canonicalKey: meta.canonicalKey ?? null,
+        envelopeIds: meta.envelopeIds ?? [],
+        memoryIds: meta.memoryIds ?? [],
+        opRefs: meta.opRefs ?? [],
+        completedAt: row.completed_at,
+      });
+    }
+    return out;
+  }
+
+  async replayErasures(
+    principal: StudioPrincipal,
+    tombstones: readonly ErasureTombstone[],
+  ): Promise<BackupErasureReplayResult> {
+    if (principal.actorKind !== "human" || principal.owned.length === 0) {
+      throw new ScopeDeniedError("own");
+    }
+    let artifactsRemoved = 0;
+    let memoriesRedacted = 0;
+    let envelopesShredded = 0;
+    const now = this.clock.now();
+
+    for (const tomb of tombstones) {
+      this.requireOwnedScope(principal, tomb.scope);
+      const memIdsToRedact = new Set<string>(tomb.memoryIds);
+      const envIdsToShred = new Set<string>(tomb.envelopeIds);
+
+      for (const ref of tomb.opRefs) {
+        const memId = this.lookupCommittedOpMemoryId(ref.principalId, ref.opId);
+        if (memId) memIdsToRedact.add(memId);
+      }
+
+      const matchingArtifacts = this.db
+        .prepare(
+          `SELECT id FROM artifact WHERE scope = ? AND (id = ? OR (? IS NOT NULL AND canonical_key = ?))`,
+        )
+        .all(tomb.scope, tomb.artifactId ?? "", tomb.canonicalKey, tomb.canonicalKey ?? "") as {
+        id: string;
+      }[];
+
+      for (const artRow of matchingArtifacts) {
+        const deps = this.collectArtifactPurgeDeps(artRow.id);
+        for (const eid of deps.envelopeIds) envIdsToShred.add(eid);
+        for (const mid of deps.bridgedMemoryIds) memIdsToRedact.add(mid);
+        for (const ref of deps.bridgedOpRefs) {
+          const opMem = this.lookupCommittedOpMemoryId(ref.principalId, ref.opId);
+          if (opMem) memIdsToRedact.add(opMem);
+        }
+
+        for (const mid of [...memIdsToRedact]) {
+          if (!this.isMemoryAlreadyRedacted(mid)) {
+            await this.relembra.redact(principal, { memoryId: mid });
+            memoriesRedacted += 1;
+          }
+        }
+
+        this.runImmediate(() => {
+          for (const did of deps.affectedDossierIds) {
+            this.db
+              .prepare(
+                "UPDATE dossier SET status = 'stale', stale_reason = 'source_purged', body_markdown = '[Conteúdo removido após replay de purga do artefato-fonte]', updated_at = ? WHERE id = ?",
+              )
+              .run(now, did);
+          }
+          for (const matId of deps.affectedMatrixIds) {
+            this.db
+              .prepare(
+                "UPDATE comparison_cell SET value_text = '[purged]', verdict_status = CASE WHEN verdict_status = 'missing' THEN 'missing' ELSE 'stale' END, updated_at = ? WHERE matrix_id = ? AND artifact_id = ?",
+              )
+              .run(now, matId, artRow.id);
+          }
+          this.db.prepare("DELETE FROM artifact WHERE id = ?").run(artRow.id);
+          artifactsRemoved += 1;
+        });
+      }
+
+      for (const mid of [...memIdsToRedact]) {
+        if (!this.isMemoryAlreadyRedacted(mid)) {
+          await this.relembra.redact(principal, { memoryId: mid });
+          memoriesRedacted += 1;
+        }
+      }
+
+      for (const eid of [...envIdsToShred]) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, eid);
+          this.db.prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?").run(now, eid);
+          envelopesShredded += 1;
+        } catch {
+          // ignore already shredded or nonexistent vault envelope on restored host
+        }
+      }
+    }
+
+    if (tombstones.length > 0) {
+      if (artifactsRemoved > 0 || memoriesRedacted > 0) {
+        this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
+        this.db
+          .prepare(
+            "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
+          )
+          .run();
+      }
+      this.db.exec("VACUUM");
+      this.recordSecurityEvent({
+        actor: principal.id,
+        eventType: "erasure_replayed",
+        scope: tombstones[0]?.scope ?? null,
+        outcome: "ok",
+        detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
+      });
+    }
+    const walCheck = this.studioDb.walCheckpointTruncate();
+    return {
+      tombstonesProcessed: tombstones.length,
+      artifactsRemoved,
+      memoriesRedacted,
+      envelopesShredded,
+      walCheck,
+    };
   }
 
   getCemeteryStats(principal: StudioPrincipal, scopes?: readonly string[]): CemeteryStat[] {

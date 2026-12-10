@@ -181,6 +181,12 @@ function extractTextFromBtBlock(src: string, start: number, end: number): string
   return pieces.join(" ").trim();
 }
 
+export function isValidPdfHeader(rawBytes: Buffer): boolean {
+  if (rawBytes.length < 8) return false;
+  const head = rawBytes.subarray(0, Math.min(rawBytes.length, 1024)).toString("latin1");
+  return /%PDF-[12]\.\d/.test(head);
+}
+
 export function extractPagesFromPdfBuffer(
   rawBytes: Buffer,
 ): readonly { readonly pageNumber: number; readonly text: string }[] {
@@ -246,6 +252,9 @@ export async function extractPdfArtifact(input: {
 
   if (!bytes || bytes.length === 0) {
     throw new Error("pdf connector requires filePath or non-empty rawBytes");
+  }
+  if (!isValidPdfHeader(bytes)) {
+    throw new RangeError("invalid PDF payload: missing %PDF- header");
   }
 
   let extractorUsed = "docling";

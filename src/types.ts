@@ -312,6 +312,42 @@ export interface AuditReadEntry {
   readonly detail: string | null;
 }
 
+export interface SecurityAuditEvent {
+  readonly id: string;
+  readonly at: number;
+  readonly actor: string;
+  readonly eventType: string;
+  readonly scope: string | null;
+  readonly outcome: string;
+  readonly detail: string | null;
+}
+
+export interface ErasureTombstone {
+  readonly ledgerId: string;
+  readonly scope: string;
+  readonly artifactId: string | null;
+  readonly canonicalKey: string | null;
+  readonly envelopeIds: readonly string[];
+  readonly memoryIds: readonly string[];
+  readonly opRefs: readonly { readonly principalId: string; readonly opId: string }[];
+  readonly completedAt: number | null;
+}
+
+export interface PartialPurgeResumeResult {
+  readonly resumed: number;
+  readonly completed: number;
+  readonly remainingPartial: number;
+  readonly walCheck: readonly [number, number, number];
+}
+
+export interface BackupErasureReplayResult {
+  readonly tombstonesProcessed: number;
+  readonly artifactsRemoved: number;
+  readonly memoriesRedacted: number;
+  readonly envelopesShredded: number;
+  readonly walCheck: readonly [number, number, number];
+}
+
 export interface AttachmentTicketRecord {
   readonly ticketId: string;
   readonly scope: string;

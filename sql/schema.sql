@@ -1875,6 +1875,19 @@ CREATE TABLE IF NOT EXISTS audit_read (
 CREATE INDEX IF NOT EXISTS audit_read_at
   ON audit_read(at, scope);
 
+CREATE TABLE IF NOT EXISTS security_audit_event (
+  id         TEXT PRIMARY KEY,
+  at         INTEGER NOT NULL,
+  actor      TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  scope      TEXT,
+  outcome    TEXT NOT NULL,
+  detail     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_audit_at
+  ON security_audit_event(at DESC);
+
 -- ---------------------------------------------------------------- views
 
 CREATE VIEW IF NOT EXISTS item_live AS

@@ -310,8 +310,153 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(() => trimStore.register("   ", agentPrincipal)).toThrow();
           expect(formatTokenHint("short")).toBe("***");
           expect(formatTokenHint("rst_1234567890abcdef")).toBe("rst_1234...");
+
+          // 10. SEC-07 / SEC-17: Live SSE isolates job_upsert events per author/owner in shared scopes
+          const agentSseAc = new AbortController();
+          const ownerSseAc = new AbortController();
+          const agentSse = await fetch(`${srv.url}/api/events`, {
+            headers: { Authorization: `Bearer ${agentToken}` },
+            signal: agentSseAc.signal,
+          });
+          const ownerSse = await fetch(`${srv.url}/api/events`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: ownerSseAc.signal,
+          });
+          const readStreamFor = async (resp: Response, durationMs: number): Promise<string> => {
+            const rdr = resp.body?.getReader();
+            if (!rdr) return "";
+            const dec = new TextDecoder();
+            let text = "";
+            const deadline = Date.now() + durationMs;
+            while (Date.now() < deadline) {
+              const step = await Promise.race([
+                rdr.read(),
+                new Promise<{ done: true; value: undefined }>((res) =>
+                  setTimeout(() => res({ done: true, value: undefined }), 80),
+                ),
+              ]);
+              if (step.value) text += dec.decode(step.value, { stream: true });
+              if (step.done && Date.now() >= deadline) break;
+            }
+            return text;
+          };
+
+          const ownerIngestResp = await fetch(`${srv.url}/api/ingest`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              scope: "research/global",
+              opId: "op-sse-owner-secret-job",
+              modality: "agent_note",
+              title: "Owner Private Job",
+              text: "Owner ingest event content.",
+              whySaved: "Verify live SSE isolates owner job_upsert from agent subscribers",
+            }),
+          });
+          expect(ownerIngestResp.status).toBe(201);
+          const ownerIngestBody = (await ownerIngestResp.json()) as { job: { taskId: string } };
+
+          const agentIngestResp = await fetch(`${srv.url}/api/ingest`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${agentToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              scope: "research/global",
+              opId: "op-sse-agent-own-job",
+              modality: "agent_note",
+              title: "Agent Own Job",
+              text: "Agent ingest event content.",
+              whySaved: "Verify agent still receives its own SSE job_upsert events",
+            }),
+          });
+          expect(agentIngestResp.status).toBe(201);
+          const agentIngestBody = (await agentIngestResp.json()) as { job: { taskId: string } };
+
+          const [agentSseData, ownerSseData] = await Promise.all([
+            readStreamFor(agentSse, 300),
+            readStreamFor(ownerSse, 300),
+          ]);
+          agentSseAc.abort();
+          ownerSseAc.abort();
+
+          expect(ownerSseData).toContain(ownerIngestBody.job.taskId);
+          expect(agentSseData).not.toContain(ownerIngestBody.job.taskId);
+          expect(agentSseData).toContain(agentIngestBody.job.taskId);
+
+          // 11. SEC-18: Owner security audit trail records denied/launch/policy events without leaking tokens
+          const polUpdate = await fetch(`${srv.url}/api/policies/research%2Fglobal`, {
+            method: "PUT",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ cleanRoomMode: "strict_mit" }),
+          });
+          expect(polUpdate.status).toBe(200);
+
+          const resumeDeny = await fetch(`${srv.url}/api/purge/resume`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${agentToken}` },
+          });
+          expect(resumeDeny.status).toBe(403);
+          const resumeOwner = await fetch(`${srv.url}/api/purge/resume`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          expect(resumeOwner.status).toBe(200);
+
+          const ownerAuditResp = await fetch(`${srv.url}/api/audit`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          expect(ownerAuditResp.status).toBe(200);
+          const ownerAuditJson = (await ownerAuditResp.json()) as {
+            securityEvents: { eventType: string; detail: string | null }[];
+          };
+          const eventTypes = new Set(ownerAuditJson.securityEvents.map((e) => e.eventType));
+          expect(eventTypes.has("host_origin_denied")).toBe(true);
+          expect(eventTypes.has("auth_denied")).toBe(true);
+          expect(eventTypes.has("launch_code_issued")).toBe(true);
+          expect(eventTypes.has("launch_code_redeemed")).toBe(true);
+          expect(eventTypes.has("launch_code_denied")).toBe(true);
+          expect(eventTypes.has("policy_updated")).toBe(true);
+          const serializedSec = JSON.stringify(ownerAuditJson.securityEvents);
+          expect(serializedSec).not.toContain(token);
+          expect(serializedSec).not.toContain(launchCode);
+          expect(serializedSec).not.toContain("wrong_token_value");
+
+          const agentAuditResp = await fetch(`${srv.url}/api/audit`, {
+            headers: { Authorization: `Bearer ${agentToken}` },
+          });
+          expect(agentAuditResp.status).toBe(200);
+          const agentAuditJson = (await agentAuditResp.json()) as { securityEvents: unknown[] };
+          expect(agentAuditJson.securityEvents).toEqual([]);
         } finally {
           await srv.close();
+        }
+
+        // 12. SEC-12 / SEC-21: Runtime bearer rotation invalidates prior tokens and logs auth_denied
+        const rotatedOwnerToken = generateCsprngToken();
+        const rotatedStore = new TokenPolicyStore();
+        rotatedStore.register(rotatedOwnerToken, owner);
+        const srvRotated = await startStudioHttpServer({
+          hub,
+          tokenStore: rotatedStore,
+          host: "127.0.0.1",
+          port: 0,
+        });
+        try {
+          const staleResp = await fetch(`${srvRotated.url}/api/me`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          expect(staleResp.status).toBe(401);
+          const freshResp = await fetch(`${srvRotated.url}/api/me`, {
+            headers: { Authorization: `Bearer ${rotatedOwnerToken}` },
+          });
+          expect(freshResp.status).toBe(200);
+        } finally {
+          await srvRotated.close();
         }
       } finally {
         await studioDb.close();
