@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.2.0`)
+# Relembra Studio (`v0.3.0`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](../relembra) (`file:../relembra`) sem dependências externas de runtime.
 
@@ -40,6 +40,25 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 - `relembra-studio eval [--json]` — executa a suíte determinística congelada de `40` perguntas × `13` categorias comparando Hub vs `grep` via teste exato de McNemar.
 - `relembra-studio doctor [--use-relembra | --db ...]` — valida integridade SQLite, índices FTS5 e PRAGMAs obrigatórios.
 - `relembra-studio mcp-config [--port 4318]` — gera snippets JSON para clientes MCP (`stdio` e HTTP usando `<COLE_SEU_MCP_AGENT_TOKEN>`).
+- `relembra-studio org …` — Modo Empresa: pessoas, times, concessões por escopo e tokens individuais (abaixo).
+
+## Modo Empresa
+
+Um cérebro para a empresa inteira, com acesso por pessoa. Cada pessoa recebe um token próprio (`rsm_…`) e enxerga apenas os escopos concedidos a ela ou aos times dela; o dono administra pela CLI. Guia completo em [`docs/company-mode.md`](./docs/company-mode.md).
+
+```sh
+relembra-studio org member import --csv pessoas.csv            # email,name,teams
+relembra-studio org grant --team unidade-poa --scope empresa/unidade-poa --access write
+relembra-studio org token issue --member ana@empresa.com       # mostrado uma única vez
+relembra-studio org member disable ana@empresa.com             # vale na próxima chamada
+relembra-studio serve --port 4318 --public-origin https://brain.empresa.com
+```
+
+- Membros não são donos de escopo algum: políticas, purga, promoção para a Camada 3 e `eval` continuam exclusivos do dono, e a auditoria mostra a cada membro só as próprias leituras.
+- O token de membro é resolvido no banco a cada requisição. Desligar uma pessoa ou revogar uma concessão vale na chamada seguinte, encerra ou estreita os streams abertos e anula tíquetes pendentes, inclusive quando a CLI roda em outro processo.
+- `--public-origin` atende membros atrás de um proxy TLS sem tirar o servidor de `127.0.0.1`; tokens de dono e de agente local, os códigos de `/auth/launch` e a interface web só funcionam em loopback.
+- Verificado com 3.000 pessoas em 60 unidades por HTTP real: 0 vazamentos entre unidades em 3.000 buscas e 300 buscas MCP, e 300 desligamentos negados na chamada seguinte ([`docs/evidence/company-scale-3000.json`](./docs/evidence/company-scale-3000.json)).
+- Fora desta versão: SSO/OIDC/SCIM, conectores que espelham permissões de Drive/Slack/Notion, administração delegada, alta disponibilidade e interface web para membros (a interface atual é a do dono; membros usam MCP ou a API HTTP).
 
 ## Modelo de segurança e backup
 

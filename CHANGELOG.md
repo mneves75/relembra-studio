@@ -2,6 +2,16 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [0.3.0] - 2026-12-10
+
+- Add company mode: a member directory (`org_member`, `org_team`, `org_team_member`, `org_grant`, `org_token`, `org_event`, `org_state`) created in place on existing databases by idempotent DDL, with teams, exact-scope `read`/`write` grants, and per-person `rsm_…` bearer tokens stored only as SHA-256 hashes.
+- Resolve member tokens against the directory on every request, so disabling a member, revoking a token, or changing a grant applies on the next call from any process. Offboarding revokes every token of the member, voids their pending attachment tickets, and ends their open SSE streams; a revoked grant narrows open streams.
+- Keep members out of every owner surface: a member principal owns, promotes, and pins nothing, so scope policies, purge, Layer 3 approval and rejection, and `eval` stay owner-only over HTTP and MCP.
+- Restrict `GET /api/audit` for non-owners to the rows they caused; scope owners still see every reader's trail.
+- Add `relembra-studio org` commands (`member add|import|list|disable|enable|remove`, `team add|list|join|leave`, `grant`, `revoke`, `grants`, `token issue|list|revoke`, `access`, `stats`, `events`) with JSON output and CSV roster import.
+- Add `serve --public-origin https://host` for a TLS reverse proxy in front of the loopback server: the public `Host` admits member tokens only, refuses owner and agent tokens with `403`, hides `/auth/launch` and the owner web UI, and pairs only with the public `Origin`.
+- Add `test/org-company-mode.test.ts` and `test/org-scale.test.ts`, plus the 3,000-member evidence report in `docs/evidence/company-scale-3000.json` and the operator guide in `docs/company-mode.md`.
+
 ## [0.2.0] - 2026-12-09
 
 - Add single-use CSPRNG `GET /auth/launch` loopback launch codes (60 s TTL, `timingSafeEqual`, `Host` check, `Referrer-Policy: no-referrer`) and `--open [--browser chrome]` CLI flags without passing persistent Bearer tokens in argv.
