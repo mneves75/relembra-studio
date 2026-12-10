@@ -32,6 +32,14 @@ import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
+const FORWARDING_HEADERS = [
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip",
+  "via",
+] as const;
 
 /** A fully qualified DNS name: no IP literals, no wildcards, no single-label hosts. */
 const PUBLIC_HOSTNAME_RE =
@@ -218,6 +226,7 @@ export async function startStudioHttpServer(
   const runner = new IngestJobRunner({
     hub: options.hub,
     defaultRuntime: options.connectorRuntime,
+    refreshPrincipal: org ? (submitter) => org.refresh(submitter) : undefined,
     onEvent(ev) {
       sse.publish({
         event: "upsert",
@@ -262,6 +271,19 @@ export async function startStudioHttpServer(
       const hostCheck = validateHostAndOrigin(req.headers, new Set(hosts), new Set(origins));
       if (!hostCheck.ok) {
         sendJson(res, 403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
+        return;
+      }
+      // A proxy that rewrites Host to the upstream address would make remote traffic look local
+      // and hand it the owner surface. Local clients never send forwarding headers, so refuse.
+      if (
+        publicSite !== null &&
+        !viaPublic &&
+        FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)
+      ) {
+        sendJson(res, 403, {
+          error: "forwarded_request_on_loopback_host",
+          message: "The reverse proxy must forward the public Host header unchanged.",
+        });
         return;
       }
 
@@ -404,7 +426,7 @@ export async function startStudioHttpServer(
 
       if (method === "GET" && pathname.startsWith("/tickets/")) {
         const ticketId = decodeURIComponent(pathname.slice("/tickets/".length));
-        const att = options.hub.consumeAttachmentTicket(principal.id, ticketId);
+        const att = options.hub.consumeAttachmentTicket(principal, ticketId);
         if (!att) {
           sendJson(res, 404, { error: "ticket_missing_or_consumed" });
           return;

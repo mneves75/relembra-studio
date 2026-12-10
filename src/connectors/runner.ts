@@ -89,6 +89,9 @@ export class IngestJobRunner {
   private readonly onEvent?: ((ev: JobEventNotification) => void) | undefined;
   private readonly maxConcurrentJobs: number;
   private readonly maxConcurrentJobsPerPrincipal: number;
+  private readonly refreshPrincipal:
+    | ((principal: StudioPrincipal) => StudioPrincipal | undefined)
+    | undefined;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly reservedSlots = new Map<string, string>();
   private activeJobsTotal = 0;
@@ -100,7 +103,15 @@ export class IngestJobRunner {
     readonly onEvent?: ((ev: JobEventNotification) => void) | undefined;
     readonly maxConcurrentJobs?: number | undefined;
     readonly maxConcurrentJobsPerPrincipal?: number | undefined;
+    /**
+     * Returns the submitter as it stands now, or `undefined` once it may no longer act. Called
+     * right before a job commits, because access can be revoked while extraction runs.
+     */
+    readonly refreshPrincipal?:
+      | ((principal: StudioPrincipal) => StudioPrincipal | undefined)
+      | undefined;
   }) {
+    this.refreshPrincipal = options.refreshPrincipal;
     this.hub = options.hub;
     this.defaultRuntime = options.defaultRuntime ?? {};
     this.onEvent = options.onEvent;
@@ -461,7 +472,9 @@ export class IngestJobRunner {
             ? { ...(extracted.data.metadata ?? {}), localRepoPath: req.url }
             : extracted.data.metadata;
 
-        const ingested = this.hub.ingestExtractedArtifact(principal, {
+        const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
+        if (!committer) throw new ScopeDeniedError("write");
+        const ingested = this.hub.ingestExtractedArtifact(committer, {
           ...extracted.data,
           ...(extraMeta ? { metadata: extraMeta } : {}),
           opId: req.opId,

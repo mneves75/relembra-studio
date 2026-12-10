@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
+import type { ConnectorRuntimeOptions } from "../src/connectors/types.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
@@ -89,7 +90,10 @@ interface Fixture {
 
 async function withCompany(
   fn: (fx: Fixture) => Promise<void>,
-  serverOptions: { readonly publicOrigin?: string } = {},
+  serverOptions: {
+    readonly publicOrigin?: string;
+    readonly connectorRuntime?: ConnectorRuntimeOptions;
+  } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "rst-org-"));
   const dbPath = join(dir, "studio.db");
@@ -511,6 +515,86 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         ];
         for (const d of mcpDenied) expect(d.isError).toBe(true);
 
+        // A dossier or matrix slug in a foreign scope answers exactly like a missing one, and it
+        // cannot shadow the member's own slug of the same name.
+        const spHit = (
+          (await api(srv, ownerToken, "POST", "/api/search", { query: asQuery(CANARY_SP) }))
+            .json as { hits: { itemId: string; spanId: string }[] }
+        ).hits[0];
+        if (!spHit) throw new Error("expected an SP hit");
+        const matrixArgs = (scope: string, artifactId: string, src: typeof spHit) => ({
+          action: "upsert",
+          scope,
+          slug: "plano-2027",
+          title: "Plano 2027",
+          criteria: ["reajuste"],
+          cells: [
+            {
+              artifactId,
+              criterionKey: "reajuste",
+              valueText: "Conforme contrato",
+              verdictStatus: "verified",
+              itemId: src.itemId,
+              spanId: src.spanId,
+            },
+          ],
+        });
+        const dossierArgs = (scope: string, src: typeof spHit) => ({
+          action: "compile",
+          scope,
+          slug: "plano-2027",
+          title: "Plano 2027",
+          bodyMarkdown: "Resumo do plano.",
+          claims: [
+            {
+              claimText: "O contrato define o reajuste.",
+              status: "supported",
+              sources: [{ itemId: src.itemId, spanId: src.spanId }],
+            },
+          ],
+        });
+        for (const seeded of [
+          await mcpTool(
+            srv,
+            ownerToken,
+            "kb_compare",
+            matrixArgs(SCOPE_SP, c.spDoc.artifact.id, spHit),
+          ),
+          await mcpTool(srv, ownerToken, "kb_dossier", dossierArgs(SCOPE_SP, spHit)),
+        ]) {
+          expect(seeded.isError).toBe(false);
+        }
+        const normalize = (text: string) => text.replace(/"id":\d+/, '"id":0');
+        for (const tool of ["kb_compare", "kb_dossier"]) {
+          const foreign = await mcpTool(srv, c.anaToken, tool, {
+            action: "get",
+            slug: "plano-2027",
+          });
+          const missing = await mcpTool(srv, c.anaToken, tool, {
+            action: "get",
+            slug: "slug-que-nao-existe",
+          });
+          expect(foreign.isError).toBe(true);
+          expect(normalize(foreign.text)).toBe(normalize(missing.text));
+        }
+        for (const own of [
+          await mcpTool(
+            srv,
+            c.anaToken,
+            "kb_compare",
+            matrixArgs(SCOPE_POA, c.poaDoc.artifact.id, hit),
+          ),
+          await mcpTool(srv, c.anaToken, "kb_dossier", dossierArgs(SCOPE_POA, hit)),
+        ]) {
+          expect(own.isError).toBe(false);
+        }
+        for (const tool of ["kb_compare", "kb_dossier"]) {
+          const mine = await mcpTool(srv, c.anaToken, tool, { action: "get", slug: "plano-2027" });
+          expect(mine.isError).toBe(false);
+          expect(mine.text).toContain(SCOPE_POA);
+          expect(mine.text).not.toContain(SCOPE_SP);
+        }
+
         // Sweep: no member-reachable read surface leaks another unit's or the owner's content.
         const forbidden = [CANARY_SP, CANARY_OWNER, c.spDoc.artifact.id];
         const sweep: string[] = [];
@@ -833,6 +917,119 @@ describe("Relembra Studio company mode: member directory, per-person access and 
   );
 
   test(
+    "an ingest job in flight does not commit once its submitter is offboarded or loses the grant",
+    async () => {
+      // Every outbound fetch parks here until the test releases it, so the job stays in flight.
+      const parked: (() => void)[] = [];
+      const release = () => {
+        for (const go of parked.splice(0)) go();
+      };
+      const page = (slug: string) =>
+        `Ata da reunião ${slug}. O comitê aprovou o plano trimestral e registrou os responsáveis por cada entrega.`;
+      await withCompany(
+        async (fx) => {
+          const { srv, org, ownerToken } = fx;
+          const c = seedCompany(fx);
+          const dora = org.addMember({ email: "dora@empresa.test", displayName: "Dora Reis" });
+          org.grant({ member: dora.id, scope: SCOPE_POA, access: "write" });
+          const doraToken = org.issueToken(dora.id).token;
+
+          const submit = async (token: string, slug: string): Promise<string> => {
+            rpcSeq += 1;
+            const out = await api(srv, token, "POST", "/mcp", {
+              jsonrpc: "2.0",
+              id: rpcSeq,
+              method: "tools/call",
+              params: {
+                name: "kb_ingest",
+                arguments: {
+                  async: true,
+                  scope: SCOPE_POA,
+                  opId: `job-${slug}`,
+                  modality: "web_article",
+                  url: `http://127.0.0.1:4444/${slug}`,
+                  whySaved: "Página lenta para provar o desligamento durante a ingestão",
+                },
+              },
+            });
+            const taskId = (
+              out.json as { result?: { structuredContent?: { taskId?: string } } } | null
+            )?.result?.structuredContent?.taskId;
+            if (!taskId) throw new Error(`job ${slug} was not queued: ${out.text}`);
+            await waitFor(() => parked.length > 0, `fetch of ${slug} parked`);
+            return taskId;
+          };
+          const settle = async (taskId: string) => {
+            const deadline = Date.now() + 60_000;
+            for (;;) {
+              release();
+              const jobs = (
+                (await api(srv, ownerToken, "GET", "/api/jobs")).json as {
+                  jobs: {
+                    taskId: string;
+                    state: string;
+                    artifactId: string | null;
+                    errorCode: string | null;
+                  }[];
+                }
+              ).jobs;
+              const job = jobs.find((j) => j.taskId === taskId);
+              if (job && ["completed", "failed", "cancelled"].includes(job.state)) return job;
+              if (Date.now() > deadline) throw new Error(`job ${taskId} never settled`);
+              await new Promise((r) => setTimeout(r, 25));
+            }
+          };
+          // Stored text only: the response echoes the query, so the raw body proves nothing.
+          const ownerSees = async (slug: string) =>
+            (
+              (await api(srv, ownerToken, "POST", "/api/search", { query: `ata reunião ${slug}` }))
+                .json as { hits: { text: string }[] }
+            ).hits
+              .map((h) => h.text)
+              .join("\n");
+
+          // Control: with nothing revoked, the same path commits.
+          const kept = await settle(await submit(c.anaToken, "mantida"));
+          expect(kept.state).toBe("completed");
+          expect(kept.artifactId).not.toBeNull();
+          expect(await ownerSees("mantida")).toContain("reunião mantida");
+
+          // Offboarded while the fetch is still running: nothing is written.
+          const offboardedTask = await submit(c.anaToken, "desligada");
+          org.disableMember(c.ana.id);
+          const offboarded = await settle(offboardedTask);
+          expect(offboarded.state).toBe("failed");
+          expect(offboarded.artifactId).toBeNull();
+          expect(await ownerSees("desligada")).not.toContain("reunião desligada");
+
+          // Grant revoked while the fetch is still running: nothing is written either.
+          const revokedTask = await submit(doraToken, "revogada");
+          expect(org.revokeGrant({ member: dora.id, scope: SCOPE_POA })).toBe(true);
+          const revoked = await settle(revokedTask);
+          expect(revoked.state).toBe("failed");
+          expect(revoked.artifactId).toBeNull();
+          expect(await ownerSees("revogada")).not.toContain("reunião revogada");
+        },
+        {
+          connectorRuntime: {
+            allowLoopbackForTests: true,
+            allowedPortsForTests: [4444],
+            customFetcher: async (target) => {
+              await new Promise<void>((go) => parked.push(go));
+              return {
+                status: 200,
+                headers: { "content-type": "text/plain; charset=utf-8" },
+                body: Buffer.from(page(decodeURIComponent(target.pathAndQuery.slice(1)))),
+              };
+            },
+          },
+        },
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
     "public origin mode admits members through the proxy host and keeps owner credentials on loopback",
     async () => {
       await withCompany(
@@ -884,9 +1081,48 @@ describe("Relembra Studio company mode: member directory, per-person access and 
             const res = await rawGet(srv.port, "/api/health", headers);
             expect(res.status).toBe(403);
           }
+
+          // A proxy that rewrites Host to the upstream address must not make remote traffic look
+          // local: a loopback Host that arrives with forwarding headers is refused outright.
+          for (const forwarded of [
+            { "X-Forwarded-For": "203.0.113.9" },
+            { "X-Forwarded-Host": publicHost },
+            { "X-Forwarded-Proto": "https" },
+            { "X-Real-IP": "203.0.113.9" },
+            { Forwarded: "for=203.0.113.9;proto=https" },
+            { Via: "1.1 proxy" },
+          ]) {
+            for (const path of ["/", "/api/me", `/auth/launch?code=${"x".repeat(43)}`]) {
+              const res = await rawGet(srv.port, path, {
+                Host: `127.0.0.1:${srv.port}`,
+                Authorization: `Bearer ${ownerToken}`,
+                ...forwarded,
+              });
+              expect(res.status).toBe(403);
+              expect(res.body).toContain("forwarded_request_on_loopback_host");
+            }
+          }
+          // The same headers on the public Host are what a well-behaved proxy sends.
+          const proxied = await rawGet(srv.port, "/api/me", {
+            Host: publicHost,
+            Authorization: `Bearer ${c.anaToken}`,
+            "X-Forwarded-For": "203.0.113.9",
+            "X-Forwarded-Proto": "https",
+          });
+          expect(proxied.status).toBe(200);
         },
         { publicOrigin: "https://brain.empresa.test" },
       );
+
+      // Without a public origin nothing changes for loopback clients that send such headers.
+      await withCompany(async ({ srv, ownerToken }) => {
+        const plain = await rawGet(srv.port, "/api/me", {
+          Host: `127.0.0.1:${srv.port}`,
+          Authorization: `Bearer ${ownerToken}`,
+          "X-Forwarded-For": "203.0.113.9",
+        });
+        expect(plain.status).toBe(200);
+      });
 
       // Only an exact https origin is accepted.
       const dir = mkdtempSync(join(tmpdir(), "rst-org-origin-"));

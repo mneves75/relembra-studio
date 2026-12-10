@@ -1581,10 +1581,16 @@ export class StudioHub {
     };
   }
 
+  /**
+   * One-shot redemption. The ticket's scope must still be readable by the redeeming principal, so
+   * access revoked after the ticket was issued voids the download too.
+   */
   consumeAttachmentTicket(
-    principalId: string,
+    principal: StudioPrincipal,
     ticketId: string,
   ): { readonly mime: string; readonly filename: string; readonly bytes: Buffer } | undefined {
+    const readable = [...new Set(principal.readable)];
+    if (readable.length === 0) return undefined;
     const now = this.clock.now();
     return this.runImmediate(() => {
       const updated = this.db
@@ -1595,9 +1601,10 @@ export class StudioHub {
              AND principal_id = ?
              AND consumed_at IS NULL
              AND expires_at > ?
+             AND scope IN (${readable.map(() => "?").join(", ")})
            RETURNING attachment_id, scope`,
         )
-        .get(now, ticketId, principalId, now) as
+        .get(now, ticketId, principal.id, now, ...readable) as
         | { attachment_id: string; scope: string }
         | undefined;
       if (!updated) return undefined;
@@ -1766,7 +1773,9 @@ export class StudioHub {
         detail: input.slug,
       });
 
-      return this.getDossierById(principal, dossierId) as DossierRecord;
+      const saved = this.getDossierById(principal, dossierId);
+      if (!saved) throw new ScopeDeniedError("read");
+      return saved;
     });
   }
 
@@ -1775,16 +1784,19 @@ export class StudioHub {
     idOrSlug: string,
     scope?: string,
   ): DossierRecord | undefined {
-    const row = (
-      scope !== undefined
-        ? this.db
-            .prepare("SELECT * FROM dossier WHERE scope = ? AND (id = ? OR slug = ?)")
-            .get(scope, idOrSlug, idOrSlug)
-        : this.db.prepare("SELECT * FROM dossier WHERE id = ? OR slug = ?").get(idOrSlug, idOrSlug)
-    ) as Record<string, unknown> | undefined;
+    // Resolved only inside what the caller can read: an unreadable row answers exactly like a
+    // missing one, and a same-named slug in a foreign scope cannot shadow the caller's own.
+    const scopes = this.requireReadableScopes(principal, scope === undefined ? undefined : [scope]);
+    if (scopes.length === 0) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM dossier
+         WHERE (id = ? OR slug = ?) AND scope IN (${scopes.map(() => "?").join(", ")})
+         ORDER BY (id = ?) DESC, scope ASC LIMIT 1`,
+      )
+      .get(idOrSlug, idOrSlug, ...scopes, idOrSlug) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const dScope = row["scope"] as string;
-    if (!principal.readable.includes(dScope)) throw new ScopeDeniedError("read");
 
     const claimRows = this.db
       .prepare("SELECT * FROM dossier_claim WHERE dossier_id = ? ORDER BY ordinal ASC")
@@ -1915,7 +1927,9 @@ export class StudioHub {
         detail: input.slug,
       });
 
-      return this.getComparisonMatrix(principal, matrixId) as ComparisonMatrixRecord;
+      const saved = this.getComparisonMatrix(principal, matrixId);
+      if (!saved) throw new ScopeDeniedError("read");
+      return saved;
     });
   }
 
@@ -1923,12 +1937,18 @@ export class StudioHub {
     principal: StudioPrincipal,
     idOrSlug: string,
   ): ComparisonMatrixRecord | undefined {
+    // Same rule as dossiers: lookups never see rows outside the caller's readable scopes.
+    const scopes = this.requireReadableScopes(principal);
+    if (scopes.length === 0) return undefined;
     const row = this.db
-      .prepare("SELECT * FROM comparison_matrix WHERE id = ? OR slug = ?")
-      .get(idOrSlug, idOrSlug) as Record<string, unknown> | undefined;
+      .prepare(
+        `SELECT * FROM comparison_matrix
+         WHERE (id = ? OR slug = ?) AND scope IN (${scopes.map(() => "?").join(", ")})
+         ORDER BY (id = ?) DESC, scope ASC LIMIT 1`,
+      )
+      .get(idOrSlug, idOrSlug, ...scopes, idOrSlug) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const mScope = row["scope"] as string;
-    if (!principal.readable.includes(mScope)) throw new ScopeDeniedError("read");
 
     const cellRows = this.db
       .prepare("SELECT * FROM comparison_cell WHERE matrix_id = ?")

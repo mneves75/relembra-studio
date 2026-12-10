@@ -281,7 +281,7 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
         expect(zoom.tickets.length).toBe(1);
         const ticket = zoom.tickets[0];
         if (!ticket) throw new Error("expected ticket");
-        expect(hub.consumeAttachmentTicket(owner.id, ticket.ticketId)?.bytes.toString("utf8")).toBe(
+        expect(hub.consumeAttachmentTicket(owner, ticket.ticketId)?.bytes.toString("utf8")).toBe(
           "FAKE_PNG_SLIDE_1",
         );
       } finally {

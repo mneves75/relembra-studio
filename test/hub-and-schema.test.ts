@@ -283,9 +283,9 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         const firstTicket = zoom.tickets[0];
         if (!firstTicket) throw new Error("expected ticket");
         const tktId = firstTicket.ticketId;
-        const firstRead = hub.consumeAttachmentTicket(agent.id, tktId);
+        const firstRead = hub.consumeAttachmentTicket(agent, tktId);
         expect(firstRead?.bytes.toString("utf8")).toBe(`PNG:${CANARY}`);
-        expect(hub.consumeAttachmentTicket(agent.id, tktId)).toBeUndefined();
+        expect(hub.consumeAttachmentTicket(agent, tktId)).toBeUndefined();
 
         const firstSpan = zoom.spans[0];
         if (!firstSpan) throw new Error("expected first span");

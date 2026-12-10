@@ -829,6 +829,23 @@ export class OrgDirectory {
     };
   }
 
+  /**
+   * Re-resolves a principal captured earlier (an ingest job still in flight). Principals that are
+   * not members pass through; a member gets today's grants, or `undefined` once no longer active.
+   */
+  refresh(principal: StudioPrincipal): StudioPrincipal | undefined {
+    if (!principal.id.startsWith(ORG_MEMBER_PRINCIPAL_PREFIX)) return principal;
+    const memberId = principal.id.slice(ORG_MEMBER_PRINCIPAL_PREFIX.length);
+    const active = this.db
+      .prepare("SELECT 1 FROM org_member WHERE id = ? AND status = 'active'")
+      .get(memberId);
+    if (!active) return undefined;
+    const access = accessLists(
+      this.accessStmt.all(memberId, memberId) as { scope: string; access: string }[],
+    );
+    return { ...principal, readable: access.readable, writable: access.writable };
+  }
+
   // ------------------------------------------------------------------ reports
 
   stats(): {
