@@ -2,6 +2,8 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [Unreleased]
+
 ## [0.3.2] - 2026-12-10
 
 - Fix `HN-02`, `HN-03` & `compileDossier` non-oracle validation (`src/db/hub.ts`): validate referenced `artifactId`, `itemId`, and `spanId` rows inside the target writable scope and check liveness before inserting facts, comparison cells, or dossier claims, returning identical `MemoryNotFoundError` (`404`) responses for foreign-scope and nonexistent IDs instead of distinct SQL trigger vs FK `500` or `403` errors.
