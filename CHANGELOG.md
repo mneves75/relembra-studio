@@ -2,6 +2,8 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [Unreleased]
+
 ## [0.3.1] - 2026-12-10
 
 - Fix `SEC-03`: add mandatory absolute expiry (`expires_at`, default `90` days, max `365` via `--ttl-days`) and idle timeout (`idle_ttl_ms` + `last_used_at`, default `30` days via `--idle-days`) to `org_token`, with idempotent in-place backfill for pre-v0.3.1 databases, automatic `401` and open SSE stream closure on expiry without extending idle timeouts during passive SSE revalidation (`touchLastUsed: false`), `activeTokens` expiry filtering in `stats()`, and expiry metadata in `org token issue|list`.
