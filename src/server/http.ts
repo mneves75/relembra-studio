@@ -264,6 +264,11 @@ export async function startStudioHttpServer(
 
       // Serve static UI routes on /
       if (method === "GET" && (pathname === "/" || pathname in STATIC_MIME)) {
+        if (viaPublic) {
+          // The web UI is the owner's console; the public origin serves the API and MCP only.
+          sendJson(res, 404, { error: "not_found" });
+          return;
+        }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
         const uiDir = resolveUiDir();
         applySecurityHeaders(res, true);

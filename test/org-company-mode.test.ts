@@ -850,6 +850,12 @@ describe("Relembra Studio company mode: member directory, per-person access and 
           });
           expect(launchLoopback.status).toBe(302);
 
+          // The owner console is served on loopback only; the proxy host gets the API and MCP.
+          for (const path of ["/", "/index.html", "/app.js"]) {
+            expect((await rawGet(srv.port, path, { Host: publicHost })).status).toBe(404);
+          }
+          expect((await rawGet(srv.port, "/", { Host: `127.0.0.1:${srv.port}` })).status).toBe(200);
+
           for (const headers of [
             { Host: "outro.empresa.test" },
             { Host: `${publicHost}:8443` },
