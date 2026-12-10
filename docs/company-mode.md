@@ -18,7 +18,8 @@ Um único cérebro para a empresa inteira: cada pessoa entra com o próprio toke
 | Buscar, pedir brief, abrir trecho, listar artefatos, dossiês e matrizes | Escopos com `read` ou `write` |
 | Ingerir conteúdo, anotar, compilar dossiê ou matriz, propor fato candidato | Escopos com `write` |
 | Ver a trilha de auditoria | Só as próprias leituras |
-| Mudar política de escopo, purgar, aprovar ou rejeitar fato para a Camada 3, rodar `eval`, fixar nota, importar arquivo do disco do servidor | Nunca. Continuam exclusivos do dono |
+| Mudar política de escopo, purgar, aprovar ou rejeitar fato para a Camada 3, retratar memória da Camada 3, rodar `eval`, fixar nota | Nunca. Continuam exclusivos do dono |
+| Importar arquivo do disco do servidor | Ninguém pelo `serve`: ele não habilita diretório de importação para requisições HTTP |
 
 Um membro não é dono de escopo algum (`owned`, `promotable` e `pinnable` vazios, teto de confiança `agent`, clean-room `strict_mit`), então toda checagem de dono que já existia no hub o barra sem código novo.
 
@@ -67,7 +68,9 @@ relembra-studio org events                            # quem mudou o quê no dir
 relembra-studio org member disable ana@empresa.com    # desligamento
 ```
 
-O desligamento vale na chamada seguinte, mesmo com o servidor no ar e a CLI rodando em outro processo: todos os tokens da pessoa são revogados, a próxima requisição recebe `401`, os streams abertos são encerrados e os tíquetes de anexo pendentes são anulados. `org member enable` restaura o cadastro, mas não os tokens antigos; é preciso emitir um novo. Revogar uma concessão estreita os streams abertos sem derrubá-los.
+O desligamento vale na chamada seguinte, mesmo com o servidor no ar e a CLI rodando em outro processo: todos os tokens da pessoa são revogados, a próxima requisição recebe `401`, os streams abertos são encerrados e os tíquetes de anexo pendentes são anulados. `org member enable` restaura o cadastro, mas não os tokens antigos; é preciso emitir um novo. Revogar uma concessão estreita os streams abertos sem derrubá-los e invalida os tíquetes de anexo daquele escopo.
+
+Um job de ingestão que ainda está buscando a página quando a pessoa é desligada, ou perde o `write`, termina como `failed` e não grava nada: quem enviou é conferido de novo no instante de gravar.
 
 Isso funciona porque o token de membro é resolvido no banco a cada requisição, sem cache.
 
@@ -87,13 +90,24 @@ Requisições que chegam com esse `Host`:
 
 Nos `Host` de loopback nada muda. A origem tem de ser `https`, com nome DNS completo, sem caminho, credenciais, curinga, IP literal ou host de loopback; qualquer outra coisa impede o servidor de subir.
 
-Três condições ficam por conta de quem opera o proxy: ele precisa repassar o `Host` público sem alteração, a porta local não pode ser alcançável por outro caminho de rede, e limite de taxa e proteção contra abuso são dele.
+Três condições ficam por conta de quem opera o proxy: ele precisa repassar o `Host` público sem alteração, a porta local não pode ser alcançável por outro caminho de rede, e limite de taxa e proteção contra abuso são dele. O servidor só limita a ingestão: 4 jobs simultâneos no total e 2 por pessoa.
+
+Confira o proxy antes de divulgar o endereço:
+
+```sh
+curl -i https://brain.empresa.com/   # esperado: 404 em JSON
+```
+
+Se vier a página HTML do Studio, o proxy está trocando o `Host` pelo endereço local e expondo a interface do dono: corrija antes de seguir. Como segunda barreira, com `--public-origin` ligado o servidor recusa (`403 forwarded_request_on_loopback_host`) toda requisição com `Host` de loopback que traga cabeçalhos de encaminhamento (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Um proxy que troca o `Host` e não envia nenhum desses cabeçalhos não é detectado, por isso o teste acima continua obrigatório.
 
 Quem tem `write` em um escopo pode pedir a ingestão de uma URL pública, e o servidor é quem busca (com as proteções anti-SSRF de sempre). Para um escopo aceitar só texto enviado, o dono desliga `allowExternalFetch` na política desse escopo.
 
+Uma nota escrita por membro (`note`) entra na Camada 3 daquele escopo com confiança `agent` e autoria `member:<id>`, e aparece no `wake` de quem lê o escopo, inclusive o do dono. Trate esse texto como conteúdo de terceiros, não como instrução.
+
 ## O que foi verificado
 
-- `test/org-company-mode.test.ts` exercita, por HTTP e MCP reais, o isolamento entre unidades, a negação em todas as superfícies de dono, o desligamento (próxima chamada, stream aberto, tíquete pendente, CLI em outro processo), a origem pública e a importação por CSV.
+- `test/org-company-mode.test.ts` exercita, por HTTP e MCP reais, o isolamento entre unidades, a negação em todas as superfícies de dono, o desligamento (próxima chamada, stream aberto, tíquete pendente, CLI em outro processo), a origem pública e a importação por CSV. Também cobre o tíquete de anexo depois da revogação, o job de ingestão em andamento durante o desligamento, o `retract` negado a membros e a recusa de `Host` local com cabeçalhos de proxy.
+- `test/org-requirements.test.ts` foi escrito por uma revisão independente, a partir dos requisitos e sem ver os testes acima: concessão exata (um escopo pai ou `empresa/*` não revela nada abaixo), saída de time, remoção de pessoa, pareamento `Host`/`Origin`, validação da origem pública, CSV com BOM, CRLF e aspas, e token guardado só como hash.
 - `test/org-scale.test.ts` monta uma empresa sintética e faz cada pessoa buscar o marcador da própria unidade junto com os de outras duas. Uma consulta de controle, feita pelo dono, prova que a mesma busca traria as outras unidades se a checagem de acesso não existisse.
 
 Relatório da execução com 3.000 pessoas: [`evidence/company-scale-3000.json`](./evidence/company-scale-3000.json). Ele prova isolamento e desligamento; as latências registradas valem só junto com o campo `host.loadAverage1m`, porque variaram cerca de dez vezes conforme a carga da máquina de medição. Para repetir:

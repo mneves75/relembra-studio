@@ -11,7 +11,8 @@ All notable changes to **Relembra Studio** are documented in this file.
 - Restrict `GET /api/audit` for non-owners to the rows they caused; scope owners still see every reader's trail.
 - Add `relembra-studio org` commands (`member add|import|list|disable|enable|remove`, `team add|list|join|leave`, `grant`, `revoke`, `grants`, `token issue|list|revoke`, `access`, `stats`, `events`) with JSON output and CSV roster import.
 - Add `serve --public-origin https://host` for a TLS reverse proxy in front of the loopback server: the public `Host` admits member tokens only, refuses owner and agent tokens with `403`, hides `/auth/launch` and the owner web UI, and pairs only with the public `Origin`.
-- Add `test/org-company-mode.test.ts` and `test/org-scale.test.ts`, plus the 3,000-member evidence report in `docs/evidence/company-scale-3000.json` and the operator guide in `docs/company-mode.md`.
+- Close the gaps found by the independent review and the pre-merge security audit: an attachment ticket is redeemable only while its scope is still readable by the redeemer (`StudioHub.consumeAttachmentTicket` now takes the principal instead of its id); dossier and matrix lookups by id or slug resolve only inside the caller's readable scopes, so a foreign slug answers `not_found` and cannot shadow the caller's own; an ingest job in flight re-resolves its submitter right before committing (`IngestJobRunner` `refreshPrincipal`, `OrgDirectory.refresh`) and fails without writing once the member is offboarded or loses `write`; and with `--public-origin` a loopback `Host` that arrives with forwarding headers is refused with `403 forwarded_request_on_loopback_host`.
+- Add `test/org-company-mode.test.ts`, `test/org-requirements.test.ts` (written by the independent review) and `test/org-scale.test.ts`, plus the 3,000-member evidence report in `docs/evidence/company-scale-3000.json` and the operator guide in `docs/company-mode.md`.
 
 ## [0.2.0] - 2026-12-09
 
