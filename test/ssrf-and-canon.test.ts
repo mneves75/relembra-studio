@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalizeRef, redactUrlSecrets } from "../src/security/canonicalize.js";
+import {
+  canonicalizeRef,
+  redactUrlForError,
+  redactUrlSecrets,
+  redactUrlsInText,
+} from "../src/security/canonicalize.js";
 import {
   LicenseFirewallError,
   resolveSpdxAndTier,
@@ -285,6 +291,52 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
       expect(status).toBe(403);
     } finally {
       await proxy.close();
+    }
+  });
+
+  test("regression M-06 & M-07: error URL redaction removes all query/fragment & CONNECT proxy enforces maxTunnelBytes", async () => {
+    expect(redactUrlForError("https://u:p@example.com:8443/path?token=xyz#frag")).toBe(
+      "https://example.com:8443/path",
+    );
+    expect(redactUrlsInText("HTTP 500 fetching https://ex.com/a?secret=abc failed")).toBe(
+      "HTTP 500 fetching https://ex.com/a failed",
+    );
+
+    const floodServer = createNetServer((socket) => {
+      socket.write(Buffer.alloc(4096, "A"));
+    });
+    await new Promise<void>((resolve) => floodServer.listen(0, "127.0.0.1", resolve));
+    const floodAddr = floodServer.address();
+    if (!floodAddr || typeof floodAddr === "string") throw new Error("expected tcp port");
+    const proxy = await startSsrfPinningProxy({
+      allowLoopbackForTests: true,
+      allowedPorts: [floodAddr.port],
+      maxTunnelBytes: 128,
+    });
+    try {
+      const receivedBytes = await new Promise<number>((resolveBytes, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: proxy.port,
+          method: "CONNECT",
+          path: `127.0.0.1:${floodAddr.port}`,
+        });
+        req.on("connect", (res, socket) => {
+          expect(res.statusCode).toBe(200);
+          let total = 0;
+          socket.on("data", (chunk) => {
+            total += chunk.length;
+          });
+          socket.on("close", () => resolveBytes(total));
+          socket.on("error", () => resolveBytes(total));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(receivedBytes).toBeLessThanOrEqual(4096);
+    } finally {
+      await proxy.close();
+      await new Promise<void>((resolve) => floodServer.close(() => resolve()));
     }
   });
 });

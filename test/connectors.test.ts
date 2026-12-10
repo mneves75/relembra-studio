@@ -11,14 +11,19 @@ import {
   checkArtifactFreshness,
   detectSpdxLicenseFromFiles,
   extractGitHubRepo,
+  extractInlineSpdxIdentifiers,
 } from "../src/connectors/github.js";
 import { extractPagesFromPdfBuffer, extractPdfArtifact } from "../src/connectors/pdf.js";
-import { ExternalFetchBlockedError, IngestJobRunner } from "../src/connectors/runner.js";
+import {
+  ExternalFetchBlockedError,
+  IngestJobRunner,
+  IngestRateLimitError,
+} from "../src/connectors/runner.js";
 import { buildFfmpegKeyframeArgs, parseWebVtt } from "../src/connectors/video.js";
 import { extractWebArticle } from "../src/connectors/web.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
-import { LicenseFirewallError } from "../src/security/policy.js";
+import { buildMinimalSubprocessEnv, LicenseFirewallError } from "../src/security/policy.js";
 import type { StudioPrincipal } from "../src/types.js";
 
 function makePrincipal(
@@ -657,5 +662,215 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
       { pageNumber: 1, text: "Hello (world)" },
       { pageNumber: 2, text: "Foo Bar" },
     ]);
+
+    // 6. H-01 strict allowlist env (never copies ambient tokens, TLS overrides, or Studio secrets)
+    const prevSecret = process.env["RELEMBRA_STUDIO_TOKEN"];
+    const prevCa = process.env["GIT_SSL_CAINFO"];
+    const prevExec = process.env["GIT_EXEC_PATH"];
+    const prevDyld = process.env["DYLD_INSERT_LIBRARIES"];
+    const prevAws = process.env["AWS_SECRET_ACCESS_KEY"];
+    process.env["RELEMBRA_STUDIO_TOKEN"] = "rst_secret_leak";
+    process.env["GIT_SSL_CAINFO"] = "/tmp/evil-ca.pem";
+    process.env["GIT_EXEC_PATH"] = "/tmp/evil-git-exec";
+    process.env["DYLD_INSERT_LIBRARIES"] = "/tmp/evil.dylib";
+    process.env["AWS_SECRET_ACCESS_KEY"] = "aws-secret-key";
+    try {
+      const subEnv = buildMinimalSubprocessEnv({
+        HTTP_PROXY: "http://127.0.0.1:8888",
+        EvilKey: "x",
+      });
+      expect(subEnv["PATH"]).toBeDefined();
+      expect(subEnv["HTTP_PROXY"]).toBe("http://127.0.0.1:8888");
+      expect(subEnv["EvilKey"]).toBeUndefined();
+      expect(subEnv["RELEMBRA_STUDIO_TOKEN"]).toBeUndefined();
+      expect(subEnv["GIT_SSL_CAINFO"]).toBeUndefined();
+      expect(subEnv["GIT_EXEC_PATH"]).toBeUndefined();
+      expect(subEnv["DYLD_INSERT_LIBRARIES"]).toBeUndefined();
+      expect(subEnv["AWS_SECRET_ACCESS_KEY"]).toBeUndefined();
+
+      const gitAllow = buildIsolatedGitEnv({ RELEMBRA_STUDIO_AGENT_TOKEN: "agent_secret" });
+      expect(gitAllow["RELEMBRA_STUDIO_AGENT_TOKEN"]).toBeUndefined();
+      expect(gitAllow["GIT_SSL_CAINFO"]).toBeUndefined();
+      expect(gitAllow["GIT_EXEC_PATH"]).toBeUndefined();
+      expect(gitAllow["DYLD_INSERT_LIBRARIES"]).toBeUndefined();
+    } finally {
+      if (prevSecret === undefined) delete process.env["RELEMBRA_STUDIO_TOKEN"];
+      else process.env["RELEMBRA_STUDIO_TOKEN"] = prevSecret;
+      if (prevCa === undefined) delete process.env["GIT_SSL_CAINFO"];
+      else process.env["GIT_SSL_CAINFO"] = prevCa;
+      if (prevExec === undefined) delete process.env["GIT_EXEC_PATH"];
+      else process.env["GIT_EXEC_PATH"] = prevExec;
+      if (prevDyld === undefined) delete process.env["DYLD_INSERT_LIBRARIES"];
+      else process.env["DYLD_INSERT_LIBRARIES"] = prevDyld;
+      if (prevAws === undefined) delete process.env["AWS_SECRET_ACCESS_KEY"];
+      else process.env["AWS_SECRET_ACCESS_KEY"] = prevAws;
+    }
+
+    // 7. M-02 subdirectory licenses, missing root license, & inline SPDX-License-Identifier
+    const treeSpdxDir = mkdtempSync(join(tmpdir(), "rst-tree-spdx-"));
+    try {
+      mkdirSync(join(treeSpdxDir, "packages", "core"), { recursive: true });
+      writeFileSync(
+        join(treeSpdxDir, "packages", "core", "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      // Missing root LICENSE fails closed even if subdirectory has MIT
+      expect(detectSpdxLicenseFromFiles(treeSpdxDir, ["packages/core/LICENSE"])).toBeNull();
+
+      writeFileSync(
+        join(treeSpdxDir, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      writeFileSync(
+        join(treeSpdxDir, "packages", "core", "LICENSE"),
+        "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
+      );
+      expect(detectSpdxLicenseFromFiles(treeSpdxDir, ["LICENSE", "packages/core/LICENSE"])).toBe(
+        "GPL-3.0-only",
+      );
+
+      writeFileSync(join(treeSpdxDir, "packages", "core", "LICENSE"), "Custom Commercial Notice");
+      expect(
+        detectSpdxLicenseFromFiles(treeSpdxDir, ["LICENSE", "packages/core/LICENSE"]),
+      ).toBeNull();
+
+      expect(extractInlineSpdxIdentifiers("/* SPDX-License-Identifier: AGPL-3.0-only */")).toEqual([
+        "AGPL-3.0-only",
+      ]);
+
+      // Full extractGitHubRepo detects inline AGPL header inside src/ despite MIT root LICENSE
+      const inlineBare = join(treeSpdxDir, "inline-bare.git");
+      const inlineSeed = join(treeSpdxDir, "inline-seed");
+      mkdirSync(inlineBare, { recursive: true });
+      mkdirSync(join(inlineSeed, "src"), { recursive: true });
+      const gEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: inlineBare, env: gEnv });
+      execFileSync("git", ["init", "-b", "main"], { cwd: inlineSeed, env: gEnv });
+      writeFileSync(
+        join(inlineSeed, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      writeFileSync(
+        join(inlineSeed, "src", "algo.ts"),
+        "// SPDX-License-Identifier: AGPL-3.0-only\nexport const x = 1;\n",
+      );
+      execFileSync("git", ["add", "."], { cwd: inlineSeed, env: gEnv });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: inlineSeed, env: gEnv });
+      execFileSync("git", ["remote", "add", "origin", inlineBare], { cwd: inlineSeed, env: gEnv });
+      execFileSync("git", ["push", "origin", "main"], { cwd: inlineSeed, env: gEnv });
+
+      const inlineOut = await extractGitHubRepo({
+        rawUrl: inlineBare,
+        cleanRoomMode: "strict_mit",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      expect(inlineOut.kind).toBe("ok");
+      if (inlineOut.kind === "ok") {
+        expect(inlineOut.data.licenseSpdx).toBe("AGPL-3.0-only");
+        expect(inlineOut.data.declaredCleanRoomTier).toBe("strong_copyleft");
+      }
+    } finally {
+      rmSync(treeSpdxDir, { recursive: true, force: true });
+    }
+
+    // 8. M-06 & M-07: error_detail strips secret query params, agent cannot inspect owner jobs, & concurrency cap triggers IngestRateLimitError
+    const secSrv = createServer((_req, res) => {
+      res.writeHead(500, { "Content-Type": "text/plain" });
+      res.end("upstream error");
+    });
+    await new Promise<void>((resolve) => secSrv.listen(0, "127.0.0.1", () => resolve()));
+    const secAddr = secSrv.address();
+    if (!secAddr || typeof secAddr === "string") throw new Error("expected tcp port");
+    const errDir = mkdtempSync(join(tmpdir(), "rst-m06-m07-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(errDir, "studio.db"),
+        vaultDir: join(errDir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const owner = makePrincipal("m-owner", ["research/global"], "standard");
+        const agent = {
+          ...makePrincipal("a-agent", ["research/global"], "strict_mit"),
+          owned: [] as string[],
+          actorKind: "agent" as const,
+          trustCeiling: "agent" as const,
+        };
+        const runner = new IngestJobRunner({
+          hub,
+          maxConcurrentJobsPerPrincipal: 1,
+          defaultRuntime: {
+            allowLoopbackForTests: true,
+            allowedPortsForTests: [secAddr.port],
+          },
+        });
+
+        await expect(
+          runner.submitAndWait(owner, {
+            scope: "research/global",
+            opId: "op-err-redact",
+            modality: "web_article",
+            url: `http://127.0.0.1:${secAddr.port}/fail?token=SUPER_SECRET_OWNER_999`,
+            whySaved: "Verify failed job error_detail strips secret URL query parameters",
+          }),
+        ).rejects.toThrow();
+
+        const ownerJobs = hub.listJobs(owner, 10);
+        expect(ownerJobs.length).toBe(1);
+        expect(ownerJobs[0]?.errorDetail).not.toContain("SUPER_SECRET_OWNER_999");
+        // Agent cannot see owner's job via listJobs or getJob
+        expect(hub.listJobs(agent, 10).length).toBe(0);
+        expect(runner.getJob(agent, ownerJobs[0]?.taskId ?? "")).toBeUndefined();
+
+        // Concurrency limit: occupy 1 agent slot with delayed customFetcher, second throws IngestRateLimitError
+        let releaseFetch!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseFetch = r;
+        });
+        const p1 = runner.submitAsync(
+          agent,
+          {
+            scope: "research/global",
+            opId: "op-slot-1",
+            modality: "web_article",
+            url: `http://127.0.0.1:${secAddr.port}/slow`,
+            whySaved: "Occupy concurrent slot for rate limit test",
+          },
+          {
+            customFetcher: async () => {
+              await gate;
+              return {
+                status: 200,
+                headers: { "content-type": "text/plain" },
+                body: Buffer.from("ok"),
+              };
+            },
+          },
+        );
+        expect(() =>
+          runner.submitAsync(agent, {
+            scope: "research/global",
+            opId: "op-slot-2",
+            modality: "agent_note",
+            title: "Over Limit",
+            text: "Should exceed concurrency limit",
+            whySaved: "Verify second concurrent job triggers IngestRateLimitError",
+          }),
+        ).toThrow(IngestRateLimitError);
+        releaseFetch();
+        await p1.done;
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      secSrv.close();
+      rmSync(errDir, { recursive: true, force: true });
+    }
   });
 });

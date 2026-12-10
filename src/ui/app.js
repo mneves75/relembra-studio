@@ -3,6 +3,7 @@ const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
 let sessionEpoch = 0;
 let sessionAbortController = new AbortController();
+let currentPrincipal = null;
 
 function bumpSessionEpoch() {
   sessionEpoch += 1;
@@ -659,8 +660,10 @@ function renderEvalMetrics(report) {
 
 async function loadEvalAndCemetery() {
   const epoch = sessionEpoch;
+  const isOwner =
+    currentPrincipal?.actorKind === "human" && currentPrincipal?.trustCeiling === "owner";
   const [evRes, cemRes] = await Promise.all([
-    apiFetch("/api/eval/runs"),
+    isOwner ? apiFetch("/api/eval/runs") : Promise.resolve({ runs: [] }),
     apiFetch("/api/cemetery"),
   ]);
   if (!isSessionCurrent(epoch)) return;
@@ -742,6 +745,7 @@ async function connectSession() {
     apiFetch("/api/relembra/stats").catch(() => null),
   ]);
   if (!isSessionCurrent(epoch)) return;
+  currentPrincipal = me;
   syncScopeOptions(me);
   const memWord = stats?.liveMemories === 1 ? "memória" : "memórias";
   const scopeWord = stats?.scopesCount === 1 ? "escopo" : "escopos";
@@ -758,6 +762,7 @@ async function connectSession() {
 let sseController = null;
 
 function clearProtectedViews() {
+  currentPrincipal = null;
   bumpSessionEpoch();
   if (sseController) {
     sseController.abort();
@@ -797,6 +802,8 @@ function clearProtectedViews() {
   }
   const wakeBox = document.getElementById("wake-output");
   if (wakeBox) wakeBox.textContent = "Conecte um Bearer token para visualizar memórias.";
+  const tokInput = document.getElementById("bearer-token-input");
+  if (tokInput) tokInput.value = "";
   zoomDialog?.close();
   purgeDialog?.close();
 }
@@ -990,9 +997,9 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
 document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const tok = document.getElementById("bearer-token-input").value.trim();
+  clearProtectedViews();
   setToken(tok);
   if (!tok) {
-    clearProtectedViews();
     announceStatus("Sessão desconectada.");
     return;
   }
@@ -1032,10 +1039,11 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (!window.location.hash.startsWith("#token=")) return;
+  clearProtectedViews();
   const hashState = consumeTokenFromHash();
   if (!hashState.found) return;
   if (!hashState.hasToken) {
-    clearProtectedViews();
     announceStatus("Sessão desconectada.");
     return;
   }

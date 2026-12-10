@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { domainToASCII } from "node:url";
+import { redactUrlsInText } from "./canonicalize.js";
 
 export class SsrfBlockedError extends Error {
   override readonly name = "SsrfBlockedError";
@@ -560,18 +561,33 @@ export async function resolveAndPinFetch(
   throw new SsrfBlockedError("redirect loop");
 }
 
+export interface SsrfProxyOptions extends ResolveOptions {
+  readonly maxTunnelBytes?: number | undefined;
+  readonly tunnelTimeoutMs?: number | undefined;
+  readonly maxConcurrentTunnels?: number | undefined;
+}
+
 export interface SsrfProxyHandle {
   readonly url: string;
   readonly port: number;
   close(): Promise<void>;
 }
 
+const DEFAULT_MAX_TUNNEL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_TUNNEL_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_CONCURRENT_TUNNELS = 16;
+
 /**
  * Local loopback HTTP/CONNECT egress proxy enforcing atomic IP pinning on subprocess network
  * connections (`git`, `yt-dlp`) so redirects or DNS rebinding cannot pivot into Tailnet/private IPs.
  */
-export async function startSsrfPinningProxy(options?: ResolveOptions): Promise<SsrfProxyHandle> {
+export async function startSsrfPinningProxy(options?: SsrfProxyOptions): Promise<SsrfProxyHandle> {
+  const maxTunnelBytes = options?.maxTunnelBytes ?? DEFAULT_MAX_TUNNEL_BYTES;
+  const tunnelTimeoutMs = options?.tunnelTimeoutMs ?? DEFAULT_TUNNEL_TIMEOUT_MS;
+  const maxConcurrentTunnels = options?.maxConcurrentTunnels ?? DEFAULT_MAX_CONCURRENT_TUNNELS;
   const activeSockets = new Set<Socket>();
+  let activeTunnels = 0;
+
   const proxyServer = http.createServer(async (req, res) => {
     try {
       const targetUrl = req.url ?? "";
@@ -585,12 +601,22 @@ export async function startSsrfPinningProxy(options?: ResolveOptions): Promise<S
       res.end(fetched.body);
     } catch (err) {
       const code = err instanceof SsrfBlockedError ? 403 : 502;
+      const msg = err instanceof Error ? redactUrlsInText(err.message) : "proxy error";
       res.writeHead(code, { "Content-Type": "text/plain" });
-      res.end(err instanceof Error ? err.message : "proxy error");
+      res.end(msg);
     }
   });
 
   proxyServer.on("connect", (req, clientSocket, head) => {
+    if (activeTunnels >= maxConcurrentTunnels) {
+      try {
+        clientSocket.end("HTTP/1.1 429 Too Many Requests\r\n\r\n");
+      } catch {
+        clientSocket.destroy();
+      }
+      return;
+    }
+
     const rawTarget = (req.url ?? "").trim();
     const lastColon = rawTarget.lastIndexOf(":");
     const hostPart =
@@ -598,8 +624,20 @@ export async function startSsrfPinningProxy(options?: ResolveOptions): Promise<S
     const portNum = lastColon > 0 ? Number.parseInt(rawTarget.slice(lastColon + 1), 10) : 443;
     const scheme = portNum === 80 ? "http" : "https";
 
+    activeTunnels += 1;
+    let decremented = false;
+    const releaseTunnel = () => {
+      if (!decremented) {
+        decremented = true;
+        activeTunnels = Math.max(0, activeTunnels - 1);
+      }
+    };
+
     activeSockets.add(clientSocket as Socket);
-    clientSocket.on("close", () => activeSockets.delete(clientSocket as Socket));
+    clientSocket.on("close", () => {
+      activeSockets.delete(clientSocket as Socket);
+      releaseTunnel();
+    });
 
     void resolveAndPin(
       `${scheme}://${rawTarget.includes(":") && hostPart.includes(":") ? `[${hostPart}]` : hostPart}:${portNum}/`,
@@ -614,20 +652,42 @@ export async function startSsrfPinningProxy(options?: ResolveOptions): Promise<S
         activeSockets.add(upstream);
         upstream.on("close", () => activeSockets.delete(upstream));
 
+        let transferredBytes = head.length;
+        let terminated = false;
+        const abortTunnel = (reason?: Error) => {
+          if (terminated) return;
+          terminated = true;
+          releaseTunnel();
+          upstream.destroy(reason);
+          clientSocket.destroy();
+        };
+        const accountBytes = (chunkLen: number) => {
+          transferredBytes += chunkLen;
+          if (transferredBytes > maxTunnelBytes) {
+            abortTunnel(new Error("proxy tunnel transfer budget exceeded"));
+          }
+        };
+
+        upstream.setTimeout(tunnelTimeoutMs, () => abortTunnel());
+        (clientSocket as Socket).setTimeout?.(tunnelTimeoutMs, () => abortTunnel());
+
         upstream.once("connect", () => {
           clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (transferredBytes > maxTunnelBytes) {
+            abortTunnel(new Error("proxy tunnel transfer budget exceeded"));
+            return;
+          }
           if (head.length > 0) upstream.write(head);
+          clientSocket.on("data", (chunk) => accountBytes(chunk.length));
+          upstream.on("data", (chunk) => accountBytes(chunk.length));
           upstream.pipe(clientSocket);
           clientSocket.pipe(upstream);
         });
-        upstream.on("error", () => {
-          clientSocket.destroy();
-        });
-        clientSocket.on("error", () => {
-          upstream.destroy();
-        });
+        upstream.on("error", () => abortTunnel());
+        clientSocket.on("error", () => abortTunnel());
       })
       .catch((err) => {
+        releaseTunnel();
         const statusLine =
           err instanceof SsrfBlockedError
             ? "HTTP/1.1 403 SSRF Blocked\r\n\r\n"

@@ -96,6 +96,24 @@ export function redactUrlSecrets(rawRef: string): string {
   return changed ? parsed.toString() : rawRef;
 }
 
+/**
+ * Strips userinfo, ALL query parameters, and URL fragments before embedding URLs inside diagnostics.
+ */
+export function redactUrlForError(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return redactUrlSecrets(trimmed);
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return redactUrlSecrets(trimmed);
+  }
+}
+
+export function redactUrlsInText(text: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (match) => redactUrlForError(match));
+}
+
 const GITHUB_RESERVED_OWNERS = new Set([
   "about",
   "apps",

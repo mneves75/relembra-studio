@@ -13,6 +13,7 @@ import {
 import type { StudioHub, SubItemInput } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import {
+  buildMinimalSubprocessEnv,
   CLEAN_ROOM_TIER_RANK,
   isCleanRoomVisible,
   LicenseFirewallError,
@@ -25,6 +26,8 @@ import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from 
 const execFileAsync = promisify(execFile);
 
 const MAX_REPO_FILE_BYTES = 1_048_576; // 1 MiB cap per sparse file
+const MAX_REPO_FILES = 2_000;
+const MAX_REPO_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB scanned working-tree cap
 const LOCKFILE_NAMES = new Set([
   "package-lock.json",
   "bun.lock",
@@ -47,47 +50,16 @@ export const ISOLATED_GIT_CONFIG_ARGS = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
+  "core.bigFileThreshold=1m",
+  "-c",
   "advice.detachedHead=false",
 ] as const;
-
-const STRIPPED_GIT_ENV_KEYS = new Set([
-  "HOME",
-  "XDG_CONFIG_HOME",
-  "GH_TOKEN",
-  "GITHUB_TOKEN",
-  "SSH_AUTH_SOCK",
-  "GIT_SSH",
-  "GIT_SSH_COMMAND",
-  "GIT_ASKPASS",
-  "SSH_ASKPASS",
-  "GIT_CONFIG",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-  "NETRC",
-]);
 
 export function buildIsolatedGitEnv(
   extraEnv?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  const sanitized: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (STRIPPED_GIT_ENV_KEYS.has(k) || /^GIT_CONFIG_(?:KEY|VALUE)_/i.test(k)) {
-      continue;
-    }
-    sanitized[k] = v;
-  }
-  if (extraEnv) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      if (v === undefined) continue;
-      if (STRIPPED_GIT_ENV_KEYS.has(k) || /^GIT_CONFIG_(?:KEY|VALUE)_/i.test(k)) {
-        continue;
-      }
-      sanitized[k] = v;
-    }
-  }
   return {
-    ...sanitized,
+    ...buildMinimalSubprocessEnv(extraEnv),
     HOME: "/nonexistent",
     XDG_CONFIG_HOME: "/nonexistent",
     GIT_TERMINAL_PROMPT: "0",
@@ -167,9 +139,11 @@ function isDocFile(relPath: string): boolean {
 function walkRepoFiles(rootDir: string): string[] {
   const out: string[] = [];
   const stack: string[] = [rootDir];
-  while (stack.length > 0) {
+  let totalBytes = 0;
+  while (stack.length > 0 && out.length < MAX_REPO_FILES && totalBytes < MAX_REPO_TOTAL_BYTES) {
     const dir = stack.pop() as string;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (out.length >= MAX_REPO_FILES || totalBytes >= MAX_REPO_TOTAL_BYTES) break;
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
@@ -180,6 +154,8 @@ function walkRepoFiles(rootDir: string): string[] {
       if (LOCKFILE_NAMES.has(entry.name.toLowerCase())) continue;
       const st = statSync(full);
       if (st.size === 0 || st.size > MAX_REPO_FILE_BYTES) continue;
+      if (totalBytes + st.size > MAX_REPO_TOTAL_BYTES) continue;
+      totalBytes += st.size;
       out.push(relative(rootDir, full).replace(/\\/g, "/"));
     }
   }
@@ -243,8 +219,7 @@ export function extractSymbolsFromSource(relPath: string, content: string): Repo
   return symbols;
 }
 
-const LICENSE_FILENAME_RE =
-  /^(?:license|copying)(?:[-_.](?:mit|apache|bsd|isc|gplv?[23]?|agplv?3?|lgpl|mpl|unlicense|0bsd))?(?:\.(?:md|txt))?$/i;
+const LICENSE_FILENAME_RE = /^(?:license|copying)(?:[-_.][a-z0-9]+)?(?:\.(?:md|txt|rst))?$/i;
 
 function detectSpdxFromText(txt: string): string | null {
   const upper = txt.toUpperCase();
@@ -280,14 +255,30 @@ function detectSpdxFromText(txt: string): string | null {
   return null;
 }
 
+export function extractInlineSpdxIdentifiers(content: string): string[] {
+  const lines = content.split("\n", 40);
+  const out: string[] = [];
+  for (const line of lines) {
+    const m = /SPDX-License-Identifier:\s*([A-Za-z0-9.+()\- ]{2,80})/i.exec(line);
+    if (!m?.[1]) continue;
+    const cleaned = m[1].replace(/(?:\*\/|-->|#).*$/, "").trim();
+    if (cleaned !== "") out.push(cleaned);
+  }
+  return out;
+}
+
 export function detectSpdxLicenseFromFiles(
   repoDir: string,
   relFiles: readonly string[],
 ): string | null {
   const licenseFiles = relFiles
-    .filter((f) => LICENSE_FILENAME_RE.test(f))
+    .filter((f) => {
+      const base = f.split("/").pop() ?? "";
+      return LICENSE_FILENAME_RE.test(base);
+    })
     .sort((a, b) => a.localeCompare(b));
-  if (licenseFiles.length === 0) return null;
+  // Fail closed when root repository has no recognized license/copying file.
+  if (!licenseFiles.some((f) => !f.includes("/"))) return null;
 
   let strictestSpdx: string | null = null;
   let strictestRank = -1;
@@ -386,7 +377,17 @@ export async function extractGitHubRepo(input: {
     const cloneRes = await cli(
       "git",
       buildGitSubcommandArgs(
-        ["clone", "--depth", "1", "--filter=blob:none", "--sparse", "--", cloneTarget, cloneDir],
+        [
+          "clone",
+          "--depth",
+          "1",
+          "--filter=blob:none",
+          "--no-recurse-submodules",
+          "--sparse",
+          "--",
+          cloneTarget,
+          cloneDir,
+        ],
         proxy?.url,
       ),
       { timeoutMs: 60_000, env: gitEnv },
@@ -411,6 +412,20 @@ export async function extractGitHubRepo(input: {
           "!*.lock",
           "!package-lock.json",
           "!bun.lockb",
+          "!*.zip",
+          "!*.tar.gz",
+          "!*.tgz",
+          "!*.mp4",
+          "!*.mov",
+          "!*.png",
+          "!*.jpg",
+          "!*.jpeg",
+          "!*.webp",
+          "!*.pdf",
+          "!*.wasm",
+          "!*.bin",
+          "!*.sqlite",
+          "!*.db",
         ],
         proxy?.url,
       ),
@@ -438,10 +453,48 @@ export async function extractGitHubRepo(input: {
         : "main";
 
     const files = walkRepoFiles(cloneDir);
-    const detectedSpdx =
-      input.runtime?.expectedLicenseSpdx ??
-      detectSpdxLicenseFromFiles(cloneDir, files) ??
-      "NOASSERTION";
+    const docFiles = files.filter((f) => isDocFile(f)).slice(0, 20);
+    const codeFiles = files.filter((f) => isSourceCodeFile(f)).slice(0, 60);
+
+    const fileSpdx = detectSpdxLicenseFromFiles(cloneDir, files);
+    const docContents = new Map<string, string>();
+    const codeContents = new Map<string, string>();
+    const inlineSpdxCandidates: string[] = [];
+
+    for (const df of docFiles) {
+      const content = readFileSync(join(cloneDir, df), "utf8");
+      docContents.set(df, content);
+      inlineSpdxCandidates.push(...extractInlineSpdxIdentifiers(content));
+    }
+    for (const cf of codeFiles) {
+      const content = readFileSync(join(cloneDir, cf), "utf8");
+      codeContents.set(cf, content);
+      inlineSpdxCandidates.push(...extractInlineSpdxIdentifiers(content));
+    }
+
+    let combinedSpdx: string | null = fileSpdx;
+    if (combinedSpdx !== null) {
+      let strictestRank = CLEAN_ROOM_TIER_RANK[resolveSpdxAndTier(combinedSpdx).cleanRoomTier];
+      for (const inlineExpr of inlineSpdxCandidates) {
+        try {
+          const tier = resolveSpdxAndTier(inlineExpr).cleanRoomTier;
+          const rank = CLEAN_ROOM_TIER_RANK[tier];
+          if (tier === "unknown" || tier === "unlicensed" || tier === "proprietary") {
+            combinedSpdx = null;
+            break;
+          }
+          if (rank > strictestRank) {
+            strictestRank = rank;
+            combinedSpdx = inlineExpr;
+          }
+        } catch {
+          combinedSpdx = null;
+          break;
+        }
+      }
+    }
+
+    const detectedSpdx = input.runtime?.expectedLicenseSpdx ?? combinedSpdx ?? "NOASSERTION";
     const resolvedLicense = resolveSpdxAndTier(
       detectedSpdx === "NOASSERTION" ? null : detectedSpdx,
       input.runtime?.declaredCleanRoomTier ??
@@ -452,10 +505,9 @@ export async function extractGitHubRepo(input: {
     const title = input.titleOverride ?? repoFullName;
 
     // Layer 1: github_doc (README / docs / ARCHITECTURE / AGENTS.md)
-    const docFiles = files.filter((f) => isDocFile(f)).slice(0, 20);
     if (docFiles.length > 0) {
       const combinedDocs = docFiles
-        .map((f) => `# ${f}\n\n${readFileSync(join(cloneDir, f), "utf8").trim()}`)
+        .map((f) => `# ${f}\n\n${(docContents.get(f) ?? "").trim()}`)
         .join("\n\n");
       const docSpans = chunkStructuredMarkdown({
         title: `${repoFullName} docs`,
@@ -473,10 +525,9 @@ export async function extractGitHubRepo(input: {
     }
 
     // Layer 2: github_ast_map (prioritizing src/, lib/, packages/, crates/, app/ before bench/)
-    const codeFiles = files.filter((f) => isSourceCodeFile(f)).slice(0, 60);
     const symbols: RepoSymbolInput[] = [];
     for (const cf of codeFiles) {
-      const content = readFileSync(join(cloneDir, cf), "utf8");
+      const content = codeContents.get(cf) ?? "";
       symbols.push(...extractSymbolsFromSource(cf, content));
     }
     if (symbols.length > 0) {

@@ -11,7 +11,8 @@ import {
   type VideoCueInput,
 } from "../db/chunker.js";
 import type { SubItemInput } from "../db/hub.js";
-import { canonicalizeRef } from "../security/canonicalize.js";
+import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
+import { buildMinimalSubprocessEnv } from "../security/policy.js";
 import { resolveAndPin, startSsrfPinningProxy } from "../security/ssrf.js";
 import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -34,7 +35,7 @@ const defaultCliRunner: CliRunner = async (cmd, args, options) => {
       cwd: options?.cwd,
       timeout: options?.timeoutMs ?? VISION_OCR_TIMEOUT_MS,
       maxBuffer: 24 * 1024 * 1024,
-      ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
+      env: buildMinimalSubprocessEnv(options?.env),
     });
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (err) {
@@ -286,6 +287,7 @@ export async function extractVideoArtifact(input: {
         https_proxy: proxy.url,
         all_proxy: proxy.url,
         NO_PROXY: "",
+        no_proxy: "",
       }
     : undefined;
   try {
@@ -370,7 +372,7 @@ export async function extractVideoArtifact(input: {
     const title = input.titleOverride ?? canon.canonicalKey;
     const spans = chunkVideoTranscript({ title, cues });
     if (spans.length === 0) {
-      throw new Error(`video transcript empty for ${targetUrl}`);
+      throw new Error(`video transcript empty for ${redactUrlForError(targetUrl)}`);
     }
     const lastCue = cues[cues.length - 1];
     return {
