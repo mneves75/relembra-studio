@@ -1,0 +1,63 @@
+{
+  "studioVersion": "0.3.0",
+  "generatedAt": "2026-12-10T04:53:30.689Z",
+  "members": 3000,
+  "teams": 61,
+  "grants": 61,
+  "tokensIssued": 3000,
+  "documents": 3020,
+  "checks": {
+    "membersIdentityChecked": 3000,
+    "memberSearchesChecked": 3000,
+    "memberMcpSearchesChecked": 300,
+    "ownerControlQueries": 60,
+    "offboarded": 300,
+    "offboardedDeniedOnNextCall": 300,
+    "neighborsStillActive": 300
+  },
+  "crossUnitLeaks": 0,
+  "failures": 0,
+  "latencyMs": {
+    "me": {
+      "count": 3000,
+      "p50": 116.71,
+      "p95": 302.37,
+      "p99": 441.5,
+      "max": 1549.25
+    },
+    "search": {
+      "count": 3000,
+      "p50": 136.66,
+      "p95": 311.91,
+      "p99": 472.3,
+      "max": 1549.29
+    },
+    "mcpSearch": {
+      "count": 300,
+      "p50": 132.75,
+      "p95": 309.78,
+      "p99": 546.02,
+      "max": 1527.65
+    },
+    "disableMember": {
+      "count": 300,
+      "p50": 0.63,
+      "p95": 4.59,
+      "p99": 14.31,
+      "max": 52.8
+    }
+  },
+  "setupMs": {
+    "ingestCorpusMs": 21279,
+    "importRosterMs": 430,
+    "grantMs": 36,
+    "issueTokensMs": 1456
+  },
+  "dbBytes": 34996224,
+  "host": {
+    "runtime": "bun 1.4.6",
+    "platform": "darwin arm64",
+    "loadAverage1m": 428.99,
+    "requestConcurrency": 8
+  }
+}

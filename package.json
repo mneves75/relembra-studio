@@ -1,0 +1,45 @@
+{
+  "name": "relembra-studio",
+  "version": "0.3.3",
+  "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
+  "license": "MIT",
+  "author": "mneves75",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mneves75/relembra-studio.git"
+  },
+  "homepage": "https://github.com/mneves75/relembra-studio#readme",
+  "bugs": {
+    "url": "https://github.com/mneves75/relembra-studio/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24.16 <25 || >=26.1"
+  },
+  "bin": {
+    "relembra-studio": "./dist/cli/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check --error-on-warnings .",
+    "test": "bun test --timeout 20000",
+    "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
+    "dev": "bun run src/cli/main.ts"
+  },
+  "dependencies": {
+    "relembra": "1.0.0-beta.15"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.7",
+    "@types/bun": "1.4.4",
+    "@types/node": "^24.0.0",
+    "typescript": "7.0.2"
+  }
+}
