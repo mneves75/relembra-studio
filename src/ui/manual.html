@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script src="/theme-init.js"></script>
+    <title>Manual do usuário · Relembra Studio</title>
+    <link rel="preload" href="/fonts/inter-tight.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/manual.css" />
+  </head>
+  <body class="manual">
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8" /><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M5.6 18.4l1.3-1.3M17.1 6.9l1.3-1.3" /></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.2A7.5 7.5 0 0 1 9.8 4.5a7.5 7.5 0 1 0 9.7 9.7z" /></symbol>
+      <symbol id="i-system" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="11.5" rx="1.8" /><path d="M9 20h6M12 16v4" /></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></symbol>
+    </svg>
+
+    <a class="skip-link" href="#conteudo">Ir para o conteúdo</a>
+
+    <div class="manual-app">
+      <aside class="sidebar manual-rail" id="manual-rail" data-open="false">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect class="brand-mark-ground" width="32" height="32" rx="9" />
+            <path class="brand-mark-loop" d="M10.5 19.5a6 6 0 1 1 8.4 1.4" />
+            <circle class="brand-mark-dot" cx="19.6" cy="21.4" r="1.9" />
+          </svg>
+          <span class="brand-text">
+            <span class="brand-name">Relembra Studio</span>
+            <span class="brand-sub">Manual do usuário</span>
+          </span>
+          <button type="button" class="icon-btn nav-toggle" id="toc-toggle" aria-expanded="false" aria-controls="toc">
+            <svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg>
+            <span class="sr-only">Abrir sumário</span>
+          </button>
+        </div>
+        <nav class="toc" id="toc" aria-label="Sumário">
+          <p class="nav-label">Começar</p>
+          <a href="#o-que-e">O que é o Studio</a>
+          <a href="#primeiro-acesso">Primeiro acesso</a>
+          <a href="#a-tela">Conhecendo a tela</a>
+          <p class="nav-label">Usar</p>
+          <a href="#capturar">Capturar</a>
+          <a href="#pesquisar">Pesquisar</a>
+          <a href="#dossies">Dossiês e matrizes</a>
+          <a href="#memoria">Memória curada</a>
+          <p class="nav-label">Controlar</p>
+          <a href="#governanca">Governança</a>
+          <a href="#avaliacao">Avaliação e reuso</a>
+          <a href="#apagar">Apagar de forma verificável</a>
+          <a href="#papeis">Papéis e permissões</a>
+          <p class="nav-label">Integrar e administrar</p>
+          <a href="#mcp">Conectar agentes (MCP)</a>
+          <a href="#empresa">Modo Empresa</a>
+          <a href="#origem-publica">Acesso remoto</a>
+          <p class="nav-label">Referência</p>
+          <a href="#atalhos">Atalhos e acessibilidade</a>
+          <a href="#problemas">Problemas comuns</a>
+          <a href="#cli">Linha de comando</a>
+          <a href="#glossario">Glossário</a>
+        </nav>
+      </aside>
+
+      <div class="main-column">
+        <header class="topbar">
+          <div class="topbar-start">
+            <a class="btn-secondary" href="/">Voltar ao Studio</a>
+          </div>
+          <div class="topbar-end">
+            <fieldset class="theme-switch">
+              <legend class="sr-only">Tema de cores</legend>
+              <button type="button" data-theme-choice="system" aria-pressed="true">
+                <svg class="icon" aria-hidden="true"><use href="#i-system" /></svg>
+                <span class="sr-only">Tema do sistema</span>
+              </button>
+              <button type="button" data-theme-choice="light" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#i-sun" /></svg>
+                <span class="sr-only">Tema claro</span>
+              </button>
+              <button type="button" data-theme-choice="dark" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#i-moon" /></svg>
+                <span class="sr-only">Tema escuro</span>
+              </button>
+            </fieldset>
+          </div>
+        </header>
+
+        <main id="conteudo" class="doc" tabindex="-1">
+          <header class="doc-hero">
+            <h1>Manual do usuário</h1>
+            <p class="doc-lead">
+              Como capturar, pesquisar e curar conhecimento no Relembra Studio, para quem opera a própria instância e para
+              quem entra como membro de uma empresa.
+            </p>
+            <div class="doc-paths">
+              <a class="path-card" href="#primeiro-acesso">
+                <span class="path-title">Sou o dono</span>
+                <span class="path-sub">Instalei o Studio na minha máquina e quero usar e administrar.</span>
+              </a>
+              <a class="path-card" href="#acesso-membro">
+                <span class="path-title">Sou membro da empresa</span>
+                <span class="path-sub">Recebi um token e um endereço; quero pesquisar e contribuir.</span>
+              </a>
+            </div>
+          </header>
+
+          <section id="o-que-e" class="doc-section">
+            <h2>O que é o Studio</h2>
+            <p>
+              O Relembra Studio é um segundo cérebro que roda na máquina de quem o opera. Ele guarda referências e notas junto
+              com o motivo de terem sido salvas, recupera trechos com citação exata e mantém cada assunto no seu escopo, sem
+              vazar para quem não tem acesso.
+            </p>
+            <p>O conhecimento passa por três camadas:</p>
+            <dl class="def-list">
+              <div>
+                <dt>Acervo</dt>
+                <dd>Artefatos capturados (páginas, notas, vídeos, repositórios, documentos) quebrados em trechos citáveis.</dd>
+              </div>
+              <div>
+                <dt>Dossiês e matrizes</dt>
+                <dd>Sínteses compiladas a partir do acervo. Cada afirmação aponta para pelo menos um trecho.</dd>
+              </div>
+              <div>
+                <dt>Memória curada</dt>
+                <dd>
+                  Fatos que o dono aprovou. É o que os agentes de IA recebem ao começar uma sessão (o <em>wake</em>), guardado
+                  pelo relembra.
+                </dd>
+              </div>
+            </dl>
+            <p>
+              Tudo fica num arquivo SQLite local. O servidor só escuta em <code>127.0.0.1</code>; o acesso de fora da máquina
+              existe apenas no Modo Empresa, atrás de um proxy com TLS, e só para membros.
+            </p>
+          </section>
+
+          <section id="primeiro-acesso" class="doc-section">
+            <h2>Primeiro acesso</h2>
+
+            <h3 id="acesso-dono">Se você é o dono</h3>
+            <ol class="steps">
+              <li>
+                <p>Inicialize o banco e o cofre uma única vez:</p>
+                <pre><code>relembra-studio init</code></pre>
+                <p>Por padrão o banco fica em <code>~/.relembra-studio/studio.db</code>. Use <code>--db</code> e <code>--vault</code> para outro lugar.</p>
+              </li>
+              <li>
+                <p>Suba o servidor e abra o navegador já conectado:</p>
+                <pre><code>relembra-studio serve --open</code></pre>
+                <p>
+                  O comando gera um token de dono, abre <code>http://127.0.0.1:4318</code> com um código de uso único que vale
+                  60 segundos e entra direto na Visão geral. Para usar sempre o mesmo token, passe <code>--token</code> ou defina
+                  <code>RELEMBRA_STUDIO_TOKEN</code>.
+                </p>
+              </li>
+              <li>
+                <p>
+                  Para entrar de novo sem o <code>--open</code>, cole o token do dono na tela de entrada. O console do dono só
+                  responde na própria máquina: pelo endereço público ele recusa tokens de dono.
+                </p>
+              </li>
+            </ol>
+
+            <h3 id="acesso-membro">Se você é membro da empresa</h3>
+            <ol class="steps">
+              <li>Quem administra o Studio envia um token pessoal que começa com <code>rsm_</code> e o endereço da empresa, por exemplo <code>https://brain.empresa.com</code>.</li>
+              <li>Abra o endereço no navegador. Se aparecer um erro <code>404</code>, a interface web não foi liberada nesse endereço; use o seu cliente MCP (veja <a href="#mcp">Conectar agentes</a>).</li>
+              <li>Cole o token em <strong>Token de acesso</strong> e escolha <strong>Conectar</strong>.</li>
+            </ol>
+            <div class="note">
+              <p class="note-title">Onde o token fica guardado</p>
+              <p>
+                Só na aba aberta, até você fechá-la ou escolher <strong>Sair</strong> no rodapé da barra lateral. Ele nunca vai
+                para a URL nem para o armazenamento permanente do navegador. O token aparece uma única vez na emissão; se perder,
+                peça outro.
+              </p>
+            </div>
+            <div class="note">
+              <p class="note-title">Validade</p>
+              <p>
+                Tokens de membro expiram sozinhos: em 90 dias corridos e depois de 30 dias sem uso, salvo outro prazo definido
+                por quem emitiu. Quando expira, a próxima ação pede que você entre de novo com um token novo.
+              </p>
+            </div>
+          </section>
+
+          <section id="a-tela" class="doc-section">
+            <h2>Conhecendo a tela</h2>
+            <figure class="ui-map" aria-label="Esquema da tela do Studio">
+              <div class="ui-map-rail">
+                <span class="ui-map-tag">Barra lateral</span>
+                <span>Áreas em três grupos</span>
+                <span>Manual e sessão no rodapé</span>
+              </div>
+              <div class="ui-map-main">
+                <div class="ui-map-top"><span class="ui-map-tag">Topo</span> estado ao vivo · data · pesquisar · tema · Capturar</div>
+                <div class="ui-map-body">
+                  <span class="ui-map-tag">Área ativa</span>
+                  <span>Título, blocos e cartões de trabalho</span>
+                </div>
+              </div>
+            </figure>
+            <h3 id="barra-lateral">Barra lateral</h3>
+            <p>
+              Lista as áreas, agrupadas em <strong>Acervo</strong> (Captura, Pesquisa, Dossiês e matrizes),
+              <strong>Curadoria</strong> (Memória curada) e <strong>Controle</strong> (Governança, Avaliação e reuso). Um número
+              vermelho ao lado de Captura conta as tarefas em andamento; ao lado de Memória curada, os fatos que esperam a decisão
+              do dono. No rodapé ficam o link para este manual e o cartão da sessão, com seu nome, papel e o botão
+              <strong>Sair</strong>. No celular, a barra vira um cabeçalho e as áreas abrem pelo botão de menu.
+            </p>
+            <h3 id="topo">Topo</h3>
+            <ul>
+              <li><strong>Estado ao vivo</strong>: “Ao vivo” quando o Studio envia atualizações em tempo real. As listas se atualizam sozinhas quando alguém captura, aprova ou apaga algo.</li>
+              <li><strong>Pesquisar no acervo</strong>: abre a Pesquisa com o cursor na consulta. A tecla <kbd>/</kbd> faz o mesmo de qualquer lugar.</li>
+              <li><strong>Tema</strong>: sistema, claro ou escuro. A escolha fica salva neste navegador.</li>
+              <li><strong>Capturar</strong>: leva ao formulário de captura. Só aparece para quem pode escrever em algum escopo.</li>
+            </ul>
+            <h3 id="visao-geral">Visão geral</h3>
+            <p>É a primeira área depois de entrar.</p>
+            <ul>
+              <li><strong>Acervo agora</strong>: quantos artefatos você enxerga (e quantos precisam revalidar), tarefas em andamento (e quantas falharam), fatos candidatos e memórias curadas nos seus escopos.</li>
+              <li><strong>Últimas capturas</strong>: as seis entradas mais recentes, com botão para abrir cada uma.</li>
+              <li><strong>Em foco</strong>: o cartão escuro mostra a coisa que mais pede ação agora. Para o dono, fatos aguardando decisão; depois, capturas que falharam; depois, capturas em andamento. Sem pendências, sugere pesquisar ou capturar.</li>
+              <li><strong>Seus escopos</strong>: cada escopo que você lê, com o tipo de acesso (Dono, Escrita ou Leitura) e quantas memórias curadas ele tem.</li>
+            </ul>
+          </section>
+
+          <section id="capturar" class="doc-section">
+            <h2>Capturar</h2>
+            <p>
+              A área <strong>Captura</strong> tem o formulário de nova referência, a fila de tarefas e a lista de artefatos. Para
+              capturar é preciso acesso de escrita no escopo; sem ele, o formulário dá lugar a um aviso.
+            </p>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead>
+                  <tr><th scope="col">Campo</th><th scope="col">O que informar</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td data-label="Campo">Escopo</td><td data-label="O que informar">Onde o conteúdo vai morar. A lista mostra só os escopos em que você pode escrever.</td></tr>
+                  <tr><td data-label="Campo">Tipo</td><td data-label="O que informar">Deixe em “Detectar automaticamente” ou escolha: nota de agente, artigo web, link, vídeo ou YouTube, repositório GitHub, documento local.</td></tr>
+                  <tr><td data-label="Campo">URL pública</td><td data-label="O que informar">Endereço <code>http</code> ou <code>https</code> público. Vazio salva só a nota.</td></tr>
+                  <tr><td data-label="Campo">Título</td><td data-label="O que informar">Opcional, até 300 caracteres.</td></tr>
+                  <tr><td data-label="Campo">Texto ou Markdown</td><td data-label="O que informar">Obrigatório quando não há URL; opcional quando há.</td></tr>
+                  <tr><td data-label="Campo">Por que salvar</td><td data-label="O que informar">Obrigatório, pelo menos 12 caracteres sem contar espaços. O motivo volta junto em toda busca e evita guardar por guardar.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3 id="url-bloqueada">Quando a URL é recusada</h3>
+            <p>
+              O Studio só busca páginas públicas. Endereços de rede privada, da própria máquina, da rede Tailscale
+              (<code>100.64.0.0/10</code>, <code>.ts.net</code>), <code>.local</code>, com usuário e senha embutidos ou com
+              redirecionamento para um desses destinos são bloqueados no servidor, mesmo que passem pela checagem da tela. Em
+              escopos <code>client/*</code> a busca externa vem desligada por padrão; o dono pode mudar isso em
+              <a href="#governanca">Governança</a>.
+            </p>
+            <h3 id="fila">Fila de tarefas</h3>
+            <p>Capturas por URL viram tarefas e aparecem na fila enquanto o servidor busca e processa a página.</p>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead><tr><th scope="col">Estado</th><th scope="col">Significado</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Estado">Na fila</td><td data-label="Significado">Aguardando vez. O servidor processa até 4 tarefas ao mesmo tempo, no máximo 2 por pessoa.</td></tr>
+                  <tr><td data-label="Estado">Processando</td><td data-label="Significado">Buscando ou extraindo o conteúdo, com a porcentagem ao lado.</td></tr>
+                  <tr><td data-label="Estado">Aguarda ação</td><td data-label="Significado">Precisa de uma decisão para seguir.</td></tr>
+                  <tr><td data-label="Estado">Concluída</td><td data-label="Significado">Virou artefato e já aparece na lista e na busca.</td></tr>
+                  <tr><td data-label="Estado">Falhou</td><td data-label="Significado">A coluna Etapa mostra o código do erro. Nada foi gravado.</td></tr>
+                  <tr><td data-label="Estado">Cancelada</td><td data-label="Significado">Interrompida antes de gravar.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3 id="artefatos">Artefatos capturados</h3>
+            <p>Cada linha mostra título, chave canônica, tipo, licença e frescor. As ações dependem do seu acesso:</p>
+            <ul>
+              <li><strong>Abrir</strong>: mostra todos os trechos do artefato com a citação de cada um. Se houver anexo, oferece um download de uso único.</li>
+              <li><strong>Revalidar</strong> (quem tem escrita): confere na origem se o conteúdo mudou (ETag, data de modificação ou o último commit do repositório) e atualiza o frescor. Dossiês que dependem dele são marcados como desatualizados.</li>
+              <li><strong>Apagar</strong> (só o dono): inicia o <a href="#apagar">apagamento verificável</a>.</li>
+            </ul>
+            <p>
+              <strong>Frescor</strong> diz se o conteúdo ainda bate com a origem: Atualizado, Desatualizado (passou do prazo, 30
+              dias por padrão), Substituído, Inacessível ou Só arquivo.
+            </p>
+          </section>
+
+          <section id="pesquisar" class="doc-section">
+            <h2>Pesquisar</h2>
+            <p>
+              Escreva a consulta em linguagem natural e escolha <strong>Pesquisar</strong>. A busca roda ao mesmo tempo no acervo
+              e na memória curada, sempre limitada aos escopos que você lê.
+            </p>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead><tr><th scope="col">Opção</th><th scope="col">Efeito</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Opção">Escopo</td><td data-label="Efeito">Todos os escopos que você lê, ou só um.</td></tr>
+                  <tr><td data-label="Opção">Modo lexical (BM25)</td><td data-label="Efeito">Casa as palavras da consulta. Melhor para nomes, códigos e termos exatos.</td></tr>
+                  <tr><td data-label="Opção">Modo híbrido (RRF)</td><td data-label="Efeito">Combina o lexical com a busca por significado.</td></tr>
+                  <tr><td data-label="Opção">Modo semântico</td><td data-label="Efeito">Procura por significado, mesmo com outras palavras.</td></tr>
+                  <tr><td data-label="Opção">Frescor</td><td data-label="Efeito">“Só atualizados” descarta trechos de artefatos desatualizados.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3 id="ler-resultados">Como ler um resultado</h3>
+            <p>
+              Cada trecho traz o escopo, o frescor, a <strong>relevância</strong> (pontuação da busca) e a
+              <strong>confiança</strong> da fonte, seguidos do texto e da citação exata, que identifica o artefato, a revisão e a
+              posição do trecho. <strong>Abrir trecho</strong> mostra o contexto completo.
+            </p>
+            <p>
+              Quando nada passa do limite de confiança, o Studio <strong>se abstém</strong> em vez de inventar: aparece “Sem
+              evidência suficiente para responder” com o motivo. Tente outras palavras, o modo híbrido ou outro escopo.
+            </p>
+            <h3 id="propor-fato">Propor um fato</h3>
+            <p>
+              Em escopos onde você escreve, <strong>Propor como fato</strong> envia o trecho como candidato à memória curada. Ele
+              fica em Memória curada com o estado “Aguarda o dono” até ser aprovado ou rejeitado.
+            </p>
+          </section>
+
+          <section id="dossies" class="doc-section">
+            <h2>Dossiês e matrizes</h2>
+            <p>
+              <strong>Dossiês</strong> são sínteses sobre um tema, entidade, tecnologia, arquitetura ou projeto. Cada afirmação
+              cita trechos do acervo, e o cartão mostra o estado: Atual, Desatualizado (com o motivo, por exemplo uma fonte que
+              mudou), Recompilando ou Arquivado.
+            </p>
+            <p>
+              <strong>Matrizes comparativas</strong> comparam opções lado a lado por critério, com evidência em cada célula.
+            </p>
+            <p>
+              Os dois são compilados por agentes de IA pelas ferramentas MCP <code>kb_dossier</code> e <code>kb_compare</code>; a
+              interface mostra o que existe nos seus escopos.
+            </p>
+          </section>
+
+          <section id="memoria" class="doc-section">
+            <h2>Memória curada</h2>
+            <p>Memória curada é o que os agentes recebem como contexto confiável. Só entra o que o dono aprova.</p>
+            <ol class="steps">
+              <li>Alguém propõe um fato a partir de um trecho, na Pesquisa ou por um agente com <code>kb_promote_candidate</code>.</li>
+              <li>O fato aparece em <strong>Fatos candidatos</strong>, citando o trecho de origem.</li>
+              <li>O dono escolhe <strong>Aprovar e promover</strong> ou <strong>Rejeitar</strong>. Membros e agentes veem o estado, mas não decidem.</li>
+              <li>Aprovado, o fato entra no relembra e passa a aparecer em <strong>O que os agentes recebem ao acordar</strong>, a prévia do bloco <em>wake</em> que um agente lê no início da sessão.</li>
+            </ol>
+          </section>
+
+          <section id="governanca" class="doc-section">
+            <h2>Governança</h2>
+            <h3 id="politicas">Políticas por escopo</h3>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead><tr><th scope="col">Política</th><th scope="col">O que controla</th><th scope="col">Padrão</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Política">Busca externa</td><td data-label="O que controla">Se o servidor pode buscar URLs para este escopo.</td><td data-label="Padrão">Permitida; bloqueada em <code>client/*</code></td></tr>
+                  <tr><td data-label="Política">APIs externas</td><td data-label="O que controla">Se o escopo pode usar serviços de terceiros.</td><td data-label="Padrão">Desligadas</td></tr>
+                  <tr><td data-label="Política">Clean-room</td><td data-label="O que controla"><code>strict_mit</code> só devolve conteúdo com licença permissiva conhecida; <code>standard</code> devolve tudo com a licença marcada.</td><td data-label="Padrão"><code>standard</code>; <code>strict_mit</code> em <code>client/*</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              O dono alterna o clean-room pelo botão da linha. Membros veem as políticas dos escopos que leem, mas não as alteram.
+              A licença de cada revisão é gravada na captura e não muda depois; uma licença que o Studio não reconhece vira
+              <code>unknown</code>.
+            </p>
+            <h3 id="auditoria">Auditoria recente</h3>
+            <p>
+              Lista as últimas leituras: ação, escopo, quem fez, quantos resultados e detalhe. O dono vê todas; um membro vê só as
+              próprias. Eventos de segurança, como tentativas recusadas, ficam numa trilha separada que só o dono consulta pela
+              API.
+            </p>
+          </section>
+
+          <section id="avaliacao" class="doc-section">
+            <h2>Avaliação e reuso</h2>
+            <p>
+              <strong>Suíte de avaliação</strong> (só o dono): <strong>Executar avaliação</strong> roda 40 perguntas em 13
+              categorias contra o acervo e compara o Hub com uma busca simples por texto (grep). O resultado mostra acerto do
+              Hub, acerto do grep, precisão de citação, F1 de abstenção, injeções executadas, vazamentos clean-room e o p-valor
+              do teste de McNemar. Injeções e vazamentos devem ficar em zero.
+            </p>
+            <p>
+              <strong>Reuso do acervo</strong>: por escopo e tipo, quantos artefatos existem, quantos já apareceram em alguma
+              resposta e a taxa de reuso. Taxas baixas apontam material que ninguém usa.
+            </p>
+          </section>
+
+          <section id="apagar" class="doc-section">
+            <h2>Apagar de forma verificável</h2>
+            <p>Só o dono apaga, e o apagamento não tem volta.</p>
+            <ol class="steps">
+              <li>Em Captura, escolha <strong>Apagar</strong> na linha do artefato.</li>
+              <li>A janela mostra o que será removido (itens, trechos e envelopes cifrados) e um código de confirmação.</li>
+              <li>Digite o código exatamente como aparece e escolha <strong>Apagar definitivamente</strong>.</li>
+            </ol>
+            <p>
+              O Studio percorre quatro estados: remove e compacta o banco (<code>VACUUM</code>), redige o que estava na memória
+              curada, destrói o conteúdo no cofre e trunca o registro de escrita (WAL). O recibo final mostra o estado alcançado.
+              Se o processo for interrompido, ele retoma de onde parou.
+            </p>
+          </section>
+
+          <section id="papeis" class="doc-section">
+            <h2>Papéis e permissões</h2>
+            <p>A interface mostra só o que cada pessoa pode fazer. O servidor confere de novo em toda requisição.</p>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead>
+                  <tr><th scope="col">Ação</th><th scope="col">Dono</th><th scope="col">Membro com escrita</th><th scope="col">Membro com leitura</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td data-label="Ação">Pesquisar, abrir trechos, ler dossiês e matrizes</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Sim</td><td data-label="Membro com leitura">Sim</td></tr>
+                  <tr><td data-label="Ação">Capturar, revalidar, propor fato</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Sim</td><td data-label="Membro com leitura">Não</td></tr>
+                  <tr><td data-label="Ação">Aprovar ou rejeitar fatos</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
+                  <tr><td data-label="Ação">Mudar políticas, apagar, rodar a avaliação</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
+                  <tr><td data-label="Ação">Ver a auditoria</td><td data-label="Dono">Toda</td><td data-label="Membro com escrita">Só as próprias leituras</td><td data-label="Membro com leitura">Só as próprias leituras</td></tr>
+                  <tr><td data-label="Ação">Administrar pessoas, times e tokens</td><td data-label="Dono">Pela CLI</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              O acesso vale por escopo exato. Ter <code>empresa/geral</code> não dá acesso a <code>empresa/geral/rh</code>, e não
+              existem curingas.
+            </p>
+          </section>
+
+          <section id="mcp" class="doc-section">
+            <h2>Conectar agentes (MCP)</h2>
+            <p>
+              Claude, ChatGPT, Codex e outros clientes MCP usam o mesmo acervo pelas ferramentas <code>kb_ingest</code>,
+              <code>kb_status</code>, <code>kb_search</code>, <code>kb_brief</code>, <code>kb_zoom</code>,
+              <code>kb_compare</code>, <code>kb_dossier</code>, <code>kb_refresh</code> e <code>kb_promote_candidate</code>, e
+              pelas ferramentas de memória <code>wake</code>, <code>find</code>, <code>brief</code>, <code>note</code> e
+              <code>retract</code>.
+            </p>
+            <h3 id="mcp-local">Na máquina do dono</h3>
+            <p>Gere a configuração pronta para colar no cliente:</p>
+            <pre><code>relembra-studio mcp-config --port 4318</code></pre>
+            <p>
+              Ela traz duas opções: <code>relembra-studio mcp</code> por stdio, que o cliente inicia sozinho, e o endereço HTTP
+              <code>http://127.0.0.1:4318/mcp</code>, que exige o token de agente mostrado quando o <code>serve</code> sobe. O
+              agente local só enxerga <code>research/global</code>, a menos que você passe outros escopos.
+            </p>
+            <h3 id="mcp-membro">Como membro</h3>
+            <p>Use o endereço da empresa e o seu token:</p>
+            <pre><code>{
+  "mcpServers": {
+    "cerebro-da-empresa": {
+      "type": "http",
+      "url": "https://brain.empresa.com/mcp",
+      "headers": { "Authorization": "Bearer rsm_…" }
+    }
+  }
+}</code></pre>
+            <p>
+              Um token do tipo <code>agent</code> é o indicado para clientes MCP; o do tipo <code>human</code>, para a interface
+              web. Os dois enxergam exatamente os mesmos escopos.
+            </p>
+          </section>
+
+          <section id="empresa" class="doc-section">
+            <h2>Modo Empresa (para quem administra)</h2>
+            <p>
+              Um único Studio atende a empresa inteira: cada pessoa entra com o próprio token e vê só os escopos concedidos a ela
+              ou aos times dela. Quem administra é o dono, pela linha de comando, na máquina do Studio.
+            </p>
+            <ol class="steps">
+              <li>
+                <p>Cadastre pessoas e times a partir de uma planilha CSV com as colunas <code>email,name,teams</code> (times separados por <code>;</code>):</p>
+                <pre><code>relembra-studio org member import --csv pessoas.csv</code></pre>
+                <p>Reimportar a mesma planilha é seguro: atualiza nomes, cria times novos e nunca tira ninguém de um time.</p>
+              </li>
+              <li>
+                <p>Conceda acesso por escopo exato:</p>
+                <pre><code>relembra-studio org grant --team todos --scope empresa/geral --access read
+relembra-studio org grant --team unidade-poa --scope empresa/unidade-poa --access write</code></pre>
+              </li>
+              <li>
+                <p>Coloque conteúdo como dono:</p>
+                <pre><code>relembra-studio add --scope empresa/geral --file playbook.md --why "Playbook oficial de onboarding"</code></pre>
+              </li>
+              <li>
+                <p>Emita um token por pessoa. Ele aparece uma única vez:</p>
+                <pre><code>relembra-studio org token issue --member ana@empresa.com --kind human --label navegador</code></pre>
+                <p>Padrão: expira em 90 dias corridos ou 30 dias sem uso. Ajuste com <code>--ttl-days</code> e <code>--idle-days</code> (máximo 365).</p>
+              </li>
+            </ol>
+            <h3 id="conferir-desligar">Conferir e desligar</h3>
+            <pre><code>relembra-studio org access --member ana@empresa.com    # o que a Ana enxerga
+relembra-studio org access --scope empresa/unidade-sp  # quem enxerga este escopo
+relembra-studio org events                             # quem mudou o quê
+relembra-studio org member disable ana@empresa.com     # desligamento</code></pre>
+            <p>
+              O desligamento vale na chamada seguinte, mesmo com o servidor no ar: todos os tokens da pessoa são revogados, a
+              interface dela desconecta e os streams abertos são encerrados. <code>org member enable</code> restaura o cadastro,
+              mas não os tokens; emita um novo.
+            </p>
+            <div class="note">
+              <p class="note-title">Escopo novo</p>
+              <p>
+                O dono passa a ser dono de todo escopo que aparece numa concessão, mas a lista é lida quando o <code>serve</code>
+                sobe. Depois de conceder um escopo inédito, reinicie o <code>serve</code>.
+              </p>
+            </div>
+          </section>
+
+          <section id="origem-publica" class="doc-section">
+            <h2>Acesso remoto (origem pública)</h2>
+            <p>
+              O servidor continua preso a <code>127.0.0.1</code>. Para alcançar pessoas fora da máquina, coloque um proxy reverso
+              com TLS na frente (Caddy, Tailscale Serve, <code>cloudflared</code>) e informe a origem pública exata. Para liberar
+              também a interface web e este manual para membros, acrescente <code>--public-ui</code>:
+            </p>
+            <pre><code>relembra-studio serve --port 4318 --public-origin https://brain.empresa.com --public-ui</code></pre>
+            <ul>
+              <li>Pelo endereço público só entram tokens de membro. Tokens de dono e do agente local recebem <code>403</code>, e o código de entrada do <code>--open</code> não funciona.</li>
+              <li>Sem <code>--public-ui</code>, o endereço público serve só a API e o <code>/mcp</code>; a interface responde <code>404</code>.</li>
+              <li>O navegador só passa se a origem for exatamente a configurada.</li>
+            </ul>
+            <h3 id="checar-proxy">Confira o proxy antes de divulgar</h3>
+            <pre><code>curl -s "https://brain.empresa.com/auth/launch?code=teste"</code></pre>
+            <p>
+              A resposta certa é <code>{"error":"not_found"}</code>. Se vier <code>launch_code_invalid_or_expired</code>, o
+              proxy está trocando o <code>Host</code> pelo endereço local e entregaria o acesso de dono a quem tivesse o token:
+              corrija antes de seguir. Um <code>403</code> com <code>forwarded_request_on_loopback_host</code> indica o mesmo
+              problema, já barrado pelo servidor. O proxy precisa repassar o <code>Host</code> público sem mudança, a porta local
+              não pode ser alcançável por outro caminho, e limite de taxa fica por conta dele.
+            </p>
+            <p>
+              Um token de dono apresentado pelo endereço público fica registrado como
+              <code>local_credential_on_public_origin</code> na trilha de segurança. Trate como token vazado e troque-o.
+            </p>
+          </section>
+
+          <section id="atalhos" class="doc-section">
+            <h2>Atalhos e acessibilidade</h2>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead><tr><th scope="col">Tecla</th><th scope="col">Ação</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Tecla"><kbd>/</kbd></td><td data-label="Ação">Abre a Pesquisa com o cursor na consulta.</td></tr>
+                  <tr><td data-label="Tecla"><kbd>↑</kbd> <kbd>↓</kbd></td><td data-label="Ação">Na barra lateral, passa de uma área para outra.</td></tr>
+                  <tr><td data-label="Tecla"><kbd>Home</kbd> <kbd>End</kbd></td><td data-label="Ação">Vai para a primeira ou a última área.</td></tr>
+                  <tr><td data-label="Tecla"><kbd>Esc</kbd></td><td data-label="Ação">Fecha a janela de evidência ou de apagamento.</td></tr>
+                  <tr><td data-label="Tecla"><kbd>Tab</kbd></td><td data-label="Ação">O primeiro Tab oferece “Ir para o conteúdo principal”.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              Mensagens de resultado e erro são anunciadas por leitores de tela. Todos os controles funcionam pelo teclado, com
+              foco visível, e a tela se adapta a celulares a partir de 375 px de largura e ao tema escuro.
+            </p>
+          </section>
+
+          <section id="problemas" class="doc-section">
+            <h2>Problemas comuns</h2>
+            <dl class="def-list faq">
+              <div>
+                <dt>“Token recusado” ao entrar</dt>
+                <dd>O token foi copiado pela metade, expirou, foi revogado ou a pessoa foi desligada. Peça um novo a quem administra.</dd>
+              </div>
+              <div>
+                <dt>O token do dono não funciona no endereço da empresa</dt>
+                <dd>É proposital: pelo endereço público só entram tokens de membro. Use o token do dono em <code>http://127.0.0.1:4318</code>, na própria máquina.</dd>
+              </div>
+              <div>
+                <dt>O endereço da empresa responde 404</dt>
+                <dd>A interface web não foi liberada. O dono precisa subir o <code>serve</code> com <code>--public-ui</code>. A API e o MCP continuam funcionando.</dd>
+              </div>
+              <div>
+                <dt>“Captura recusada”</dt>
+                <dd>Confira se o escopo aceita escrita para você, se o motivo tem 12 caracteres ou mais e se a URL é pública. Em escopos com busca externa bloqueada, envie o texto em vez da URL.</dd>
+              </div>
+              <div>
+                <dt>“Sem atualização ao vivo” no topo</dt>
+                <dd>A conexão de eventos caiu. Os dados continuam corretos; use o botão de atualizar da área ou recarregue a página.</dd>
+              </div>
+              <div>
+                <dt>“Parte dos dados não carregou”</dt>
+                <dd>Uma das listas falhou e as outras carregaram. A mensagem diz qual erro aconteceu; tente atualizar.</dd>
+              </div>
+              <div>
+                <dt>Um escopo concedido não aparece para o dono</dt>
+                <dd>Reinicie o <code>serve</code> depois de conceder um escopo novo.</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section id="cli" class="doc-section">
+            <h2>Linha de comando</h2>
+            <p>Referência rápida. <code>relembra-studio --help</code> mostra a lista completa.</p>
+            <div class="table-wrap doc-table">
+              <table class="data-table">
+                <thead><tr><th scope="col">Comando</th><th scope="col">Para quê</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Comando"><code>init</code></td><td data-label="Para quê">Cria o banco SQLite e o cofre.</td></tr>
+                  <tr><td data-label="Comando"><code>serve [--port 4318] [--open] [--token t] [--public-origin url [--public-ui]]</code></td><td data-label="Para quê">Sobe o servidor HTTP, MCP e a interface.</td></tr>
+                  <tr><td data-label="Comando"><code>mcp [--scope s]</code></td><td data-label="Para quê">Transporte MCP por stdio.</td></tr>
+                  <tr><td data-label="Comando"><code>add --url u | --text t | --file f --why "…"</code></td><td data-label="Para quê">Captura pela linha de comando.</td></tr>
+                  <tr><td data-label="Comando"><code>search &lt;consulta&gt; [--scope s] [--limit 10]</code></td><td data-label="Para quê">Busca com citações.</td></tr>
+                  <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
+                  <tr><td data-label="Comando"><code>refresh &lt;artifactId&gt;</code></td><td data-label="Para quê">Revalida um artefato na origem.</td></tr>
+                  <tr><td data-label="Comando"><code>purge &lt;artifactId&gt; [--confirm CÓDIGO]</code></td><td data-label="Para quê">Planeja ou executa o apagamento verificável.</td></tr>
+                  <tr><td data-label="Comando"><code>eval [--json]</code></td><td data-label="Para quê">Roda a suíte de avaliação.</td></tr>
+                  <tr><td data-label="Comando"><code>doctor</code></td><td data-label="Para quê">Confere a integridade do banco.</td></tr>
+                  <tr><td data-label="Comando"><code>mcp-config [--port 4318]</code></td><td data-label="Para quê">Imprime a configuração para clientes MCP.</td></tr>
+                  <tr><td data-label="Comando"><code>org …</code></td><td data-label="Para quê">Pessoas, times, concessões e tokens do Modo Empresa.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="glossario" class="doc-section">
+            <h2>Glossário</h2>
+            <dl class="def-list">
+              <div><dt>Artefato</dt><dd>Uma referência capturada: página, nota, vídeo, repositório ou documento.</dd></div>
+              <div><dt>Trecho</dt><dd>Pedaço citável de um artefato, com posição e revisão fixas.</dd></div>
+              <div><dt>Escopo</dt><dd>Espaço de conhecimento com acesso próprio, como <code>empresa/geral</code> ou <code>research/global</code>.</dd></div>
+              <div><dt>Frescor</dt><dd>Se o artefato ainda corresponde à origem.</dd></div>
+              <div><dt>Clean-room</dt><dd>Regra de licença que decide o que pode ser devolvido numa resposta.</dd></div>
+              <div><dt>Abstenção</dt><dd>Quando o Studio diz que não tem evidência suficiente em vez de responder.</dd></div>
+              <div><dt>Fato candidato</dt><dd>Trecho proposto para virar memória curada, aguardando o dono.</dd></div>
+              <div><dt>Wake</dt><dd>Bloco de memória curada que um agente lê ao começar uma sessão.</dd></div>
+              <div><dt>Token</dt><dd>Credencial pessoal de acesso. Tokens de membro começam com <code>rsm_</code>.</dd></div>
+              <div><dt>Origem pública</dt><dd>Endereço HTTPS da empresa, atendido por um proxy na frente do Studio.</dd></div>
+            </dl>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script type="module" src="/manual.js"></script>
+  </body>
+</html>

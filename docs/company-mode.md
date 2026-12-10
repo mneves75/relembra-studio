@@ -85,8 +85,17 @@ relembra-studio serve --port 4318 --public-origin https://brain.empresa.com
 Requisições que chegam com esse `Host`:
 
 - aceitam somente tokens de membros; tokens de dono e de agente local recebem `403`;
-- não resgatam códigos de `GET /auth/launch` nem recebem a interface web do dono (`404`); ficam disponíveis a API e o `/mcp`;
+- não resgatam códigos de `GET /auth/launch` (`404`); ficam disponíveis a API e o `/mcp`;
+- não recebem a interface web nem o manual (`404`), a menos que o `serve` suba com `--public-ui`;
 - só passam com `Origin` igual à origem pública, quando o navegador envia `Origin`.
+
+### Interface web para membros com `--public-ui`
+
+```sh
+relembra-studio serve --port 4318 --public-origin https://brain.empresa.com --public-ui
+```
+
+A flag é opcional, fica desligada por padrão e exige `--public-origin`. Com ela, a origem pública também entrega os arquivos estáticos da interface (`/`, `/app.js`, `/styles.css`, `/manual.html` e a fonte), sempre com a mesma CSP estrita. Nada muda na autorização: a página só funciona com um token de membro, tokens de dono e de agente local continuam recebendo `403` nesse `Host`, e `/auth/launch` continua `404`. A interface lê `GET /api/me` e mostra a cada pessoa só o que ela pode fazer: quem só lê não vê o formulário de captura, quem escreve captura e propõe fatos, e as ações de dono (aprovar fatos, mudar política, apagar, avaliação) ficam ocultas e continuam negadas pelo servidor.
 
 Nos `Host` de loopback nada muda. A origem tem de ser `https`, com nome DNS completo, sem caminho, credenciais, curinga, IP literal ou host de loopback; qualquer outra coisa impede o servidor de subir.
 
@@ -95,10 +104,11 @@ Três condições ficam por conta de quem opera o proxy: ele precisa repassar o 
 Confira o proxy antes de divulgar o endereço:
 
 ```sh
-curl -i https://brain.empresa.com/   # esperado: 404 em JSON
+curl -s "https://brain.empresa.com/auth/launch?code=teste"
+# esperado: {"error":"not_found"}
 ```
 
-Se vier a página HTML do Studio, o proxy está trocando o `Host` pelo endereço local e expondo a interface do dono: corrija antes de seguir. Como segunda barreira, com `--public-origin` ligado o servidor recusa (`403 forwarded_request_on_loopback_host`) toda requisição com `Host` de loopback que traga cabeçalhos de encaminhamento (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Um proxy que troca o `Host` e não envia nenhum desses cabeçalhos não é detectado, por isso o teste acima continua obrigatório.
+Essa rota responde `404` em qualquer origem pública, com ou sem `--public-ui`. Se vier `{"error":"launch_code_invalid_or_expired"}`, o proxy está trocando o `Host` pelo endereço local e o servidor está tratando o tráfego externo como se viesse da própria máquina: corrija antes de seguir. Como segunda barreira, com `--public-origin` ligado o servidor recusa (`403 forwarded_request_on_loopback_host`) toda requisição com `Host` de loopback que traga cabeçalhos de encaminhamento (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Um proxy que troca o `Host` e não envia nenhum desses cabeçalhos não é detectado, por isso o teste acima continua obrigatório.
 
 As recusas ficam na trilha de eventos de segurança, visível só para o dono em `GET /api/audit`. Como qualquer pessoa na internet pode provocar uma recusa, a trilha grava no máximo 10 linhas por tipo de evento por minuto e descarta o excedente sem contá-lo. A recusa do `Host` reescrito aparece como `host_origin_denied` com detalhe `forwarded_request_on_loopback_host`. Um token do dono ou do agente local apresentado pelo proxy aparece como `local_credential_on_public_origin`: trate como token vazado e troque-o. Esse evento tem limite próprio e não é apagado junto com as recusas anônimas, então uma enxurrada delas não o esconde.
 
@@ -128,7 +138,6 @@ env -u NODE_OPTIONS RELEMBRA_STUDIO_SCALE_MEMBERS=3000 \
 - Curingas de escopo.
 - Escolha de escopo em `kb_dossier get` e `kb_compare get`. O slug é único por escopo; quando o mesmo slug existe em mais de um escopo que a pessoa lê, vem o do primeiro escopo em ordem alfabética. A resposta traz o campo `scope`: confira-o.
 - Alta disponibilidade e hospedagem multi-inquilino. Uma instância é um processo sobre um arquivo SQLite em uma máquina.
-- Interface web para membros. A interface atual é a do dono: com um token de membro ela se desconecta, porque carrega painéis exclusivos do dono (`/api/eval/runs` responde `403`). O caminho validado para membros é MCP e a API HTTP.
 
 O `serve` sempre liga o diretório. Na primeira vez que sobe depois da atualização, ele cria as sete tabelas `org_*`, vazias, no banco que abrir, inclusive em `~/.relembra/relembra.db` quando usado com `--use-relembra`. As tabelas e memórias já existentes ficam intocadas; já bancos que tinham a tabela `org_token` anterior à `v0.3.1` recebem a migração aditiva das colunas `expires_at`, `idle_ttl_ms` e `last_used_at` (preenchidas com `90d` / `30d` a partir de `created_at`, então tokens emitidos há mais de 30 dias expiram por ociosidade e precisam ser reemitidos).
 

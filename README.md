@@ -35,7 +35,7 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 ## Principais comandos CLI
 
 - `relembra-studio init [--db path | --use-relembra] [--vault dir]` — inicializa schema v3.1 e cofre privado (`0700`).
-- `relembra-studio serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok] [--agent-token tok]` — sobe UI Web + SSE + Streamable HTTP `/mcp` estritamente em `127.0.0.1` com separação entre `ownerToken` e `mcpAgentToken` e códigos one-shot em `GET /auth/launch`.
+- `relembra-studio serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok] [--agent-token tok]` — sobe UI Web + SSE + Streamable HTTP `/mcp` estritamente em `127.0.0.1` com separação entre `ownerToken` e `mcpAgentToken` e códigos one-shot em `GET /auth/launch`. O manual do usuário fica em `/manual.html`, com link na própria interface.
 - `relembra-studio mcp [--scope research/global] [--use-relembra | --owner]` — transporte MCP `2026-07-28` em `stdio` (14 ferramentas: `wake`, `find`, `brief`, `note`, `retract` + `kb_ingest`, `kb_status`, `kb_search`, `kb_brief`, `kb_zoom`, `kb_compare`, `kb_dossier`, `kb_refresh`, `kb_promote_candidate`).
 - `relembra-studio add [--url u | --text t | --file f] --why "<motivo >= 12 chars>"` — captura manual local.
 - `relembra-studio refresh <artifactId>` — verifica upstream por `ETag` ou `git ls-remote` via proxy anti-SSRF.
@@ -59,9 +59,9 @@ relembra-studio serve --port 4318 --public-origin https://brain.empresa.com
 
 - Membros não são donos de escopo algum: políticas, purga, promoção para a Camada 3 e `eval` continuam exclusivos do dono, e a auditoria mostra a cada membro só as próprias leituras.
 - O token de membro é resolvido no banco a cada requisição. Desligar uma pessoa ou revogar uma concessão vale na chamada seguinte, encerra ou estreita os streams abertos e anula tíquetes pendentes, inclusive quando a CLI roda em outro processo.
-- `--public-origin` atende membros atrás de um proxy TLS sem tirar o servidor de `127.0.0.1`; tokens de dono e de agente local, os códigos de `/auth/launch` e a interface web só funcionam em loopback.
+- `--public-origin` atende membros atrás de um proxy TLS sem tirar o servidor de `127.0.0.1`; tokens de dono e de agente local e os códigos de `/auth/launch` só funcionam em loopback. A interface web e o manual também ficam só em loopback, a menos que o `serve` suba com `--public-ui` (opcional, exige `--public-origin`): aí membros usam a mesma interface, que se adapta ao papel de cada um.
 - Verificado com 3.000 pessoas em 60 unidades por HTTP real: 0 vazamentos entre unidades em 3.000 buscas e 300 buscas MCP, e 300 desligamentos negados na chamada seguinte ([`docs/evidence/company-scale-3000.json`](./docs/evidence/company-scale-3000.json)).
-- Fora desta versão: SSO/OIDC/SCIM, conectores que espelham permissões de Drive/Slack/Notion, administração delegada, alta disponibilidade e interface web para membros (a interface atual é a do dono; membros usam MCP ou a API HTTP).
+- Fora desta versão: SSO/OIDC/SCIM, conectores que espelham permissões de Drive/Slack/Notion, administração delegada e alta disponibilidade.
 
 ## Modelo de segurança e backup
 

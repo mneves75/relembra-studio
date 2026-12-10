@@ -1,0 +1,289 @@
+import { describe, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { openStudioDatabase } from "../src/db/database.js";
+import { StudioHub } from "../src/db/hub.js";
+import { OrgDirectory } from "../src/org/directory.js";
+import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
+import { type StudioHttpServerHandle, startStudioHttpServer } from "../src/server/http.js";
+import type { StudioPrincipal } from "../src/types.js";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const uiDir = join(root, "src", "ui");
+const PUBLIC_HOST = "brain.empresa.test";
+const PUBLIC_ORIGIN = `https://${PUBLIC_HOST}`;
+
+/** Every file the console and the manual load, with the type the server must send. */
+const UI_ASSETS: ReadonlyArray<readonly [string, string]> = [
+  ["/", "text/html"],
+  ["/index.html", "text/html"],
+  ["/app.js", "application/javascript"],
+  ["/styles.css", "text/css"],
+  ["/theme-init.js", "application/javascript"],
+  ["/manual.html", "text/html"],
+  ["/manual.css", "text/css"],
+  ["/manual.js", "application/javascript"],
+  ["/fonts/inter-tight.woff2", "font/woff2"],
+];
+
+function ownerPrincipal(): StudioPrincipal {
+  const scopes = ["research/global", "empresa/geral"];
+  return {
+    id: "dona",
+    readable: [...scopes],
+    writable: [...scopes],
+    promotable: [...scopes],
+    owned: [...scopes],
+    pinnable: [...scopes],
+    trustCeiling: "owner",
+    cleanRoomMode: "standard",
+    actorKind: "human",
+    provenance: { agent: "cli", harness: "test", model: "local", host: "localhost" },
+  };
+}
+
+interface Fixture {
+  readonly srv: StudioHttpServerHandle;
+  readonly ownerToken: string;
+  readonly memberToken: string;
+}
+
+async function withServer(
+  options: { readonly publicOrigin?: string; readonly publicUi?: boolean },
+  fn: (fx: Fixture) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "rst-ui-"));
+  const db = openStudioDatabase({ dbPath: join(dir, "studio.db"), vaultDir: join(dir, "vault") });
+  try {
+    const hub = new StudioHub({ studioDb: db });
+    const ownerToken = generateCsprngToken();
+    const tokenStore = new TokenPolicyStore();
+    tokenStore.register(ownerToken, ownerPrincipal());
+    const org = new OrgDirectory(db.db, { actor: "test-owner" });
+    const ana = org.addMember({ email: "ana@empresa.test", displayName: "Ana Souza" });
+    org.grant({ member: ana.id, scope: "empresa/geral", access: "read" });
+    const memberToken = org.issueToken(ana.id, { label: "web", kind: "human" }).token;
+    const srv = await startStudioHttpServer({
+      hub,
+      tokenStore,
+      host: "127.0.0.1",
+      port: 0,
+      orgDirectory: org,
+      ...options,
+    });
+    try {
+      await fn({ srv, ownerToken, memberToken });
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function rawGet(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; type: string; csp: string; body: string }> {
+  return new Promise((resolveReq, reject) => {
+    const req = httpRequest(
+      { hostname: "127.0.0.1", port, path, method: "GET", headers },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(c as Buffer));
+        res.on("end", () =>
+          resolveReq({
+            status: res.statusCode ?? 0,
+            type: String(res.headers["content-type"] ?? ""),
+            csp: String(res.headers["content-security-policy"] ?? ""),
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+describe("console and manual assets", () => {
+  test("loopback serves every console and manual asset with its type and the strict CSP", async () => {
+    await withServer({}, async ({ srv }) => {
+      for (const [path, type] of UI_ASSETS) {
+        const res = await rawGet(srv.port, path, { Host: `127.0.0.1:${srv.port}` });
+        expect({ path, status: res.status }).toEqual({ path, status: 200 });
+        expect(res.type).toContain(type);
+        expect(res.csp).toContain("script-src 'self'");
+        expect(res.csp).toContain("style-src 'self'");
+      }
+      const missing = await rawGet(srv.port, "/fonts/other.woff2", {
+        Host: `127.0.0.1:${srv.port}`,
+      });
+      // Paths outside the whitelist are never served as files; they fall through to API auth.
+      expect(missing.status).toBe(401);
+      expect(missing.type).toContain("application/json");
+    });
+  });
+
+  test("the public origin hides the console and manual unless the UI is opted in", async () => {
+    await withServer({ publicOrigin: PUBLIC_ORIGIN }, async ({ srv }) => {
+      for (const [path] of UI_ASSETS) {
+        const res = await rawGet(srv.port, path, { Host: PUBLIC_HOST });
+        expect({ path, status: res.status }).toEqual({ path, status: 404 });
+      }
+    });
+  });
+
+  test("public UI opt-in serves the console to members while owner access and launch stay loopback-only", async () => {
+    await withServer(
+      { publicOrigin: PUBLIC_ORIGIN, publicUi: true },
+      async ({ srv, ownerToken, memberToken }) => {
+        for (const [path, type] of UI_ASSETS) {
+          const res = await rawGet(srv.port, path, { Host: PUBLIC_HOST });
+          expect({ path, status: res.status }).toEqual({ path, status: 200 });
+          expect(res.type).toContain(type);
+          expect(res.csp).toContain("default-src 'self'");
+          expect(res.csp).toContain("frame-ancestors 'none'");
+        }
+        // The documented proxy check: the public host answers not_found, a rewritten Host would not.
+        const viaProxy = await rawGet(srv.port, "/auth/launch?code=teste", { Host: PUBLIC_HOST });
+        expect(JSON.parse(viaProxy.body).error).toBe("not_found");
+        const viaLoopback = await rawGet(srv.port, "/auth/launch?code=teste", {
+          Host: `127.0.0.1:${srv.port}`,
+        });
+        expect(JSON.parse(viaLoopback.body).error).toBe("launch_code_invalid_or_expired");
+        const launchCode = srv.issueLaunchCode(ownerToken);
+        expect(
+          (await rawGet(srv.port, `/auth/launch?code=${launchCode}`, { Host: PUBLIC_HOST })).status,
+        ).toBe(404);
+        const ownerViaProxy = await rawGet(srv.port, "/api/me", {
+          Host: PUBLIC_HOST,
+          Origin: PUBLIC_ORIGIN,
+          Authorization: `Bearer ${ownerToken}`,
+        });
+        expect(ownerViaProxy.status).toBe(403);
+        const memberViaProxy = await rawGet(srv.port, "/api/me", {
+          Host: PUBLIC_HOST,
+          Origin: PUBLIC_ORIGIN,
+          Authorization: `Bearer ${memberToken}`,
+        });
+        expect(memberViaProxy.status).toBe(200);
+        const me = JSON.parse(memberViaProxy.body) as {
+          owned: string[];
+          readable: string[];
+          displayName: string | null;
+        };
+        expect(me.displayName).toBe("Ana Souza");
+        expect(me.owned).toEqual([]);
+        expect(me.readable).toEqual(["empresa/geral"]);
+        // A forged origin on the public host is still refused before any asset is served.
+        const forged = await rawGet(srv.port, "/", {
+          Host: PUBLIC_HOST,
+          Origin: "https://evil.example",
+        });
+        expect(forged.status).toBe(403);
+        // The owner, on loopback, has no member display name.
+        const ownerMe = await rawGet(srv.port, "/api/me", {
+          Host: `127.0.0.1:${srv.port}`,
+          Authorization: `Bearer ${ownerToken}`,
+        });
+        expect(JSON.parse(ownerMe.body).displayName).toBeNull();
+      },
+    );
+  });
+
+  test("public UI without a public origin is refused at startup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-ui-"));
+    const db = openStudioDatabase({ dbPath: join(dir, "studio.db"), vaultDir: join(dir, "vault") });
+    try {
+      const hub = new StudioHub({ studioDb: db });
+      await expect(
+        startStudioHttpServer({
+          hub,
+          tokenStore: new TokenPolicyStore(),
+          host: "127.0.0.1",
+          port: 0,
+          publicUi: true,
+        }),
+      ).rejects.toThrow(/publicUi requires publicOrigin/);
+    } finally {
+      await db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the serve command refuses --public-ui without --public-origin", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-ui-cli-"));
+    try {
+      const result = await new Promise<{ code: number | null; stderr: string }>((done) => {
+        execFile(
+          process.execPath,
+          [
+            join(root, "src", "cli", "main.ts"),
+            "serve",
+            "--public-ui",
+            "--port",
+            "0",
+            "--db",
+            join(dir, "studio.db"),
+            "--vault",
+            join(dir, "vault"),
+          ],
+          { timeout: 30_000 },
+          (err, _stdout, stderr) => done({ code: err ? (err.code as number) : 0, stderr }),
+        );
+      });
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("--public-ui requires --public-origin");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe("console markup contract", () => {
+  const indexHtml = readFileSync(join(uiDir, "index.html"), "utf8");
+  const appJs = readFileSync(join(uiDir, "app.js"), "utf8");
+  const manualHtml = readFileSync(join(uiDir, "manual.html"), "utf8");
+  const servedPaths = new Set(UI_ASSETS.map(([path]) => path));
+
+  test("every element app.js looks up by id exists exactly once in index.html", () => {
+    const ids = [...appJs.matchAll(/getElementById\("([^"]+)"\)/g)].map((m) => m[1] as string);
+    expect(ids.length).toBeGreaterThan(30);
+    for (const id of new Set(ids)) {
+      const count = indexHtml.split(`id="${id}"`).length - 1;
+      expect({ id, count }).toEqual({ id, count: 1 });
+    }
+  });
+
+  test("pages load only assets the server whitelists and carry no inline script or style", () => {
+    for (const html of [indexHtml, manualHtml]) {
+      const refs = [...html.matchAll(/(?:src|href)="(\/[^"#?]*)"/g)].map((m) => m[1] as string);
+      expect(refs.length).toBeGreaterThan(2);
+      for (const ref of refs)
+        expect({ ref, served: servedPaths.has(ref) }).toEqual({ ref, served: true });
+      expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
+      expect(html).not.toMatch(/<style[\s>]/);
+      expect(html).not.toMatch(/\sstyle="/);
+      expect(html).toContain('<meta name="color-scheme" content="light dark" />');
+    }
+    expect(indexHtml).toContain('href="/manual.html"');
+  });
+
+  test("every in-page link of the manual resolves to a heading or section id", () => {
+    const anchors = [...manualHtml.matchAll(/href="#([^"]+)"/g)].map((m) => m[1] as string);
+    expect(anchors.length).toBeGreaterThan(15);
+    for (const anchor of new Set(anchors)) {
+      expect({ anchor, found: manualHtml.includes(`id="${anchor}"`) }).toEqual({
+        anchor,
+        found: true,
+      });
+    }
+  });
+});

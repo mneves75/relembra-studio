@@ -4,6 +4,12 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+- Redesign the web console (`src/ui/index.html`, `styles.css`, `app.js`): grouped side navigation (Acervo / Curadoria / Controle), a new `Visão geral` area with a focus card, empty/loading/error states, mobile layout with a collapsible menu, stacked tables under 620px, self-hosted Inter Tight (OFL, `src/ui/fonts/`), and light/dark themes under the same strict CSP. Every existing element ID, route and API call is preserved.
+- Add a detailed pt-BR user manual at `/manual.html` (`manual.html`, `manual.css`, `manual.js`) covering owner and member access, every area, MCP, company mode, the remote proxy check, shortcuts, troubleshooting, CLI and glossary; linked from the console and the sign-in screen.
+- Add opt-in `serve --public-ui` (requires `--public-origin`, off by default): serves the static console and manual on the public origin for member tokens. Owner/agent tokens still get `403` there and `/auth/launch` still `404`. The console adapts to the role from `GET /api/me`, which now also returns `displayName` for members (`null` for the owner); server-side gates are unchanged.
+- Change the documented proxy check in `docs/company-mode.md` from "`/` must 404" to `GET /auth/launch?code=teste` answering `{"error":"not_found"}`, which stays valid with `--public-ui`.
+- Add `test/ui-console.test.ts`: static asset whitelist and CSP on loopback, `404` on the public origin without the flag, member-only access with the flag, the proxy check, startup/CLI rejection of `--public-ui` without `--public-origin`, and markup contracts (every `app.js` ID exists once, no inline script/style, manual anchors resolve).
+
 ## [0.3.3] - 2026-12-10
 
 - Switch runtime dependency in `package.json` (`bun.lock`) from local workspace path to published npm `relembra@1.0.0-beta.15` for standalone public installation, add public GitHub repository metadata (`mneves75/relembra-studio`), sanitize example Tailnet test vectors and local workstation paths in docs/tests, and stabilize the `F-01` microbenchmark timing assertion under high host load (`P-1`).

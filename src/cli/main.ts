@@ -125,7 +125,7 @@ Uso:
 Comandos:
   init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
-        [--public-origin https://brain.empresa.com]
+        [--public-origin https://brain.empresa.com [--public-ui]]
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
   mcp [--scope research/global] [--use-relembra | --db ...]
                                                Executa transporte MCP 2026-07-28 via stdio
@@ -338,6 +338,10 @@ async function main(): Promise<void> {
       case "serve": {
         const port = Number.parseInt(getFlag(argv, "port") ?? "4318", 10);
         const publicOrigin = getFlag(argv, "public-origin");
+        const publicUi = hasFlag(argv, "public-ui");
+        if (publicUi && publicOrigin === undefined) {
+          throw new Error("--public-ui requires --public-origin");
+        }
         const rawOwner = getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"];
         let ownerToken: string;
         if (rawOwner !== undefined) {
@@ -378,6 +382,7 @@ async function main(): Promise<void> {
           },
           orgDirectory: new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` }),
           publicOrigin,
+          publicUi,
         });
         const launchedBrowser = hasFlag(argv, "open");
         if (launchedBrowser) {
@@ -396,7 +401,7 @@ async function main(): Promise<void> {
           JSON.stringify({
             status: "listening",
             url: handle.url,
-            ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+            ...(publicOrigin !== undefined ? { publicOrigin, publicUi } : {}),
             dbPath,
             vaultDir,
             tokenHint: formatTokenHint(ownerToken),
