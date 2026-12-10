@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
@@ -117,6 +118,7 @@ export interface StudioHttpServerHandle {
   readonly sse: SseBroker;
   readonly runner: IngestJobRunner;
   readonly dispatcher: StudioMcpDispatcher;
+  issueLaunchCode(bearerToken: string, ttlMs?: number): string;
   close(): Promise<void>;
 }
 
@@ -129,6 +131,22 @@ export async function startStudioHttpServer(
   }
 
   const sse = new SseBroker();
+  const launchCodes = new Map<
+    string,
+    { readonly bearerToken: string; readonly expiresAt: number }
+  >();
+  const pruneExpiredLaunchCodes = (now: number) => {
+    for (const [k, entry] of launchCodes.entries()) {
+      if (entry.expiresAt <= now) launchCodes.delete(k);
+    }
+  };
+  const issueLaunchCode = (bearerToken: string, ttlMs = 60_000): string => {
+    const now = Date.now();
+    pruneExpiredLaunchCodes(now);
+    const code = randomBytes(24).toString("base64url");
+    launchCodes.set(code, { bearerToken, expiresAt: now + Math.max(1_000, ttlMs) });
+    return code;
+  };
   const runner = new IngestJobRunner({
     hub: options.hub,
     defaultRuntime: options.connectorRuntime,
@@ -205,6 +223,34 @@ export async function startStudioHttpServer(
           service: "relembra-studio",
           protocolVersion: MCP_PROTOCOL_VERSION,
         });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/auth/launch") {
+        const now = Date.now();
+        pruneExpiredLaunchCodes(now);
+        const supplied = urlObj.searchParams.get("code") ?? "";
+        const suppliedBuf = Buffer.from(supplied, "utf8");
+        let matchedKey: string | null = null;
+        for (const key of launchCodes.keys()) {
+          const keyBuf = Buffer.from(key, "utf8");
+          if (keyBuf.length === suppliedBuf.length && timingSafeEqual(keyBuf, suppliedBuf)) {
+            matchedKey = key;
+          }
+        }
+        const entry = matchedKey ? launchCodes.get(matchedKey) : undefined;
+        if (matchedKey) launchCodes.delete(matchedKey);
+        if (!entry || entry.expiresAt <= now) {
+          sendJson(res, 404, { error: "launch_code_invalid_or_expired" });
+          return;
+        }
+        applySecurityHeaders(res);
+        res.writeHead(302, {
+          Location: `/#token=${encodeURIComponent(entry.bearerToken)}`,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        res.end();
         return;
       }
 
@@ -704,7 +750,9 @@ export async function startStudioHttpServer(
     sse,
     runner,
     dispatcher,
+    issueLaunchCode,
     async close() {
+      launchCodes.clear();
       sse.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

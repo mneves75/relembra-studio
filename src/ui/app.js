@@ -11,7 +11,8 @@ function setToken(tok) {
 }
 
 // Allow local loopback launch via #token=<tok>, then strip fragment immediately from URL
-if (window.location.hash.startsWith("#token=")) {
+function consumeTokenFromHash() {
+  if (!window.location.hash.startsWith("#token=")) return false;
   const rawToken = window.location.hash.slice("#token=".length);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
   try {
@@ -19,7 +20,10 @@ if (window.location.hash.startsWith("#token=")) {
   } catch {
     setToken(rawToken);
   }
+  return Boolean(getToken());
 }
+
+consumeTokenFromHash();
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
@@ -664,8 +668,10 @@ async function connectSession() {
     apiFetch("/api/relembra/stats").catch(() => null),
   ]);
   syncScopeOptions(me);
+  const memWord = stats?.liveMemories === 1 ? "memória" : "memórias";
+  const scopeWord = stats?.scopesCount === 1 ? "escopo" : "escopos";
   const memSummary = stats
-    ? ` · ${stats.liveMemories} memórias Layer 3 (${stats.scopesCount} escopos)`
+    ? ` · ${stats.liveMemories} ${memWord} Layer 3 (${stats.scopesCount} ${scopeWord})`
     : "";
   announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}${memSummary}).`);
   await refreshAll();
@@ -920,6 +926,16 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
     );
   } catch (err) {
     announceStatus(`Falha ao executar avaliação: ${err.message}`);
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  if (consumeTokenFromHash()) {
+    void connectSession().catch((err) => {
+      setToken("");
+      clearProtectedViews();
+      announceStatus(`Token inválido ou expirado: ${err.message}`);
+    });
   }
 });
 

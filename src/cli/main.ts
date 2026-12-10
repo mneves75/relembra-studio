@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -31,14 +32,20 @@ function resolvePaths(argv: readonly string[]): {
   readonly dbPath: string;
   readonly vaultDir: string;
 } {
-  const homeBase = join(homedir(), ".relembra-studio");
+  const studioHome = join(homedir(), ".relembra-studio");
+  const useRelembra = hasFlag(argv, "use-relembra");
+  const relembraHome = process.env["RELEMBRA_HOME"] ?? join(homedir(), ".relembra");
+  const explicitDb = getFlag(argv, "db");
   const dbPath = resolve(
-    getFlag(argv, "db") ?? process.env["RELEMBRA_STUDIO_DB"] ?? join(homeBase, "studio.db"),
+    explicitDb ??
+      (useRelembra
+        ? join(relembraHome, "relembra.db")
+        : (process.env["RELEMBRA_STUDIO_DB"] ?? join(studioHome, "studio.db"))),
   );
   const vaultDir = resolve(
     getFlag(argv, "vault") ??
       process.env["RELEMBRA_STUDIO_VAULT"] ??
-      join(dirname(dbPath), "vault"),
+      join(useRelembra ? studioHome : dirname(dbPath), "vault"),
   );
   return { dbPath, vaultDir };
 }
@@ -101,16 +108,18 @@ Uso:
   relembra-studio <comando> [opções]
 
 Comandos:
-  init [--db path] [--vault dir]               Inicializa SQLite v3.1 e cofre privado
-  serve [--port 4318] [--token tok] [--db ...] Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
-  mcp [--scope research/global] [--db ...]     Executa transporte MCP 2026-07-28 via stdio
+  init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
+  serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
+                                               Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
+  mcp [--scope research/global] [--use-relembra | --db ...]
+                                               Executa transporte MCP 2026-07-28 via stdio
   add [--url u | --text t | --file f] --why .. Captura artefato ou nota com why_saved obrigatório
   search <query> [--scope s] [--limit 10]      Busca lexical isolada com citações exatas
   brief <topic> [--budget 9500]                Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
   eval [--json]                                Executa suíte de 40 perguntas × 13 categorias
-  doctor                                       Verifica integridade SQLite/FTS5/PRAGMAs
+  doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
 `);
 }
@@ -319,6 +328,19 @@ async function main(): Promise<void> {
             listEvalRuns,
           },
         });
+        const launchedBrowser = hasFlag(argv, "open");
+        if (launchedBrowser) {
+          const code = handle.issueLaunchCode(ownerToken, 60_000);
+          const browserUrl = `${handle.url}/auth/launch?code=${encodeURIComponent(code)}`;
+          const browserChoice = (getFlag(argv, "browser") ?? "").toLowerCase();
+          const chromeApp = "/Applications/Google Chrome.app";
+          const openArgs =
+            browserChoice === "chrome" && existsSync(chromeApp)
+              ? ["-a", "Google Chrome", browserUrl]
+              : [browserUrl];
+          const opener = spawn("open", openArgs, { detached: true, stdio: "ignore" });
+          opener.unref();
+        }
         console.log(
           JSON.stringify({
             status: "listening",
@@ -331,17 +353,22 @@ async function main(): Promise<void> {
             hasUi: existsSync(
               join(dirname(import.meta.url.replace("file://", "")), "..", "ui", "index.html"),
             ),
+            launchedBrowser,
           }),
         );
         // Never print raw CSPRNG secret tokens in logs unless --print-token is explicitly passed by local caller!
         if (hasFlag(argv, "print-token")) {
-          console.log(
-            JSON.stringify({
-              bearerToken: ownerToken,
-              ownerBearerToken: ownerToken,
-              mcpAgentToken,
-            }),
-          );
+          const printPayload: Record<string, unknown> = {
+            bearerToken: ownerToken,
+            ownerBearerToken: ownerToken,
+            mcpAgentToken,
+          };
+          if (!launchedBrowser) {
+            const code = handle.issueLaunchCode(ownerToken, 60_000);
+            printPayload["launchUrl"] =
+              `${handle.url}/auth/launch?code=${encodeURIComponent(code)}`;
+          }
+          console.log(JSON.stringify(printPayload));
         }
         await new Promise<void>((resolveStop) => {
           const shutdown = () => {

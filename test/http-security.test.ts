@@ -277,6 +277,29 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             body: "{}",
           });
           expect(agentApprove.status).toBe(403);
+
+          // 8. One-time loopback launch code: foreign Host blocked (403, code stays unspent), first local GET redirects once (302), second returns 404
+          const launchCode = srv.issueLaunchCode(token, 60_000);
+          const evilLaunch = await rawHttpGet(
+            srv.port,
+            `/auth/launch?code=${encodeURIComponent(launchCode)}`,
+            { Host: `evil.example:${srv.port}` },
+          );
+          expect(evilLaunch.status).toBe(403);
+
+          const firstLaunch = await fetch(
+            `${srv.url}/auth/launch?code=${encodeURIComponent(launchCode)}`,
+            { redirect: "manual" },
+          );
+          expect(firstLaunch.status).toBe(302);
+          expect(firstLaunch.headers.get("location")).toBe(`/#token=${encodeURIComponent(token)}`);
+          expect(firstLaunch.headers.get("cache-control")).toBe("no-store");
+
+          const secondLaunch = await fetch(
+            `${srv.url}/auth/launch?code=${encodeURIComponent(launchCode)}`,
+            { redirect: "manual" },
+          );
+          expect(secondLaunch.status).toBe(404);
         } finally {
           await srv.close();
         }
