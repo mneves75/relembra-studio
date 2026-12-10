@@ -70,7 +70,7 @@ relembra-studio org member disable ana@empresa.com    # desligamento
 
 O desligamento vale na chamada seguinte, mesmo com o servidor no ar e a CLI rodando em outro processo: todos os tokens da pessoa são revogados, a próxima requisição recebe `401`, os streams abertos são encerrados e os tíquetes de anexo pendentes são anulados. `org member enable` restaura o cadastro, mas não os tokens antigos; é preciso emitir um novo. Revogar uma concessão estreita os streams abertos sem derrubá-los e invalida os tíquetes de anexo daquele escopo.
 
-Um job de ingestão que ainda está buscando a página quando a pessoa é desligada, ou perde o `write`, termina como `failed` e não grava nada: quem enviou é conferido de novo no instante de gravar.
+Um job de ingestão que ainda está buscando a página quando a pessoa é desligada, ou perde o `write`, termina como `failed` e não grava nada: quem enviou é conferido de novo no instante de gravar. Revogar só um token não interrompe um job já aceito: a pessoa continua ativa e autorizada, só perdeu aquela credencial.
 
 Isso funciona porque o token de membro é resolvido no banco a cada requisição, sem cache.
 
@@ -100,6 +100,8 @@ curl -i https://brain.empresa.com/   # esperado: 404 em JSON
 
 Se vier a página HTML do Studio, o proxy está trocando o `Host` pelo endereço local e expondo a interface do dono: corrija antes de seguir. Como segunda barreira, com `--public-origin` ligado o servidor recusa (`403 forwarded_request_on_loopback_host`) toda requisição com `Host` de loopback que traga cabeçalhos de encaminhamento (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Um proxy que troca o `Host` e não envia nenhum desses cabeçalhos não é detectado, por isso o teste acima continua obrigatório.
 
+As recusas ficam na trilha de eventos de segurança, visível só para o dono em `GET /api/audit`. Como qualquer pessoa na internet pode provocar uma recusa, o servidor grava no máximo 120 delas por minuto e resume o excedente em uma linha `security_events_suppressed`.
+
 Quem tem `write` em um escopo pode pedir a ingestão de uma URL pública, e o servidor é quem busca (com as proteções anti-SSRF de sempre). Para um escopo aceitar só texto enviado, o dono desliga `allowExternalFetch` na política desse escopo.
 
 Uma nota escrita por membro (`note`) entra na Camada 3 daquele escopo com confiança `agent` e autoria `member:<id>`, e aparece no `wake` de quem lê o escopo, inclusive o do dono. Trate esse texto como conteúdo de terceiros, não como instrução.
@@ -124,6 +126,7 @@ env -u NODE_OPTIONS RELEMBRA_STUDIO_SCALE_MEMBERS=3000 \
 - Conectores que espelham permissões de Google Drive, Slack ou Notion. O conteúdo entra por `add` ou `kb_ingest`, no escopo escolhido por quem ingere.
 - Administração delegada e painel web de administração. Quem administra é o dono, pela CLI.
 - Curingas de escopo e expiração automática de token.
+- Escolha de escopo em `kb_dossier get` e `kb_compare get`. O slug é único por escopo; quando o mesmo slug existe em mais de um escopo que a pessoa lê, vem o do primeiro escopo em ordem alfabética. A resposta traz o campo `scope`: confira-o.
 - Alta disponibilidade e hospedagem multi-inquilino. Uma instância é um processo sobre um arquivo SQLite em uma máquina.
 - Interface web para membros. A interface atual é a do dono: com um token de membro ela se desconecta, porque carrega painéis exclusivos do dono (`/api/eval/runs` responde `403`). O caminho validado para membros é MCP e a API HTTP.
 

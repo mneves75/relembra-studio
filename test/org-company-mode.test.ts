@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -718,6 +718,33 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         const ticketId = (zoom.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
         if (!ticketId) throw new Error("expected ticketId");
 
+        // A ticket dies with the grant behind it, even when its holder still reads other scopes.
+        org.grant({ member: c.carla.id, scope: SCOPE_POA, access: "read" });
+        org.grant({ member: c.carla.id, scope: SCOPE_ALL, access: "read" });
+        const carlaTicket = async (): Promise<string> => {
+          const out = await api(
+            srv,
+            c.carlaToken,
+            "GET",
+            `/api/zoom?artifactId=${encodeURIComponent(withAttachment.artifact.id)}&requestTicket=1`,
+          );
+          const id = (out.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
+          if (!id) throw new Error("expected a ticket for Carla");
+          return id;
+        };
+        const usedWhileGranted = await carlaTicket();
+        const heldAcrossRevocation = await carlaTicket();
+        expect((await api(srv, c.carlaToken, "GET", `/tickets/${usedWhileGranted}`)).status).toBe(
+          200,
+        );
+        expect(org.revokeGrant({ member: c.carla.id, scope: SCOPE_POA })).toBe(true);
+        expect((await api(srv, c.carlaToken, "GET", "/api/me")).json).toMatchObject({
+          readable: [SCOPE_ALL],
+        });
+        expect(
+          (await api(srv, c.carlaToken, "GET", `/tickets/${heldAcrossRevocation}`)).status,
+        ).toBe(404);
+
         const anaStream = await openSse(srv, c.anaToken);
         await waitFor(() => anaStream.state.text.includes("event: snapshot"), "Ana snapshot");
 
@@ -1110,6 +1137,47 @@ describe("Relembra Studio company mode: member directory, per-person access and 
             "X-Forwarded-Proto": "https",
           });
           expect(proxied.status).toBe(200);
+
+          // Refusals are on the owner's security trail, and members see none of it.
+          const trail = (await api(srv, ownerToken, "GET", "/api/audit")).json as {
+            securityEvents: { eventType: string }[];
+          };
+          const seen = new Set(trail.securityEvents.map((e) => e.eventType));
+          expect(seen.has("local_credential_on_public_origin")).toBe(true);
+          expect(seen.has("forwarded_request_on_loopback_host")).toBe(true);
+          const memberTrail = await rawGet(srv.port, "/api/audit", {
+            Host: publicHost,
+            Authorization: `Bearer ${c.anaToken}`,
+          });
+          expect(JSON.parse(memberTrail.body).securityEvents).toEqual([]);
+
+          // Anyone on the internet can be refused, so refusals must not cost one row each.
+          const denialRows = () =>
+            (
+              fx.db.db
+                .prepare("SELECT count(*) AS n FROM security_audit_event WHERE outcome = 'denied'")
+                .get() as { n: number }
+            ).n;
+          const before = denialRows();
+          for (let i = 0; i < 200; i += 1) {
+            const res = await rawGet(srv.port, "/api/me", { Host: publicHost });
+            expect(res.status).toBe(401);
+          }
+          expect(denialRows() - before).toBeLessThanOrEqual(120);
+          // The next minute opens with one summary row for what was left out.
+          setSystemTime(new Date(Date.now() + 61_000));
+          try {
+            await rawGet(srv.port, "/api/me", { Host: publicHost });
+          } finally {
+            setSystemTime();
+          }
+          const summary = fx.db.db
+            .prepare(
+              "SELECT detail FROM security_audit_event WHERE event_type = 'security_events_suppressed'",
+            )
+            .all() as { detail: string }[];
+          expect(summary.length).toBe(1);
+          expect(Number(summary[0]?.detail.replace("count=", ""))).toBeGreaterThanOrEqual(80);
         },
         { publicOrigin: "https://brain.empresa.test" },
       );
