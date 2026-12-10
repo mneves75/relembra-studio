@@ -247,7 +247,41 @@ describe("console and manual assets", () => {
     }
   }, 60_000);
 
-  test("a flag consumed as another option's value does not turn on --public-ui", async () => {
+  test("every option the CLI reads a value from is listed in VALUE_FLAGS", () => {
+    const main = readFileSync(join(root, "src", "cli", "main.ts"), "utf8");
+    const org = readFileSync(join(root, "src", "cli", "org.ts"), "utf8");
+    const read = new Set(
+      [
+        ...`${main}\n${org}`.matchAll(
+          /\b(?:getFlag\(argv, |flag\(|need\(|target\(|count\(|positiveDays\()"([a-z-]+)"/g,
+        ),
+      ].map((m) => `--${m[1]}`),
+    );
+    expect(read.size).toBeGreaterThan(30);
+    const listBody = /const VALUE_FLAGS[^=]*= new Set\(\[([\s\S]*?)\]\)/.exec(main)?.[1] ?? "";
+    const listed = new Set([...listBody.matchAll(/"(--[a-z-]+)"/g)].map((m) => m[1] as string));
+    for (const flag of read)
+      expect({ flag, listed: listed.has(flag) }).toEqual({ flag, listed: true });
+  });
+
+  for (const [label, args, expected] of [
+    [
+      "a flag consumed as another option's value does not turn on --public-ui",
+      ["--token", "--public-ui"],
+      false,
+    ],
+    [
+      "a value that looks like an option does not swallow the real --public-ui after it",
+      ["--token", "--text", "--public-ui"],
+      true,
+    ],
+  ] as const) {
+    test(label, () => expectServePublicUi([...args], expected), 60_000);
+  }
+});
+
+async function expectServePublicUi(extraArgs: string[], expected: boolean): Promise<void> {
+  {
     const dir = mkdtempSync(join(tmpdir(), "rst-ui-cli-"));
     try {
       const listening = await new Promise<Record<string, unknown>>((done, fail) => {
@@ -258,8 +292,7 @@ describe("console and manual assets", () => {
             "serve",
             "--public-origin",
             PUBLIC_ORIGIN,
-            "--token",
-            "--public-ui",
+            ...extraArgs,
             "--port",
             "0",
             "--db",
@@ -295,12 +328,12 @@ describe("console and manual assets", () => {
         });
       });
       expect(listening["publicOrigin"]).toBe(PUBLIC_ORIGIN);
-      expect(listening["publicUi"]).toBe(false);
+      expect(listening["publicUi"]).toBe(expected);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
-});
+  }
+}
 
 describe("console markup contract", () => {
   const indexHtml = readFileSync(join(uiDir, "index.html"), "utf8");
@@ -378,16 +411,37 @@ describe("token handoff through the URL fragment", () => {
 
   test("off loopback the sign-in form only sends member tokens, so an owner token never crosses the proxy", async () => {
     const { isTokenAllowedOnHost } = await import("../src/ui/session-handoff.js");
+    const member = generateCsprngToken("rsm");
     for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
       expect(isTokenAllowedOnHost("rst_owner", host)).toBe(true);
-      expect(isTokenAllowedOnHost("rsm_member", host)).toBe(true);
+      expect(isTokenAllowedOnHost(member, host)).toBe(true);
     }
-    expect(isTokenAllowedOnHost("rsm_member", PUBLIC_HOST)).toBe(true);
-    for (const tok of ["rst_owner", "custom-owner-token", "RSM_upper", "rsm_", ""]) {
+    expect(isTokenAllowedOnHost(member, PUBLIC_HOST)).toBe(true);
+    for (const tok of [
+      "rst_owner",
+      "custom-owner-token",
+      "RSM_upper",
+      "rsm_",
+      "rsm_member",
+      `rsm_${"a".repeat(42)}`,
+      `rsm_${"a".repeat(44)}`,
+      `${member} `,
+      "",
+    ]) {
       expect(isTokenAllowedOnHost(tok, PUBLIC_HOST)).toBe(false);
     }
     const app = readFileSync(join(uiDir, "app.js"), "utf8");
     expect(app).toContain("isTokenAllowedOnHost(tok, window.location.hostname)");
+  });
+
+  test("a stored token is re-checked on read, so no request off loopback carries a non-member bearer", () => {
+    const app = readFileSync(join(uiDir, "app.js"), "utf8");
+    const getTokenBody = /function getToken\(\) \{([\s\S]*?)\n\}/.exec(app)?.[1] ?? "";
+    expect(getTokenBody).toContain("isTokenAllowedOnHost(stored, window.location.hostname)");
+    // Every bearer the console sends comes from getToken().
+    for (const m of app.matchAll(/Bearer \$\{([^}]+)\}/g)) {
+      expect(["token", "getToken()"]).toContain(m[1] as string);
+    }
   });
 
   test("fragment cleanup rebuilds the URL from href, so a //host path cannot make replaceState throw", () => {

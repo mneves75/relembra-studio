@@ -21,7 +21,9 @@ function isSessionCurrent(epoch) {
 
 function getToken() {
   try {
-    return sessionStorage.getItem(STORAGE_TOKEN_KEY) || "";
+    const stored = sessionStorage.getItem(STORAGE_TOKEN_KEY) || "";
+    // Every request reads the bearer here, so a non-member token never leaves this tab off loopback.
+    return isTokenAllowedOnHost(stored, window.location.hostname) ? stored : "";
   } catch {
     return "";
   }

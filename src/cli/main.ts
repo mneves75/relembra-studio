@@ -27,23 +27,40 @@ function getFlag(argv: readonly string[], name: string): string | undefined {
   return undefined;
 }
 
-/** Options read with `getFlag`: the argument after each one is its value, never a flag. */
+/**
+ * Options that take a value (read with `getFlag` here or `flag` in `org.ts`): the argument after
+ * each one is its value, never a flag. `test/ui-console.test.ts` keeps this list complete.
+ */
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--access",
   "--agent-token",
   "--browser",
   "--budget",
   "--confirm",
+  "--csv",
   "--db",
+  "--email",
   "--file",
+  "--idle-days",
+  "--kind",
+  "--label",
   "--limit",
+  "--member",
   "--modality",
+  "--name",
+  "--offset",
   "--op-id",
   "--port",
   "--public-origin",
   "--scope",
+  "--slug",
+  "--status",
+  "--team",
+  "--teams",
   "--text",
   "--title",
   "--token",
+  "--ttl-days",
   "--url",
   "--vault",
   "--why",
@@ -51,10 +68,14 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 
 function hasFlag(argv: readonly string[], name: string): boolean {
-  // `--token --public-ui` passes the token "--public-ui"; it must not also switch the UI on.
-  return argv.some(
-    (arg, i) => arg === `--${name}` && !(i > 0 && VALUE_FLAGS.has(argv[i - 1] ?? "")),
-  );
+  // `--token --public-ui` passes the token "--public-ui"; it must not also switch the UI on. Walk
+  // left to right so a value that merely looks like an option (`--token --text`) is skipped once.
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === `--${name}`) return true;
+    if (arg !== undefined && VALUE_FLAGS.has(arg)) i += 1;
+  }
+  return false;
 }
 
 function resolvePaths(argv: readonly string[]): {
