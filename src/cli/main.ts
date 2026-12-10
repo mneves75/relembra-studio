@@ -10,10 +10,12 @@ import { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
+import { OrgDirectory } from "../org/directory.js";
 import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../security/policy.js";
 import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
+import { ORG_HELP, runOrgCommand } from "./org.js";
 
 function getFlag(argv: readonly string[], name: string): string | undefined {
   const idx = argv.indexOf(`--${name}`);
@@ -99,6 +101,18 @@ function discoverOwnerScopes(db: DatabaseSync, requestedScope: string): string[]
   for (const row of artRows) {
     if (row.scope) scopes.add(row.scope);
   }
+  // The owner also owns every scope granted to a member or team, before anything is filed there.
+  const hasDirectory = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'org_grant'")
+    .get();
+  if (hasDirectory) {
+    const grantRows = db
+      .prepare("SELECT DISTINCT scope FROM org_grant ORDER BY scope ASC")
+      .all() as {
+      scope: string;
+    }[];
+    for (const row of grantRows) scopes.add(row.scope);
+  }
   return [...scopes];
 }
 
@@ -111,6 +125,7 @@ Uso:
 Comandos:
   init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
+        [--public-origin https://brain.empresa.com]
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
   mcp [--scope research/global] [--use-relembra | --db ...]
                                                Executa transporte MCP 2026-07-28 via stdio
@@ -122,6 +137,9 @@ Comandos:
   eval [--json]                                Executa suíte de 40 perguntas × 13 categorias
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
+
+Modo Empresa (diretório de pessoas, times, concessões por escopo e tokens individuais):
+${ORG_HELP}
 `);
 }
 
@@ -305,8 +323,21 @@ async function main(): Promise<void> {
         return;
       }
 
+      case "org": {
+        const org = new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` });
+        console.log(
+          JSON.stringify(
+            runOrgCommand(org, argv, (name) => getFlag(argv, name)),
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
       case "serve": {
         const port = Number.parseInt(getFlag(argv, "port") ?? "4318", 10);
+        const publicOrigin = getFlag(argv, "public-origin");
         const rawOwner = getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"];
         let ownerToken: string;
         if (rawOwner !== undefined) {
@@ -345,6 +376,8 @@ async function main(): Promise<void> {
             runEvalSuite: runStudioEvalSuite,
             listEvalRuns,
           },
+          orgDirectory: new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` }),
+          publicOrigin,
         });
         const launchedBrowser = hasFlag(argv, "open");
         if (launchedBrowser) {
@@ -363,6 +396,7 @@ async function main(): Promise<void> {
           JSON.stringify({
             status: "listening",
             url: handle.url,
+            ...(publicOrigin !== undefined ? { publicOrigin } : {}),
             dbPath,
             vaultDir,
             tokenHint: formatTokenHint(ownerToken),

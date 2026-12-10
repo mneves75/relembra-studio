@@ -395,13 +395,27 @@ export class StudioHub {
       );
   }
 
+  /**
+   * A scope's owner sees every reader's trail there. Anyone else sees only the rows they caused,
+   * so sharing a scope never reveals what colleagues searched for.
+   */
   listAuditReads(principal: StudioPrincipal, limit = 100): AuditReadEntry[] {
-    const scopes = [...new Set([...principal.readable, ...principal.owned])];
-    if (scopes.length === 0) return [];
-    const ph = scopes.map(() => "?").join(", ");
+    const owned = [...new Set(principal.owned)];
+    const readableOnly = [...new Set(principal.readable)].filter((s) => !owned.includes(s));
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (owned.length > 0) {
+      clauses.push(`scope IN (${owned.map(() => "?").join(", ")})`);
+      params.push(...owned);
+    }
+    if (readableOnly.length > 0) {
+      clauses.push(`(actor = ? AND scope IN (${readableOnly.map(() => "?").join(", ")}))`);
+      params.push(principal.id, ...readableOnly);
+    }
+    if (clauses.length === 0) return [];
     const rows = this.db
-      .prepare(`SELECT * FROM audit_read WHERE scope IN (${ph}) ORDER BY at DESC LIMIT ?`)
-      .all(...scopes, limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM audit_read WHERE ${clauses.join(" OR ")} ORDER BY at DESC LIMIT ?`)
+      .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: r["id"] as string,
       at: r["at"] as number,

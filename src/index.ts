@@ -12,6 +12,7 @@ export * from "./eval/suite.js";
 export * from "./mcp/dispatcher.js";
 export * from "./mcp/manifest.js";
 export * from "./mcp/stdio.js";
+export * from "./org/directory.js";
 export * from "./security/canonicalize.js";
 export * from "./security/policy.js";
 export * from "./security/secrets.js";

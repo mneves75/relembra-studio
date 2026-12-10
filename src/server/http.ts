@@ -14,6 +14,7 @@ import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import type { OrgDirectory } from "../org/directory.js";
 import {
   LicenseFirewallError,
   type TokenPolicyStore,
@@ -23,6 +24,32 @@ import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_ORG_REVALIDATE_MS = 2_000;
+
+/** A fully qualified DNS name: no IP literals, no wildcards, no single-label hosts. */
+const PUBLIC_HOSTNAME_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function parsePublicOrigin(raw: string): { readonly origin: string; readonly host: string } {
+  const invalid = new Error(
+    'publicOrigin must be an exact lowercase https origin such as "https://brain.example.com"',
+  );
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw invalid;
+  }
+  if (
+    url.protocol !== "https:" ||
+    raw !== url.origin ||
+    !PUBLIC_HOSTNAME_RE.test(url.hostname) ||
+    url.hostname.endsWith(".localhost")
+  ) {
+    throw invalid;
+  }
+  return { origin: url.origin, host: url.host };
+}
 
 function resolveUiDir(): string | null {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -109,6 +136,16 @@ export interface StudioHttpServerOptions {
         ) => readonly Record<string, unknown>[];
       }
     | undefined;
+  /** Company mode: per-person bearer tokens are resolved against this member directory. */
+  readonly orgDirectory?: OrgDirectory | undefined;
+  /** How often open member streams are re-checked against the directory, in milliseconds. */
+  readonly orgRevalidateMs?: number | undefined;
+  /**
+   * Exact https origin of a TLS reverse proxy in front of this loopback server. Requests that
+   * carry its Host are served to directory members only: owner and agent tokens and browser
+   * launch codes keep working on loopback and are refused there.
+   */
+  readonly publicOrigin?: string | undefined;
 }
 
 export interface StudioHttpServerHandle {
@@ -130,7 +167,31 @@ export async function startStudioHttpServer(
     throw new Error(`Refusing non-loopback HTTP bind host "${bindHost}" (CVE-2025-66414)`);
   }
 
-  const sse = new SseBroker();
+  const publicSite =
+    options.publicOrigin === undefined ? null : parsePublicOrigin(options.publicOrigin);
+  const org = options.orgDirectory;
+
+  // Member access can change at any time, from this process or from the CLI in another one.
+  // The directory generation says when: open streams are then re-resolved, so an offboarded
+  // member's stream ends and a narrowed grant stops delivering events.
+  let orgGeneration = org?.generation();
+  const syncOrgAccess = (): void => {
+    if (!org) return;
+    let current: number | undefined;
+    try {
+      current = org.generation();
+    } catch {
+      current = undefined;
+    }
+    if (current !== undefined && current === orgGeneration) return;
+    orgGeneration = current;
+    sse.revalidate();
+  };
+  const sse: SseBroker = new SseBroker({ beforePublish: syncOrgAccess });
+  const orgTimer = org
+    ? setInterval(syncOrgAccess, Math.max(10, options.orgRevalidateMs ?? DEFAULT_ORG_REVALIDATE_MS))
+    : undefined;
+  orgTimer?.unref();
   const launchCodes = new Map<
     string,
     { readonly bearerToken: string; readonly expiresAt: number }
@@ -181,7 +242,16 @@ export async function startStudioHttpServer(
 
   const server = createServer(async (req, res) => {
     try {
-      const { hosts, origins } = getAllowedHostsAndOrigins();
+      const rawHost = req.headers["host"];
+      const viaPublic =
+        publicSite !== null &&
+        typeof rawHost === "string" &&
+        rawHost.trim().toLowerCase() === publicSite.host;
+      // The public Host pairs only with the public Origin, and loopback Hosts only with
+      // loopback Origins, so neither side can vouch for the other.
+      const { hosts, origins } = viaPublic
+        ? { hosts: [publicSite.host], origins: [publicSite.origin] }
+        : getAllowedHostsAndOrigins();
       const hostCheck = validateHostAndOrigin(req.headers, new Set(hosts), new Set(origins));
       if (!hostCheck.ok) {
         sendJson(res, 403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
@@ -227,6 +297,11 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/auth/launch") {
+        if (viaPublic) {
+          // Launch codes carry the owner token; they are never redeemable through the proxy.
+          sendJson(res, 404, { error: "not_found" });
+          return;
+        }
         const now = Date.now();
         pruneExpiredLaunchCodes(now);
         const supplied = urlObj.searchParams.get("code") ?? "";
@@ -254,8 +329,18 @@ export async function startStudioHttpServer(
         return;
       }
 
-      // Authenticate all API, MCP, and ticket requests via CSPRNG Bearer token.
-      const principal = options.tokenStore.authenticate(req.headers["authorization"]);
+      // Authenticate all API, MCP, and ticket requests via CSPRNG Bearer token. Owner and agent
+      // tokens are static; member tokens are resolved against the directory on every request.
+      const authorization = req.headers["authorization"];
+      const staticPrincipal = options.tokenStore.authenticate(authorization);
+      if (staticPrincipal && viaPublic) {
+        sendJson(res, 403, {
+          error: "local_credential_on_public_origin",
+          message: "Owner and agent tokens are accepted on loopback only.",
+        });
+        return;
+      }
+      const principal = staticPrincipal ?? org?.authenticate(authorization);
       if (!principal) {
         applySecurityHeaders(res);
         res.writeHead(401, {
@@ -296,7 +381,12 @@ export async function startStudioHttpServer(
 
       if (method === "GET" && pathname === "/api/events") {
         applySecurityHeaders(res);
-        sse.subscribe(res, principal, options.hub);
+        sse.subscribe(
+          res,
+          principal,
+          options.hub,
+          staticPrincipal ? undefined : () => org?.authenticate(authorization),
+        );
         return;
       }
 
@@ -752,6 +842,7 @@ export async function startStudioHttpServer(
     dispatcher,
     issueLaunchCode,
     async close() {
+      if (orgTimer) clearInterval(orgTimer);
       launchCodes.clear();
       sse.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

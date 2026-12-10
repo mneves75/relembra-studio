@@ -1,0 +1,1028 @@
+import { describe, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildLocalNotePayload } from "../src/connectors/note.js";
+import { openStudioDatabase } from "../src/db/database.js";
+import { StudioHub } from "../src/db/hub.js";
+import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
+import { OrgDirectory } from "../src/org/directory.js";
+import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
+import { type StudioHttpServerHandle, startStudioHttpServer } from "../src/server/http.js";
+import type { StudioPrincipal } from "../src/types.js";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const cliEntry = join(root, "src", "cli", "main.ts");
+const TEST_TIMEOUT_MS = 240_000;
+
+const CANARY_POA = "CANARIO_POA_7391";
+const CANARY_SP = "CANARIO_SP_5512";
+const CANARY_OWNER = "SEGREDO_PESSOAL_DONO_9040";
+const CANARY_ALL = "PLAYBOOK_GERAL_1010";
+/**
+ * Search terms for the canaries, written with spaces. Responses echo the query back, so a query
+ * holding the literal canary would make "the response does not contain it" unprovable; the
+ * spaced form matches the same indexed tokens and only stored content can carry the literal.
+ */
+const asQuery = (...canaries: string[]): string =>
+  canaries.map((canary) => canary.replaceAll("_", " ")).join(" ");
+const SCOPE_ALL = "empresa/geral";
+const SCOPE_POA = "empresa/unidade-poa";
+const SCOPE_SP = "empresa/unidade-sp";
+const OWNER_SCOPES = ["research/global", "global", SCOPE_ALL, SCOPE_POA, SCOPE_SP];
+
+function ownerPrincipal(): StudioPrincipal {
+  return {
+    id: "dona",
+    readable: [...OWNER_SCOPES],
+    writable: [...OWNER_SCOPES],
+    promotable: [...OWNER_SCOPES],
+    owned: [...OWNER_SCOPES],
+    pinnable: [...OWNER_SCOPES],
+    trustCeiling: "owner",
+    cleanRoomMode: "standard",
+    actorKind: "human",
+    provenance: { agent: "cli", harness: "test", model: "local", host: "localhost" },
+  };
+}
+
+function seedDoc(
+  hub: StudioHub,
+  owner: StudioPrincipal,
+  scope: string,
+  slug: string,
+  title: string,
+  text: string,
+) {
+  const payload = buildLocalNotePayload({
+    modality: "local_doc",
+    title,
+    text,
+    canonicalKey: `doc:${slug}`,
+  });
+  if (payload.kind !== "ok") throw new Error("expected ok payload");
+  return hub.ingestExtractedArtifact(owner, {
+    ...payload.data,
+    opId: `seed-${slug}`,
+    scope,
+    rawSubmittedRef: `file:///acervo/${slug}.md`,
+    whySaved: "Documento semente do acervo corporativo de teste",
+    extractorUsed: payload.extractorUsed,
+    ssrfPolicyOk: true,
+  });
+}
+
+interface Fixture {
+  readonly dir: string;
+  readonly dbPath: string;
+  readonly vaultDir: string;
+  readonly hub: StudioHub;
+  readonly owner: StudioPrincipal;
+  readonly ownerToken: string;
+  readonly org: OrgDirectory;
+  readonly srv: StudioHttpServerHandle;
+  readonly db: ReturnType<typeof openStudioDatabase>;
+}
+
+async function withCompany(
+  fn: (fx: Fixture) => Promise<void>,
+  serverOptions: { readonly publicOrigin?: string } = {},
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "rst-org-"));
+  const dbPath = join(dir, "studio.db");
+  const vaultDir = join(dir, "vault");
+  const db = openStudioDatabase({ dbPath, vaultDir });
+  try {
+    const hub = new StudioHub({ studioDb: db });
+    const owner = ownerPrincipal();
+    const ownerToken = generateCsprngToken();
+    const tokenStore = new TokenPolicyStore();
+    tokenStore.register(ownerToken, owner);
+    const org = new OrgDirectory(db.db, { actor: "test-owner" });
+    const srv = await startStudioHttpServer({
+      hub,
+      tokenStore,
+      host: "127.0.0.1",
+      port: 0,
+      orgDirectory: org,
+      orgRevalidateMs: 25,
+      ...serverOptions,
+    });
+    try {
+      await fn({ dir, dbPath, vaultDir, hub, owner, ownerToken, org, srv, db });
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function api(
+  srv: StudioHttpServerHandle,
+  token: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ readonly status: number; readonly text: string; readonly json: unknown }> {
+  const resp = await fetch(`${srv.url}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await resp.text();
+  let json: unknown = null;
+  try {
+    json = text === "" ? null : JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: resp.status, text, json };
+}
+
+let rpcSeq = 0;
+async function mcpTool(
+  srv: StudioHttpServerHandle,
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ readonly status: number; readonly text: string; readonly isError: boolean }> {
+  rpcSeq += 1;
+  const out = await api(srv, token, "POST", "/mcp", {
+    jsonrpc: "2.0",
+    id: rpcSeq,
+    method: "tools/call",
+    params: { name, arguments: args },
+  });
+  const result = (out.json as { result?: { isError?: boolean }; error?: unknown } | null) ?? {};
+  return {
+    status: out.status,
+    text: out.text,
+    isError: result.error !== undefined || result.result?.isError === true,
+  };
+}
+
+function rawGet(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+): Promise<{ readonly status: number; readonly body: string }> {
+  return new Promise((resolveReq, reject) => {
+    const req = httpRequest(
+      { hostname: "127.0.0.1", port, path, method: "GET", headers },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(c as Buffer));
+        res.on("end", () =>
+          resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** Opens an SSE stream and flips `ended` when the server closes it. */
+async function openSse(srv: StudioHttpServerHandle, token: string) {
+  const ac = new AbortController();
+  const resp = await fetch(`${srv.url}/api/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: ac.signal,
+  });
+  const reader = resp.body?.getReader();
+  if (resp.status !== 200 || !reader) throw new Error(`SSE open failed: ${resp.status}`);
+  const decoder = new TextDecoder();
+  const state = { text: "", ended: false };
+  void (async () => {
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        state.text += decoder.decode(chunk.value, { stream: true });
+      }
+    } catch {
+      // aborted by the test
+    }
+    state.ended = true;
+  })();
+  return { state, abort: () => ac.abort() };
+}
+
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+function runCli(args: readonly string[]): Promise<{ readonly code: number; readonly out: string }> {
+  const env = { ...process.env };
+  delete env["NODE_OPTIONS"];
+  return new Promise((resolveRun) => {
+    execFile(
+      process.execPath,
+      ["run", cliEntry, ...args],
+      { cwd: root, env, encoding: "utf8", timeout: 180_000 },
+      (err, stdout, stderr) => {
+        const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
+        resolveRun({ code, out: `${stdout}${code === 0 ? "" : stderr}` });
+      },
+    );
+  });
+}
+
+function seedCompany(fx: Fixture) {
+  const { hub, owner, org } = fx;
+  seedDoc(
+    hub,
+    owner,
+    SCOPE_ALL,
+    "playbook-onboarding",
+    "Playbook de onboarding",
+    `Todo cliente novo passa pelo kickoff em até cinco dias úteis. Marcador ${CANARY_ALL}.`,
+  );
+  const poaDoc = seedDoc(
+    hub,
+    owner,
+    SCOPE_POA,
+    "contrato-poa",
+    "Contrato da unidade POA",
+    `Reajuste anual pelo IPCA com teto de seis por cento. Marcador ${CANARY_POA}.`,
+  );
+  const spDoc = seedDoc(
+    hub,
+    owner,
+    SCOPE_SP,
+    "contrato-sp",
+    "Contrato da unidade SP",
+    `Cláusula de exclusividade regional por doze meses. Marcador ${CANARY_SP}.`,
+  );
+
+  const ana = org.addMember({ email: "ana@empresa.test", displayName: "Ana Souza" });
+  const bruno = org.addMember({ email: "bruno@empresa.test", displayName: "Bruno Lima" });
+  const carla = org.addMember({ email: "carla@empresa.test", displayName: "Carla Dias" });
+  org.createTeam({ slug: "todos", name: "Empresa inteira" });
+  org.createTeam({ slug: "poa", name: "Unidade POA" });
+  org.createTeam({ slug: "sp", name: "Unidade SP" });
+  for (const m of [ana, bruno]) org.addTeamMember("todos", m.id);
+  org.addTeamMember("poa", ana.id);
+  org.addTeamMember("sp", bruno.id);
+  org.grant({ team: "todos", scope: SCOPE_ALL, access: "read" });
+  org.grant({ team: "poa", scope: SCOPE_POA, access: "write" });
+  org.grant({ team: "sp", scope: SCOPE_SP, access: "read" });
+
+  return {
+    ana,
+    bruno,
+    carla,
+    poaDoc,
+    spDoc,
+    anaToken: org.issueToken(ana.id, { kind: "agent", label: "claude" }).token,
+    brunoToken: org.issueToken(bruno.id, { kind: "human", label: "navegador" }).token,
+    carlaToken: org.issueToken(carla.id).token,
+  };
+}
+
+describe("Relembra Studio company mode: member directory, per-person access and offboarding", () => {
+  test(
+    "member tokens see only granted scopes and are denied on every owner surface over HTTP and MCP",
+    async () => {
+      await withCompany(async (fx) => {
+        const { srv, hub, owner, ownerToken } = fx;
+        const c = seedCompany(fx);
+        await hub.relembra.note(owner, {
+          scope: "global",
+          text: `Nota pessoal do dono: ${CANARY_OWNER}`,
+          opId: "owner-private-note",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+
+        // Effective principal: write implies read, nothing owned, agent trust ceiling.
+        const me = await api(srv, c.anaToken, "GET", "/api/me");
+        expect(me.status).toBe(200);
+        expect(me.json).toEqual({
+          id: `member:${c.ana.id}`,
+          actorKind: "agent",
+          trustCeiling: "agent",
+          cleanRoomMode: "strict_mit",
+          readable: [SCOPE_ALL, SCOPE_POA],
+          writable: [SCOPE_POA],
+          owned: [],
+        });
+        const brunoMe = await api(srv, c.brunoToken, "GET", "/api/me");
+        expect((brunoMe.json as { actorKind: string }).actorKind).toBe("human");
+        expect((brunoMe.json as { writable: string[] }).writable).toEqual([]);
+        const carlaMe = await api(srv, c.carlaToken, "GET", "/api/me");
+        expect((carlaMe.json as { readable: string[] }).readable).toEqual([]);
+
+        // Search isolation between two units that share a company-wide scope.
+        const anaSearch = await api(srv, c.anaToken, "POST", "/api/search", {
+          query: asQuery(CANARY_POA, CANARY_SP, CANARY_ALL),
+        });
+        expect(anaSearch.status).toBe(200);
+        expect(anaSearch.text).toContain(CANARY_POA);
+        expect(anaSearch.text).toContain(CANARY_ALL);
+        expect(anaSearch.text).not.toContain(CANARY_SP);
+
+        const brunoSearch = await api(srv, c.brunoToken, "POST", "/api/search", {
+          query: asQuery(CANARY_POA, CANARY_SP),
+        });
+        expect(brunoSearch.text).toContain(CANARY_SP);
+        expect(brunoSearch.text).not.toContain(CANARY_POA);
+
+        const carlaSearch = await api(srv, c.carlaToken, "POST", "/api/search", {
+          query: asQuery(CANARY_POA, CANARY_SP, CANARY_ALL),
+        });
+        expect(carlaSearch.text).not.toContain(CANARY_POA);
+        expect(carlaSearch.text).not.toContain(CANARY_SP);
+        expect(carlaSearch.text).not.toContain(CANARY_ALL);
+
+        const foreignScope = await api(srv, c.anaToken, "POST", "/api/search", {
+          query: asQuery(CANARY_SP),
+          scopes: [SCOPE_SP],
+        });
+        expect(foreignScope.status).toBe(403);
+
+        // Write grants: Ana writes to her unit, Bruno (read-only) cannot write anywhere.
+        const anaIngest = await api(srv, c.anaToken, "POST", "/api/ingest", {
+          scope: SCOPE_POA,
+          title: "Ata da reunião POA",
+          text: "Decisão: renovar o contrato em março. Marcador ATA_POA_2020.",
+          whySaved: "Registrar a decisão da reunião semanal da unidade",
+        });
+        expect(anaIngest.status).toBe(201);
+        for (const scope of [SCOPE_SP, SCOPE_ALL, "global", "research/global"]) {
+          const denied = await api(srv, c.anaToken, "POST", "/api/ingest", {
+            scope,
+            title: "Tentativa fora do escopo",
+            text: "Conteúdo que não deve ser gravado fora do escopo concedido.",
+            whySaved: "Tentativa de escrita fora do escopo concedido",
+          });
+          expect(denied.status).toBe(403);
+        }
+        const brunoIngest = await api(srv, c.brunoToken, "POST", "/api/ingest", {
+          scope: SCOPE_SP,
+          title: "Tentativa somente leitura",
+          text: "Bruno tem apenas leitura e não pode gravar.",
+          whySaved: "Tentativa de escrita com concessão somente leitura",
+        });
+        expect(brunoIngest.status).toBe(403);
+        const fileImport = await api(srv, c.anaToken, "POST", "/api/ingest", {
+          scope: SCOPE_POA,
+          filePath: "/etc/hosts",
+          whySaved: "Tentativa de importar arquivo local do servidor",
+        });
+        expect(fileImport.status).toBeGreaterThanOrEqual(400);
+
+        // Owner-only surfaces are closed to members, human token included.
+        for (const token of [c.anaToken, c.brunoToken]) {
+          const scope = token === c.anaToken ? SCOPE_POA : SCOPE_SP;
+          const artifactId = token === c.anaToken ? c.poaDoc.artifact.id : c.spDoc.artifact.id;
+          const denials = [
+            await api(srv, token, "PUT", `/api/policies/${encodeURIComponent(scope)}`, {
+              allowExternalApis: true,
+            }),
+            await api(srv, token, "POST", "/api/purge/plan", { artifactId }),
+            await api(srv, token, "POST", "/api/purge/execute", {
+              artifactId,
+              confirmToken: "0".repeat(16),
+            }),
+            await api(srv, token, "GET", "/api/eval/runs"),
+            await api(srv, token, "POST", "/api/eval/run", {}),
+            await api(srv, token, "GET", "/api/relembra/wake?scope=global"),
+            await api(srv, token, "POST", "/api/relembra/find", {
+              query: asQuery(CANARY_OWNER),
+              scope: "global",
+            }),
+          ];
+          for (const d of denials) expect(d.status).toBe(403);
+        }
+
+        // A member can propose a fact in a writable scope, but only the owner promotes it.
+        const hit = (
+          (await api(srv, c.anaToken, "POST", "/api/search", { query: asQuery(CANARY_POA) }))
+            .json as {
+            hits: { itemId: string; spanId: string }[];
+          }
+        ).hits[0];
+        if (!hit) throw new Error("expected a POA hit");
+        const proposed = await api(srv, c.anaToken, "POST", "/api/facts", {
+          scope: SCOPE_POA,
+          itemId: hit.itemId,
+          spanId: hit.spanId,
+          proposedText: "Reajuste anual pelo IPCA com teto de 6%.",
+        });
+        expect(proposed.status).toBe(201);
+        const factId = (proposed.json as { fact: { id: string } }).fact.id;
+        const memberApprove = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          `/api/facts/${encodeURIComponent(factId)}/approve`,
+          {},
+        );
+        expect(memberApprove.status).toBe(403);
+        const ownerApprove = await api(
+          srv,
+          ownerToken,
+          "POST",
+          `/api/facts/${encodeURIComponent(factId)}/approve`,
+          {},
+        );
+        expect(ownerApprove.status).toBe(200);
+
+        // Audit: a member reads only their own trail, even inside a shared scope.
+        await api(srv, c.brunoToken, "POST", "/api/search", { query: asQuery(CANARY_ALL) });
+        const anaAudit = (await api(srv, c.anaToken, "GET", "/api/audit")).json as {
+          audit: { actor: string }[];
+        };
+        expect(anaAudit.audit.length).toBeGreaterThan(0);
+        expect(new Set(anaAudit.audit.map((a) => a.actor))).toEqual(
+          new Set([`member:${c.ana.id}`]),
+        );
+        const ownerAudit = (await api(srv, ownerToken, "GET", "/api/audit")).json as {
+          audit: { actor: string }[];
+        };
+        const ownerActors = new Set(ownerAudit.audit.map((a) => a.actor));
+        expect(ownerActors.has(`member:${c.ana.id}`)).toBe(true);
+        expect(ownerActors.has(`member:${c.bruno.id}`)).toBe(true);
+
+        // MCP: the per-person endpoint is confined to the same grants.
+        const discover = await api(srv, c.anaToken, "POST", "/mcp", {
+          jsonrpc: "2.0",
+          id: 9001,
+          method: "server/discover",
+        });
+        expect(
+          (discover.json as { result: { principal: { readable: string[] } } }).result.principal
+            .readable,
+        ).toEqual([SCOPE_ALL, SCOPE_POA]);
+        const mcpSearch = await mcpTool(srv, c.anaToken, "kb_search", {
+          query: asQuery(CANARY_POA, CANARY_SP),
+        });
+        expect(mcpSearch.isError).toBe(false);
+        expect(mcpSearch.text).toContain(CANARY_POA);
+        expect(mcpSearch.text).not.toContain(CANARY_SP);
+        const mcpDenied = [
+          await mcpTool(srv, c.anaToken, "kb_search", {
+            query: asQuery(CANARY_SP),
+            scopes: [SCOPE_SP],
+          }),
+          await mcpTool(srv, c.anaToken, "kb_zoom", { artifactId: c.spDoc.artifact.id }),
+          await mcpTool(srv, c.anaToken, "kb_refresh", { artifactId: c.spDoc.artifact.id }),
+          await mcpTool(srv, c.anaToken, "wake", { scope: "global" }),
+          await mcpTool(srv, c.anaToken, "find", {
+            query: asQuery(CANARY_OWNER),
+            scope: "global",
+          }),
+          await mcpTool(srv, c.anaToken, "note", { scope: "global", text: "nota indevida" }),
+          await mcpTool(srv, c.anaToken, "note", { scope: SCOPE_ALL, text: "nota indevida" }),
+          await mcpTool(srv, c.anaToken, "note", {
+            scope: SCOPE_POA,
+            text: "nota fixada indevida",
+            pinned: true,
+          }),
+          await mcpTool(srv, c.anaToken, "kb_ingest", {
+            scope: SCOPE_SP,
+            opId: "mcp-foreign-ingest",
+            whySaved: "Tentativa de ingestão em escopo alheio",
+            text: "conteúdo indevido",
+          }),
+        ];
+        for (const d of mcpDenied) expect(d.isError).toBe(true);
+
+        // Sweep: no member-reachable read surface leaks another unit's or the owner's content.
+        const forbidden = [CANARY_SP, CANARY_OWNER, c.spDoc.artifact.id];
+        const sweep: string[] = [];
+        for (const path of [
+          "/api/me",
+          "/api/artifacts",
+          "/api/jobs",
+          "/api/dossiers",
+          "/api/matrices",
+          "/api/facts",
+          "/api/policies",
+          "/api/audit",
+          "/api/cemetery",
+          "/api/relembra/stats",
+          "/api/relembra/wake",
+        ]) {
+          sweep.push((await api(srv, c.anaToken, "GET", path)).text);
+        }
+        const probe = `${asQuery(CANARY_SP, CANARY_OWNER)} exclusividade regional nota pessoal`;
+        sweep.push((await api(srv, c.anaToken, "POST", "/api/search", { query: probe })).text);
+        sweep.push((await api(srv, c.anaToken, "POST", "/api/brief", { topic: probe })).text);
+        sweep.push(
+          (await api(srv, c.anaToken, "POST", "/api/relembra/find", { query: probe })).text,
+        );
+        expect(STUDIO_TOOL_MANIFEST.length).toBe(14);
+        for (const tool of STUDIO_TOOL_MANIFEST) {
+          const res = await mcpTool(srv, c.anaToken, tool.name, { query: probe, topic: probe });
+          sweep.push(res.text);
+        }
+        for (const body of sweep) {
+          for (const needle of forbidden) expect(body).not.toContain(needle);
+        }
+        const foreignZoom = await api(
+          srv,
+          c.anaToken,
+          "GET",
+          `/api/zoom?artifactId=${encodeURIComponent(c.spDoc.artifact.id)}`,
+        );
+        expect(foreignZoom.status).toBeGreaterThanOrEqual(400);
+        expect(foreignZoom.text).not.toContain(CANARY_SP);
+
+        // Unknown and malformed bearer tokens stay unauthorized.
+        for (const bad of ["rsm_invalido", "", `${c.anaToken}x`]) {
+          expect((await api(srv, bad, "GET", "/api/me")).status).toBe(401);
+        }
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "offboarding denies the next call, ends live streams, voids tickets, and revocations apply across processes",
+    async () => {
+      await withCompany(async (fx) => {
+        const { srv, hub, owner, org, db, dbPath, vaultDir } = fx;
+        const c = seedCompany(fx);
+
+        // Attachment ticket issued to Ana before she is offboarded.
+        const withAttachment = hub.ingestExtractedArtifact(owner, {
+          opId: "seed-poa-attachment",
+          scope: SCOPE_POA,
+          modality: "video",
+          canonicalKey: "yt:orgTicketTest",
+          rawSubmittedRef: "https://youtu.be/orgTicketTest",
+          whySaved: "Anexo para provar que tíquetes morrem no desligamento",
+          title: "Treinamento POA",
+          items: [
+            {
+              itemKind: "video_keyframe",
+              text: "Slide de treinamento da unidade",
+              spans: [
+                {
+                  ordinal: 0,
+                  startOffset: 0,
+                  endOffset: 31,
+                  text: "Slide de treinamento da unidade",
+                  contextHeader: "Treinamento POA | @00:10:slide=1",
+                  textHash: "orgkfhash",
+                  sectionPath: "@00:10:slide=1",
+                  timeStartMs: 10_000,
+                  timeEndMs: 12_000,
+                  pageNumber: null,
+                  filePath: null,
+                  symbolName: null,
+                  keyframeAttachmentId: "att_org_1",
+                },
+              ],
+              attachments: [
+                {
+                  id: "att_org_1",
+                  sha256: "deadbeef",
+                  mime: "image/png",
+                  bytes: 14,
+                  filename: "slide.png",
+                  kind: "image",
+                  extractor: "macos_vision",
+                  rawData: Buffer.from("PNG_ORG_TICKET"),
+                },
+              ],
+            },
+          ],
+          extractorUsed: "yt_dlp",
+          ssrfPolicyOk: true,
+        });
+        const zoom = await api(
+          srv,
+          c.anaToken,
+          "GET",
+          `/api/zoom?artifactId=${encodeURIComponent(withAttachment.artifact.id)}&requestTicket=1`,
+        );
+        expect(zoom.status).toBe(200);
+        const ticketId = (zoom.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
+        if (!ticketId) throw new Error("expected ticketId");
+
+        const anaStream = await openSse(srv, c.anaToken);
+        await waitFor(() => anaStream.state.text.includes("event: snapshot"), "Ana snapshot");
+
+        // Same-process offboarding.
+        const disabled = org.disableMember("ana@empresa.test");
+        expect(disabled.status).toBe("disabled");
+        expect((await api(srv, c.anaToken, "GET", "/api/me")).status).toBe(401);
+        expect((await api(srv, c.anaToken, "GET", `/tickets/${ticketId}`)).status).toBe(401);
+        expect(
+          (
+            db.db
+              .prepare("SELECT count(*) AS n FROM attachment_ticket WHERE principal_id = ?")
+              .get(`member:${c.ana.id}`) as { n: number }
+          ).n,
+        ).toBe(0);
+        await waitFor(() => anaStream.state.ended, "Ana stream closed after offboarding");
+        const anaMcp = await api(srv, c.anaToken, "POST", "/mcp", {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        });
+        expect(anaMcp.status).toBe(401);
+
+        // Re-enabling never resurrects old credentials.
+        org.enableMember("ana@empresa.test");
+        expect((await api(srv, c.anaToken, "GET", "/api/me")).status).toBe(401);
+        const anaNewToken = org.issueToken(c.ana.id).token;
+        expect((await api(srv, anaNewToken, "GET", "/api/me")).status).toBe(200);
+
+        // Revoking a grant narrows a live stream instead of leaving it on stale scopes.
+        const brunoStream = await openSse(srv, c.brunoToken);
+        await waitFor(() => brunoStream.state.text.includes("event: snapshot"), "Bruno snapshot");
+        srv.sse.publish({
+          event: "upsert",
+          scope: SCOPE_SP,
+          entityKind: "probe",
+          data: { id: "antes-da-revogacao" },
+        });
+        await waitFor(
+          () => brunoStream.state.text.includes("antes-da-revogacao"),
+          "Bruno receives SP event while granted",
+        );
+        expect(org.revokeGrant({ team: "sp", scope: SCOPE_SP })).toBe(true);
+        const brunoAfter = await api(srv, c.brunoToken, "POST", "/api/search", {
+          query: asQuery(CANARY_SP),
+        });
+        expect(brunoAfter.text).not.toContain(CANARY_SP);
+        srv.sse.publish({
+          event: "upsert",
+          scope: SCOPE_SP,
+          entityKind: "probe",
+          data: { id: "depois-da-revogacao" },
+        });
+        srv.sse.publish({
+          event: "upsert",
+          scope: SCOPE_ALL,
+          entityKind: "probe",
+          data: { id: "evento-geral" },
+        });
+        await waitFor(
+          () => brunoStream.state.text.includes("evento-geral"),
+          "Bruno still receives company-wide events",
+        );
+        expect(brunoStream.state.text).not.toContain("depois-da-revogacao");
+
+        // Cross-process: the CLI disables Bruno while the server keeps running.
+        const cli = await runCli([
+          "org",
+          "member",
+          "disable",
+          "bruno@empresa.test",
+          "--db",
+          dbPath,
+          "--vault",
+          vaultDir,
+        ]);
+        expect(cli.code).toBe(0);
+        expect((await api(srv, c.brunoToken, "GET", "/api/me")).status).toBe(401);
+        await waitFor(() => brunoStream.state.ended, "Bruno stream closed by CLI offboarding");
+
+        // Token revocation is per credential.
+        const second = org.issueToken(c.ana.id, { label: "segundo dispositivo" });
+        const revoked = org.listTokens(c.ana.id).find((t) => t.label === "segundo dispositivo");
+        if (!revoked) throw new Error("expected second token");
+        expect(org.revokeToken(revoked.id)).toBe(true);
+        expect((await api(srv, second.token, "GET", "/api/me")).status).toBe(401);
+        expect((await api(srv, anaNewToken, "GET", "/api/me")).status).toBe(200);
+
+        // Every directory change leaves an authored trail.
+        const actions = new Set(org.listEvents(200).map((e) => e.action));
+        for (const action of [
+          "member.add",
+          "member.disable",
+          "member.enable",
+          "team.add",
+          "team.join",
+          "grant.set",
+          "grant.revoke",
+          "token.issue",
+          "token.revoke",
+        ]) {
+          expect(actions.has(action)).toBe(true);
+        }
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "adds the directory to an existing studio database in place and rejects invalid input",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rst-org-upgrade-"));
+      const dbPath = join(dir, "studio.db");
+      const vaultDir = join(dir, "vault");
+      try {
+        const first = openStudioDatabase({ dbPath, vaultDir });
+        const hub = new StudioHub({ studioDb: first });
+        seedDoc(hub, ownerPrincipal(), SCOPE_ALL, "pre-existente", "Documento anterior", "Linha.");
+        const orgTablesBefore = first.db
+          .prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'org_%'")
+          .get() as { n: number };
+        expect(orgTablesBefore.n).toBe(0);
+        await first.close();
+
+        const reopened = openStudioDatabase({ dbPath, vaultDir });
+        try {
+          const org = new OrgDirectory(reopened.db, { actor: "upgrade-test" });
+          new OrgDirectory(reopened.db, { actor: "upgrade-test" });
+          const tables = (
+            reopened.db
+              .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'org_%'")
+              .all() as { name: string }[]
+          )
+            .map((r) => r.name)
+            .sort();
+          expect(tables).toEqual([
+            "org_event",
+            "org_grant",
+            "org_member",
+            "org_state",
+            "org_team",
+            "org_team_member",
+            "org_token",
+          ]);
+          expect(
+            (reopened.db.prepare("SELECT count(*) AS n FROM artifact").get() as { n: number }).n,
+          ).toBe(1);
+          const integrity = reopened.checkIntegrity();
+          expect(integrity.dbOk && integrity.ftsOk).toBe(true);
+          expect(integrity.foreignKeys).toBe(1);
+
+          const ana = org.addMember({ email: "Ana@Empresa.Test", displayName: "Ana" });
+          expect(ana.email).toBe("ana@empresa.test");
+          expect(() => org.addMember({ email: "ana@empresa.test", displayName: "Dup" })).toThrow();
+          const longEmail = `${"x".repeat(260)}@e.test`;
+          for (const email of ["", "sem-arroba", "a@b", longEmail, "a b@e.test"]) {
+            expect(() => org.addMember({ email, displayName: "Inválido" })).toThrow();
+          }
+          expect(() => org.addMember({ email: "ok@e.test", displayName: "" })).toThrow();
+          expect(() => org.createTeam({ slug: "Com Espaço", name: "x" })).toThrow();
+          org.createTeam({ slug: "time", name: "Time" });
+          expect(() => org.createTeam({ slug: "time", name: "Duplicado" })).toThrow();
+          for (const scope of ["", " ", "com espaço", "a\nb", "x".repeat(300)]) {
+            expect(() => org.grant({ member: ana.id, scope, access: "read" })).toThrow();
+          }
+          expect(() =>
+            org.grant({ member: ana.id, scope: "empresa/x", access: "admin" as never }),
+          ).toThrow();
+          expect(() =>
+            org.grant({ team: "inexistente", scope: "empresa/x", access: "read" }),
+          ).toThrow();
+          expect(() => org.issueToken("ninguem@e.test")).toThrow();
+
+          // Re-granting replaces the access level instead of stacking rows.
+          org.grant({ member: ana.id, scope: "empresa/x", access: "write" });
+          org.grant({ member: ana.id, scope: "empresa/x", access: "read" });
+          expect(org.effectiveAccess(ana.id)).toEqual({ readable: ["empresa/x"], writable: [] });
+          expect(org.listGrants({ member: ana.id }).length).toBe(1);
+
+          // Tokens are stored hashed: the raw secret never reaches the database files.
+          const issued = org.issueToken(ana.id, { label: "claude" });
+          expect(issued.token.startsWith("rsm_")).toBe(true);
+          reopened.walCheckpointTruncate();
+          for (const file of readdirSync(dir)) {
+            if (!file.startsWith("studio.db")) continue;
+            expect(readFileSync(join(dir, file)).includes(Buffer.from(issued.token))).toBe(false);
+          }
+          expect(JSON.stringify(org.listTokens(ana.id))).not.toContain(issued.token);
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "public origin mode admits members through the proxy host and keeps owner credentials on loopback",
+    async () => {
+      await withCompany(
+        async (fx) => {
+          const { srv, ownerToken } = fx;
+          const c = seedCompany(fx);
+          const publicHost = "brain.empresa.test";
+
+          const member = await rawGet(srv.port, "/api/me", {
+            Host: publicHost,
+            Origin: `https://${publicHost}`,
+            Authorization: `Bearer ${c.anaToken}`,
+          });
+          expect(member.status).toBe(200);
+
+          const ownerViaProxy = await rawGet(srv.port, "/api/me", {
+            Host: publicHost,
+            Authorization: `Bearer ${ownerToken}`,
+          });
+          expect(ownerViaProxy.status).toBe(403);
+          const ownerLoopback = await rawGet(srv.port, "/api/me", {
+            Host: `127.0.0.1:${srv.port}`,
+            Authorization: `Bearer ${ownerToken}`,
+          });
+          expect(ownerLoopback.status).toBe(200);
+
+          const launchCode = srv.issueLaunchCode(ownerToken);
+          const launchViaProxy = await rawGet(srv.port, `/auth/launch?code=${launchCode}`, {
+            Host: publicHost,
+          });
+          expect(launchViaProxy.status).toBe(404);
+          const launchLoopback = await rawGet(srv.port, `/auth/launch?code=${launchCode}`, {
+            Host: `127.0.0.1:${srv.port}`,
+          });
+          expect(launchLoopback.status).toBe(302);
+
+          for (const headers of [
+            { Host: "outro.empresa.test" },
+            { Host: `${publicHost}:8443` },
+            { Host: publicHost, Origin: "https://evil.example" },
+            { Host: publicHost, Origin: `http://${publicHost}` },
+          ]) {
+            const res = await rawGet(srv.port, "/api/health", headers);
+            expect(res.status).toBe(403);
+          }
+        },
+        { publicOrigin: "https://brain.empresa.test" },
+      );
+
+      // Only an exact https origin is accepted.
+      const dir = mkdtempSync(join(tmpdir(), "rst-org-origin-"));
+      const db = openStudioDatabase({ dbPath: join(dir, "s.db"), vaultDir: join(dir, "vault") });
+      try {
+        const hub = new StudioHub({ studioDb: db });
+        for (const bad of [
+          "http://brain.empresa.test",
+          "https://brain.empresa.test/caminho",
+          "https://user:pw@brain.empresa.test",
+          "https://*.empresa.test",
+          "https://brain.empresa.test?x=1",
+          "https://127.0.0.1",
+          "https://localhost:4318",
+          "brain.empresa.test",
+          "",
+        ]) {
+          await expect(
+            startStudioHttpServer({
+              hub,
+              tokenStore: new TokenPolicyStore(),
+              port: 0,
+              publicOrigin: bad,
+            }),
+          ).rejects.toThrow();
+        }
+      } finally {
+        await db.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "CLI onboards a team from CSV, issues a token once, and the server honors it",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rst-org-cli-"));
+      const dbPath = join(dir, "studio.db");
+      const vaultDir = join(dir, "vault");
+      const paths = ["--db", dbPath, "--vault", vaultDir];
+      try {
+        const csv = join(dir, "membros.csv");
+        writeFileSync(
+          csv,
+          [
+            "email,name,teams",
+            'ana@empresa.test,"Souza, Ana",todos;poa',
+            "bruno@empresa.test,Bruno Lima,todos;sp",
+            "carla@empresa.test,Carla Dias,",
+            "",
+          ].join("\n"),
+        );
+        const imported = await runCli(["org", "member", "import", "--csv", csv, ...paths]);
+        expect(imported.code).toBe(0);
+        expect(JSON.parse(imported.out)).toEqual({
+          created: 3,
+          updated: 0,
+          teamsCreated: 3,
+          memberships: 4,
+        });
+        // Importing the same file again is idempotent.
+        const again = await runCli(["org", "member", "import", "--csv", csv, ...paths]);
+        expect(JSON.parse(again.out)).toEqual({
+          created: 0,
+          updated: 3,
+          teamsCreated: 0,
+          memberships: 0,
+        });
+
+        for (const args of [
+          ["org", "grant", "--team", "todos", "--scope", SCOPE_ALL, "--access", "read"],
+          ["org", "grant", "--team", "poa", "--scope", SCOPE_POA, "--access", "write"],
+          [
+            "org",
+            "grant",
+            "--member",
+            "carla@empresa.test",
+            "--scope",
+            SCOPE_SP,
+            "--access",
+            "read",
+          ],
+        ]) {
+          expect((await runCli([...args, ...paths])).code).toBe(0);
+        }
+        const bad = await runCli([
+          "org",
+          "grant",
+          "--team",
+          "nao-existe",
+          "--scope",
+          SCOPE_ALL,
+          "--access",
+          "read",
+          ...paths,
+        ]);
+        expect(bad.code).not.toBe(0);
+
+        const access = JSON.parse(
+          (await runCli(["org", "access", "--member", "ana@empresa.test", ...paths])).out,
+        ) as { readable: string[]; writable: string[] };
+        expect(access).toMatchObject({ readable: [SCOPE_ALL, SCOPE_POA], writable: [SCOPE_POA] });
+        const whoSees = JSON.parse(
+          (await runCli(["org", "access", "--scope", SCOPE_SP, ...paths])).out,
+        ) as { members: { email: string; access: string; via: string }[] };
+        expect(whoSees.members).toEqual([
+          { email: "carla@empresa.test", access: "read", via: "direct" },
+        ]);
+
+        const issued = JSON.parse(
+          (
+            await runCli([
+              "org",
+              "token",
+              "issue",
+              "--member",
+              "ana@empresa.test",
+              "--label",
+              "claude",
+              ...paths,
+            ])
+          ).out,
+        ) as { token: string; tokenId: string };
+        expect(issued.token.startsWith("rsm_")).toBe(true);
+        const listed = (
+          await runCli(["org", "token", "list", "--member", "ana@empresa.test", ...paths])
+        ).out;
+        expect(listed).toContain(issued.tokenId);
+        expect(listed).not.toContain(issued.token);
+
+        const stats = JSON.parse((await runCli(["org", "stats", ...paths])).out) as Record<
+          string,
+          number
+        >;
+        expect(stats).toMatchObject({ members: 3, activeMembers: 3, teams: 3, activeTokens: 1 });
+
+        // The server, started later on the same database, honors the CLI-issued credential.
+        const db = openStudioDatabase({ dbPath, vaultDir });
+        try {
+          const hub = new StudioHub({ studioDb: db });
+          const srv = await startStudioHttpServer({
+            hub,
+            tokenStore: new TokenPolicyStore(),
+            port: 0,
+            orgDirectory: new OrgDirectory(db.db),
+          });
+          try {
+            const me = await api(srv, issued.token, "GET", "/api/me");
+            expect(me.status).toBe(200);
+            expect((me.json as { readable: string[] }).readable).toEqual([SCOPE_ALL, SCOPE_POA]);
+          } finally {
+            await srv.close();
+          }
+        } finally {
+          await db.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});

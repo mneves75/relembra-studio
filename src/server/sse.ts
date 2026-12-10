@@ -10,17 +10,28 @@ export interface SseEventMessage {
   readonly data: unknown;
 }
 
+/** Re-resolves a stream's principal; `undefined` means its credential no longer works. */
+export type SsePrincipalResolver = () => StudioPrincipal | undefined;
+
 interface SseClient {
   readonly id: string;
   readonly res: ServerResponse;
-  readonly principal: StudioPrincipal;
+  principal: StudioPrincipal;
+  readonly resolve: SsePrincipalResolver | undefined;
+}
+
+export interface SseBrokerOptions {
+  /** Runs before every publish so revoked access is dropped before an event is written. */
+  readonly beforePublish?: (() => void) | undefined;
 }
 
 export class SseBroker {
   private readonly clients = new Map<string, SseClient>();
   private readonly heartbeat: ReturnType<typeof setInterval>;
+  private readonly beforePublish: (() => void) | undefined;
 
-  constructor() {
+  constructor(options: SseBrokerOptions = {}) {
+    this.beforePublish = options.beforePublish;
     this.heartbeat = setInterval(() => {
       for (const client of this.clients.values()) {
         try {
@@ -33,7 +44,16 @@ export class SseBroker {
     this.heartbeat.unref();
   }
 
-  subscribe(res: ServerResponse, principal: StudioPrincipal, hub: StudioHub): void {
+  /**
+   * `resolve` is given for principals whose access can change while the stream is open
+   * (directory members); static owner and agent principals omit it.
+   */
+  subscribe(
+    res: ServerResponse,
+    principal: StudioPrincipal,
+    hub: StudioHub,
+    resolve?: SsePrincipalResolver,
+  ): void {
     const id = `sse_${randomUUID()}`;
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -42,7 +62,7 @@ export class SseBroker {
       "X-Accel-Buffering": "no",
     });
 
-    const client: SseClient = { id, res, principal };
+    const client: SseClient = { id, res, principal, resolve };
     this.clients.set(id, client);
 
     const snapshot = {
@@ -60,7 +80,34 @@ export class SseBroker {
     });
   }
 
+  /**
+   * Re-resolves every revocable stream: a stream whose credential died is ended, and one whose
+   * grants changed continues with the new scopes. A resolver that throws ends the stream.
+   */
+  revalidate(): void {
+    for (const client of [...this.clients.values()]) {
+      if (!client.resolve) continue;
+      let next: StudioPrincipal | undefined;
+      try {
+        next = client.resolve();
+      } catch {
+        next = undefined;
+      }
+      if (next) {
+        client.principal = next;
+        continue;
+      }
+      this.clients.delete(client.id);
+      try {
+        client.res.end();
+      } catch {
+        // already closed
+      }
+    }
+  }
+
   publish(msg: SseEventMessage): void {
+    this.beforePublish?.();
     for (const client of this.clients.values()) {
       if (
         client.principal.readable.includes(msg.scope) ||
