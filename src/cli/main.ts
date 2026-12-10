@@ -13,6 +13,7 @@ import { startMcpStdioTransport } from "../mcp/stdio.js";
 import { generateCsprngToken, TokenPolicyStore } from "../security/policy.js";
 import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
+import { STUDIO_VERSION } from "../version.js";
 
 function getFlag(argv: readonly string[], name: string): string | undefined {
   const idx = argv.indexOf(`--${name}`);
@@ -102,7 +103,7 @@ function discoverOwnerScopes(db: DatabaseSync, requestedScope: string): string[]
 }
 
 function printHelp(): void {
-  console.log(`Relembra Studio v0.1.0 — Segundo cérebro local-first & Hub de pesquisa
+  console.log(`Relembra Studio v${STUDIO_VERSION} — Segundo cérebro local-first & Hub de pesquisa
 
 Uso:
   relembra-studio <comando> [opções]

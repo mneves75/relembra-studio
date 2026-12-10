@@ -5,6 +5,7 @@ import { escapeXmlEvidence } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { LicenseFirewallError } from "../security/policy.js";
 import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
+import { STUDIO_VERSION } from "../version.js";
 import {
   STUDIO_MCP_INSTRUCTIONS,
   STUDIO_MCP_PROTOCOL_VERSION,
@@ -177,7 +178,7 @@ export class StudioMcpDispatcher {
           tools: { listChanged: false },
           tasks: { list: true, cancel: true },
         },
-        serverInfo: { name: "relembra-studio", version: "0.1.0" },
+        serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         instructions: STUDIO_MCP_INSTRUCTIONS,
       };
     }
@@ -192,7 +193,7 @@ export class StudioMcpDispatcher {
           tools: { listChanged: false },
           tasks: { list: true, cancel: true },
         },
-        serverInfo: { name: "relembra-studio", version: "0.1.0" },
+        serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         principal: {
           id: principal.id,
           actorKind: principal.actorKind,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { generateCsprngToken } from "../src/security/policy.js";
 import type { StudioPrincipal } from "../src/types.js";
+import { STUDIO_VERSION } from "../src/version.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distCli = join(root, "dist", "cli", "main.js");
@@ -62,6 +63,13 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
       try {
         const init = await rpc(1, "initialize");
         expect((init["result"] as { protocolVersion: string }).protocolVersion).toBe("2026-07-28");
+        expect((init["result"] as { serverInfo?: { version?: string } }).serverInfo?.version).toBe(
+          STUDIO_VERSION,
+        );
+        const pkgJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+          version: string;
+        };
+        expect(pkgJson.version).toBe(STUDIO_VERSION);
 
         const ingest = await rpc(2, "tools/call", {
           name: "kb_ingest",

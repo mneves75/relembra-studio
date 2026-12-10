@@ -20,3 +20,4 @@ export * from "./security/vault.js";
 export * from "./server/http.js";
 export * from "./server/sse.js";
 export * from "./types.js";
+export * from "./version.js";

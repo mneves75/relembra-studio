@@ -1,0 +1,64 @@
+# Relembra Studio (`v0.2.0`)
+
+Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](../relembra) (`file:../relembra`) sem dependências externas de runtime.
+
+## Arquitetura em 3 camadas
+
+1. **Camada 1 — Fontes brutas, snapshots e evidências imutáveis (`sql/schema.sql`):** artigos web, links, PDFs/arXiv, vídeos (`yt-dlp` + transcrição/keyframes), repositórios GitHub (`commit_sha`, árvore de símbolos/docs e classificação SPDX por revisão) e notas de agentes, com snapshots em cofre privado AES-256-GCM (`~/.relembra-studio/vault`) e tíquetes de download one-shot (`120 s`).
+2. **Camada 2 — Dossiês, matrizes comparativas e busca escopada:** busca lexical BM25 + trigram (e interface `Embedder` `int8`/RRF opcional) isolada por escopo e licença, dossiês com `auto-stale` automático por triggers SQL quando alguma fonte muda e matrizes comparativas ancoradas em spans exatos.
+3. **Camada 3 — Memória curada no `relembra`:** promoção explícita de fatos candidatos (`kb_promote_candidate`) reservada ao proprietário humano, coexistindo no mesmo arquivo SQLite (`PRAGMA foreign_keys = ON`, `recursive_triggers = ON`, `journal_mode = WAL`, `synchronous = FULL`, `secure_delete = ON`).
+
+## Quickstart local
+
+```sh
+cd /Users/mneves/dev/relembra-hq/relembra-studio
+bun install
+bun run build
+```
+
+Conectar diretamente ao banco atual do `relembra` (`~/.relembra/relembra.db`) mantendo o cofre de snapshots separado em `~/.relembra-studio/vault`, e abrir o Google Chrome autenticado via código descartável de 60 s:
+
+```sh
+env -u NODE_OPTIONS node dist/cli/main.js serve --use-relembra --port 4318 --open --browser chrome --print-token
+```
+
+Ou inicializar/servir um banco dedicado isolado (`~/.relembra-studio/studio.db`):
+
+```sh
+env -u NODE_OPTIONS node dist/cli/main.js init
+env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
+```
+
+## Principais comandos CLI
+
+- `relembra-studio init [--db path | --use-relembra] [--vault dir]` — inicializa schema v3.1 e cofre privado (`0700`).
+- `relembra-studio serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok] [--agent-token tok]` — sobe UI Web + SSE + Streamable HTTP `/mcp` estritamente em `127.0.0.1` com separação entre `ownerToken` e `mcpAgentToken` e códigos one-shot em `GET /auth/launch`.
+- `relembra-studio mcp [--scope research/global] [--use-relembra | --owner]` — transporte MCP `2026-07-28` em `stdio` (14 ferramentas: `wake`, `find`, `brief`, `note`, `retract` + `kb_ingest`, `kb_status`, `kb_search`, `kb_brief`, `kb_zoom`, `kb_compare`, `kb_dossier`, `kb_refresh`, `kb_promote_candidate`).
+- `relembra-studio add [--url u | --text t | --file f] --why "<motivo >= 12 chars>"` — captura manual local.
+- `relembra-studio refresh <artifactId>` — verifica upstream por `ETag` ou `git ls-remote` via proxy anti-SSRF.
+- `relembra-studio purge <artifactId> [--confirm TOKEN_16_HEX]` — apaga artefato nas 4 etapas (inclui redação no `relembra`, limpeza de dossiês derivados, shred pós-commit de envelopes AES-256-GCM, `VACUUM` e `wal_checkpoint(TRUNCATE)` após o ledger).
+- `relembra-studio eval [--json]` — executa a suíte determinística congelada de `40` perguntas × `13` categorias comparando Hub vs `grep` via teste exato de McNemar.
+- `relembra-studio doctor [--use-relembra | --db ...]` — valida integridade SQLite, índices FTS5 e PRAGMAs obrigatórios.
+- `relembra-studio mcp-config [--port 4318]` — gera snippets JSON para clientes MCP (`stdio` e HTTP usando `<COLE_SEU_MCP_AGENT_TOKEN>`).
+
+## Modelo de segurança e backup
+
+- **Anti-SSRF e DNS Rebinding:** `resolveAndPinFetch` e o proxy local `startSsrfPinningProxy` (usado por `git` e `yt-dlp`) bloqueiam loopback, RFC1918, Tailscale CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), IPv4-mapped/translated, NAT64 e redirecionamentos não-públicos.
+- **CVE-2025-66414 & Auth:** `validateHostAndOrigin` exige `Host`/`Origin` com porta exata em `127.0.0.1`/`localhost`; `GET /auth/launch` aceita apenas código CSPRNG de uso único (TTL 60 s) e redireciona com `Referrer-Policy: no-referrer`; tokens de agente são bloqueados para aprovação no `relembra`, `eval` e purga.
+- **CaMeL & SPDX:** saídas MCP aplicam escape XML unificado (`escapeCaMeLValue`) em conteúdo estruturado e texto plano; `PERMISSIVE_SPDX_ALLOWLIST` falha fechado em `"unknown"` e grava `clean_room_tier` imutável por revisão de `item`.
+- **Backup e restauração do `relembra.db`:**
+
+```sh
+sqlite3 ~/.relembra/relembra.db ".backup '~/.relembra-studio/backups/relembra-pre-studio-20261209.db'" && chmod 0600 ~/.relembra-studio/backups/relembra-pre-studio-20261209.db
+```
+
+## Verificações
+
+```sh
+env -u NODE_OPTIONS bun run build
+env -u NODE_OPTIONS bun run typecheck
+env -u NODE_OPTIONS bun run lint
+env -u NODE_OPTIONS bun test
+env -u NODE_OPTIONS bun run test:node
+gitleaks git .
+```
