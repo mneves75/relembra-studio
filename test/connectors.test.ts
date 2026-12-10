@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -871,6 +879,202 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
     } finally {
       secSrv.close();
       rmSync(errDir, { recursive: true, force: true });
+    }
+  });
+
+  test("regression M-02/M-07/SEC-14: pre-checkout tree-wide licenses, full-file SPDX lines, refresh rate limit & upload magic validation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-m02-full-"));
+    try {
+      const seedEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const mkBare = (name: string, buildFn: (workDir: string) => void): string => {
+        const bare = join(dir, `${name}.git`);
+        const work = join(dir, `${name}-work`);
+        mkdirSync(bare, { recursive: true });
+        mkdirSync(work, { recursive: true });
+        execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: bare, env: seedEnv });
+        execFileSync("git", ["init", "-b", "main"], { cwd: work, env: seedEnv });
+        buildFn(work);
+        execFileSync("git", ["add", "."], { cwd: work, env: seedEnv });
+        execFileSync("git", ["commit", "-m", "seed"], { cwd: work, env: seedEnv });
+        execFileSync("git", ["remote", "add", "origin", bare], { cwd: work, env: seedEnv });
+        execFileSync("git", ["push", "origin", "main"], { cwd: work, env: seedEnv });
+        return bare;
+      };
+
+      // 1. Root MIT + hidden subordinate vendor/sub/COPYING (GPL-3.0) outside 60-code/20-doc slice MUST be found pre-checkout
+      const hiddenCopyleftBare = mkBare("vendor-copyleft", (w) => {
+        writeFileSync(
+          join(w, "LICENSE"),
+          "MIT License\nPermission is hereby granted, free of charge, MIT.",
+        );
+        mkdirSync(join(w, "vendor", "hidden"), { recursive: true });
+        writeFileSync(
+          join(w, "vendor", "hidden", "COPYING"),
+          "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
+        );
+        mkdirSync(join(w, "src"), { recursive: true });
+        for (let i = 0; i < 65; i++) {
+          writeFileSync(
+            join(w, "src", `mod_${String(i).padStart(2, "0")}.ts`),
+            `export function f${i}(): number { return ${i}; }\n`,
+          );
+        }
+      });
+
+      const subRes = await extractGitHubRepo({
+        rawUrl: hiddenCopyleftBare,
+        cleanRoomMode: "standard",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      expect(subRes.kind).toBe("ok");
+      if (subRes.kind === "ok") {
+        expect(subRes.data.declaredCleanRoomTier).toBe("strong_copyleft");
+      }
+
+      // 2. Inline SPDX past line 40 AND >80 char prefix evasion fail closed
+      const lateInlineBare = mkBare("late-inline", (w) => {
+        writeFileSync(
+          join(w, "LICENSE"),
+          "MIT License\nPermission is hereby granted, free of charge, MIT.",
+        );
+        mkdirSync(join(w, "src"), { recursive: true });
+        const pad = "\n".repeat(60);
+        writeFileSync(
+          join(w, "src", "hidden.ts"),
+          `${pad}// SPDX-License-Identifier: AGPL-3.0-only\nexport const x = 1;\n`,
+        );
+      });
+      const lateRes = await extractGitHubRepo({
+        rawUrl: lateInlineBare,
+        cleanRoomMode: "standard",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      if (lateRes.kind === "ok") {
+        expect(lateRes.data.declaredCleanRoomTier).toBe("strong_copyleft");
+      }
+
+      const prefixEvadeBare = mkBare("prefix-evade", (w) => {
+        writeFileSync(
+          join(w, "LICENSE"),
+          "MIT License\nPermission is hereby granted, free of charge, MIT.",
+        );
+        mkdirSync(join(w, "src"), { recursive: true });
+        writeFileSync(
+          join(w, "src", "trick.ts"),
+          `// SPDX-License-Identifier: MIT${" ".repeat(90)}AND GPL-3.0-only\nexport const y = 1;\n`,
+        );
+      });
+      const prefixRes = await extractGitHubRepo({
+        rawUrl: prefixEvadeBare,
+        cleanRoomMode: "standard",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      if (prefixRes.kind === "ok") {
+        expect(prefixRes.data.declaredCleanRoomTier).not.toBe("permissive");
+      }
+
+      // 3. Symlinked root LICENSE MUST fail closed (never permissive)
+      const symlinkBare = mkBare("symlink-lic", (w) => {
+        writeFileSync(join(w, "README.md"), "# Symlinked License Repo\n");
+        symlinkSync("README.md", join(w, "LICENSE"));
+      });
+      const symRes = await extractGitHubRepo({
+        rawUrl: symlinkBare,
+        cleanRoomMode: "standard",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      if (symRes.kind === "ok") {
+        expect(symRes.data.declaredCleanRoomTier).toBe("unknown");
+      }
+
+      // 4. SEC-14: Non-PDF upload rejected BEFORE pdftotext cliRunner executes, and NUL local_doc rejected
+      let pdfToolCalled = false;
+      await expect(
+        extractPdfArtifact({
+          rawBytes: Buffer.from("\x7fELF\x02\x01\x01\x00not a pdf at all"),
+          runtime: {
+            cliRunner: async () => {
+              pdfToolCalled = true;
+              return { code: 0, stdout: "should not run", stderr: "" };
+            },
+          },
+        }),
+      ).rejects.toThrow(RangeError);
+      expect(pdfToolCalled).toBe(false);
+
+      // 5. Runner upload format validation + shared concurrency limit across refreshArtifact
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const owner = makePrincipal("m-refresh", ["research/global"], "standard");
+        await expect(
+          new IngestJobRunner({ hub }).submitAndWait(owner, {
+            scope: "research/global",
+            opId: "op-bad-pdf-upload",
+            modality: "pdf_paper",
+            rawBytesBase64: Buffer.from("<html>definitely not a PDF</html>").toString("base64"),
+            whySaved: "Verify non-PDF payload fails upload format gate",
+          }),
+        ).rejects.toThrow(RangeError);
+
+        await expect(
+          new IngestJobRunner({ hub }).submitAndWait(owner, {
+            scope: "research/global",
+            opId: "op-bad-local-nul",
+            modality: "local_doc",
+            rawBytesBase64: Buffer.from([0x41, 0x00, 0x42, 0x43]).toString("base64"),
+            whySaved: "Verify binary NUL upload fails local_doc validation",
+          }),
+        ).rejects.toThrow(RangeError);
+
+        const artIng = hub.ingestExtractedArtifact(owner, {
+          opId: "op-refresh-limit",
+          scope: "research/global",
+          modality: "web_article",
+          canonicalKey: "url:https://example.com/refresh-bound",
+          canonicalUrl: "https://example.com/refresh-bound",
+          rawSubmittedRef: "https://example.com/refresh-bound",
+          whySaved: "Verify refreshArtifact obeys shared principal concurrency cap",
+          title: "Refresh Target",
+          items: [{ itemKind: "web_article", text: "body", spans: [] }],
+          extractorUsed: "local_readability",
+          ssrfPolicyOk: true,
+        });
+
+        let releaseRefresh!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseRefresh = r;
+        });
+        const boundedRunner = new IngestJobRunner({
+          hub,
+          maxConcurrentJobsPerPrincipal: 1,
+        });
+        const slowRef = boundedRunner.refreshArtifact(owner, artIng.artifact.id, {
+          allowLoopbackForTests: true,
+          customFetcher: async () => {
+            await gate;
+            return { status: 304, headers: {}, body: Buffer.alloc(0) };
+          },
+        });
+        await expect(boundedRunner.refreshArtifact(owner, artIng.artifact.id)).rejects.toThrow(
+          IngestRateLimitError,
+        );
+        releaseRefresh();
+        await slowRef;
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

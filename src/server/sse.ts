@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { StudioHub } from "../db/hub.js";
+import { canPrincipalViewJob } from "../security/policy.js";
 import type { StudioPrincipal } from "../types.js";
 
 export interface SseEventMessage {
@@ -8,6 +9,8 @@ export interface SseEventMessage {
   readonly scope: string;
   readonly entityKind: string;
   readonly data: unknown;
+  readonly authorPrincipalId?: string | undefined;
+  readonly ownerOnly?: boolean | undefined;
 }
 
 /** Re-resolves a stream's principal; `undefined` means its credential no longer works. */
@@ -109,10 +112,18 @@ export class SseBroker {
   publish(msg: SseEventMessage): void {
     this.beforePublish?.();
     for (const client of this.clients.values()) {
-      if (
-        client.principal.readable.includes(msg.scope) ||
-        client.principal.owned.includes(msg.scope)
-      ) {
+      let allowed = false;
+      if (msg.ownerOnly === true) {
+        allowed =
+          client.principal.actorKind === "human" && client.principal.owned.includes(msg.scope);
+      } else if (msg.entityKind === "job_upsert" || msg.authorPrincipalId !== undefined) {
+        allowed = canPrincipalViewJob(client.principal, msg.scope, msg.authorPrincipalId ?? "");
+      } else {
+        allowed =
+          client.principal.readable.includes(msg.scope) ||
+          client.principal.owned.includes(msg.scope);
+      }
+      if (allowed) {
         this.sendRaw(client, msg.event, {
           scope: msg.scope,
           entityKind: msg.entityKind,

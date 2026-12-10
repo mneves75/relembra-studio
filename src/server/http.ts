@@ -20,18 +20,19 @@ import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import type { OrgDirectory } from "../org/directory.js";
-import { redactUrlsInText } from "../security/canonicalize.js";
 import {
   LicenseFirewallError,
   type TokenPolicyStore,
   validateHostAndOrigin,
 } from "../security/policy.js";
-import { scanAndRedactSecrets } from "../security/secrets.js";
+import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
+import { STUDIO_VERSION } from "../version.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
+const MAX_DENIAL_EVENTS_PER_MINUTE = 120;
 const FORWARDING_HEADERS = [
   "forwarded",
   "x-forwarded-for",
@@ -216,11 +217,50 @@ export async function startStudioHttpServer(
       if (entry.expiresAt <= now) launchCodes.delete(k);
     }
   };
+  // Denials can be provoked by unauthenticated clients, so they may not cost one row each: past
+  // the minute's budget they are counted, and the next minute opens with a single summary row.
+  let denialWindowStart = 0;
+  let denialsRecorded = 0;
+  let denialsSuppressed = 0;
+  const recordSecEventSafe = (entry: Parameters<StudioHub["recordSecurityEvent"]>[0]) => {
+    try {
+      if (entry.outcome === "denied") {
+        const now = Date.now();
+        if (now - denialWindowStart >= 60_000) {
+          if (denialsSuppressed > 0) {
+            options.hub.recordSecurityEvent({
+              actor: "server",
+              eventType: "security_events_suppressed",
+              outcome: "denied",
+              detail: `count=${denialsSuppressed}`,
+            });
+          }
+          denialWindowStart = now;
+          denialsRecorded = 0;
+          denialsSuppressed = 0;
+        }
+        if (denialsRecorded >= MAX_DENIAL_EVENTS_PER_MINUTE) {
+          denialsSuppressed += 1;
+          return;
+        }
+        denialsRecorded += 1;
+      }
+      options.hub.recordSecurityEvent(entry);
+    } catch {
+      // ignore audit failure on closed DB
+    }
+  };
   const issueLaunchCode = (bearerToken: string, ttlMs = 60_000): string => {
     const now = Date.now();
     pruneExpiredLaunchCodes(now);
     const code = randomBytes(24).toString("base64url");
     launchCodes.set(code, { bearerToken, expiresAt: now + Math.max(1_000, ttlMs) });
+    recordSecEventSafe({
+      actor: "owner",
+      eventType: "launch_code_issued",
+      outcome: "ok",
+      detail: `ttl_ms=${Math.max(1_000, ttlMs)}`,
+    });
     return code;
   };
   const runner = new IngestJobRunner({
@@ -233,6 +273,7 @@ export async function startStudioHttpServer(
         scope: ev.scope,
         entityKind: ev.kind,
         data: { id: ev.id },
+        ...(ev.kind === "job_upsert" ? { authorPrincipalId: ev.principalId } : {}),
       });
     },
   });
@@ -270,6 +311,12 @@ export async function startStudioHttpServer(
         : getAllowedHostsAndOrigins();
       const hostCheck = validateHostAndOrigin(req.headers, new Set(hosts), new Set(origins));
       if (!hostCheck.ok) {
+        recordSecEventSafe({
+          actor: "anonymous",
+          eventType: "host_origin_denied",
+          outcome: "denied",
+          detail: hostCheck.reason,
+        });
         sendJson(res, 403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
         return;
       }
@@ -280,6 +327,11 @@ export async function startStudioHttpServer(
         !viaPublic &&
         FORWARDING_HEADERS.some((name) => req.headers[name] !== undefined)
       ) {
+        recordSecEventSafe({
+          actor: "anonymous",
+          eventType: "forwarded_request_on_loopback_host",
+          outcome: "denied",
+        });
         sendJson(res, 403, {
           error: "forwarded_request_on_loopback_host",
           message: "The reverse proxy must forward the public Host header unchanged.",
@@ -325,6 +377,7 @@ export async function startStudioHttpServer(
         sendJson(res, 200, {
           ok: true,
           service: "relembra-studio",
+          version: STUDIO_VERSION,
           protocolVersion: MCP_PROTOCOL_VERSION,
         });
         return;
@@ -350,9 +403,20 @@ export async function startStudioHttpServer(
         const entry = matchedKey ? launchCodes.get(matchedKey) : undefined;
         if (matchedKey) launchCodes.delete(matchedKey);
         if (!entry || entry.expiresAt <= now) {
+          recordSecEventSafe({
+            actor: "anonymous",
+            eventType: "launch_code_denied",
+            outcome: "denied",
+            detail: matchedKey ? "expired" : "invalid_or_replayed",
+          });
           sendJson(res, 404, { error: "launch_code_invalid_or_expired" });
           return;
         }
+        recordSecEventSafe({
+          actor: "owner",
+          eventType: "launch_code_redeemed",
+          outcome: "ok",
+        });
         applySecurityHeaders(res);
         res.writeHead(302, {
           Location: `/#token=${encodeURIComponent(entry.bearerToken)}`,
@@ -368,6 +432,12 @@ export async function startStudioHttpServer(
       const authorization = req.headers["authorization"];
       const staticPrincipal = options.tokenStore.authenticate(authorization);
       if (staticPrincipal && viaPublic) {
+        recordSecEventSafe({
+          actor: staticPrincipal.id,
+          eventType: "local_credential_on_public_origin",
+          outcome: "denied",
+          detail: `${method} ${pathname}`,
+        });
         sendJson(res, 403, {
           error: "local_credential_on_public_origin",
           message: "Owner and agent tokens are accepted on loopback only.",
@@ -376,6 +446,12 @@ export async function startStudioHttpServer(
       }
       const principal = staticPrincipal ?? org?.authenticate(authorization);
       if (!principal) {
+        recordSecEventSafe({
+          actor: "anonymous",
+          eventType: "auth_denied",
+          outcome: "denied",
+          detail: `${method} ${pathname}`,
+        });
         applySecurityHeaders(res);
         res.writeHead(401, {
           "Content-Type": "application/json; charset=utf-8",
@@ -712,7 +788,10 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        sendJson(res, 200, { audit: options.hub.listAuditReads(principal, 100) });
+        sendJson(res, 200, {
+          audit: options.hub.listAuditReads(principal, 100),
+          securityEvents: options.hub.listSecurityEvents(principal, 100),
+        });
         return;
       }
 
@@ -737,6 +816,12 @@ export async function startStudioHttpServer(
           data: { artifactId: receipt.artifactId },
         });
         sendJson(res, 200, { receipt });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/purge/resume") {
+        const result = await options.hub.resumePartialPurges(principal);
+        sendJson(res, 200, { resume: result });
         return;
       }
 
@@ -855,7 +940,7 @@ export async function startStudioHttpServer(
                     ? (err as { statusCode: number }).statusCode
                     : 500;
       const rawMessage = err instanceof Error ? err.message : String(err);
-      const safeMessage = scanAndRedactSecrets(redactUrlsInText(rawMessage)).redactedText;
+      const safeMessage = sanitizeDiagnosticMessage(rawMessage);
       sendJson(res, status, {
         error: err instanceof Error ? err.name : "server_error",
         message: safeMessage,

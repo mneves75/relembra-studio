@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { redactUrlsInText } from "./canonicalize.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -47,7 +48,15 @@ const SECRET_RULES: readonly { readonly kind: string; readonly pattern: RegExp }
     pattern:
       /\b(?:authorization\s*[:=]\s*bearer\s+|api_key\s*[:=]\s*|secret\s*[:=]\s*)[A-Za-z0-9._~+/=-]{20,}/gi,
   },
+  {
+    kind: "bearer_token",
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+  },
 ];
+
+export function sanitizeDiagnosticMessage(raw: string, maxLen = 400): string {
+  return scanAndRedactSecrets(redactUrlsInText(raw)).redactedText.slice(0, maxLen);
+}
 
 export function scanAndRedactSecrets(text: string): SecretScanResult {
   let redacted = text;

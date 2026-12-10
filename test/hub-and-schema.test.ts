@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryNotFoundError, OpConflictError } from "relembra";
@@ -768,8 +776,176 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         expect(rec.attempted).toBe(1);
         expect(rec.redacted).toBe(1);
         expect(rec.failed).toBe(0);
+
+        // Resume partial purge ledger from the resolved fence promotion -> transitions to 'done'
+        const resumedPartial = await h2.resumePartialPurges(owner);
+        expect(resumedPartial.resumed).toBe(1);
+        expect(resumedPartial.completed).toBe(1);
+        expect(resumedPartial.remainingPartial).toBe(0);
+        expect(resumedPartial.walCheck).toEqual([0, 0, 0]);
       } finally {
         await upgradedDb.close();
+      }
+
+      // 4. M-03 crash-boundary restart recovery (committed Layer 3 op before Studio recorded bridge/orphan)
+      const crashDb = openStudioDatabase({ dbPath, vaultDir });
+      try {
+        const crashHub1 = new StudioHub({ studioDb: crashDb });
+        const crashCanary = "CRASH_BOUNDARY_CANARY_9821";
+        const crashArt = crashHub1.ingestExtractedArtifact(owner, {
+          opId: "op-crash-boundary",
+          scope: "research/global",
+          modality: "agent_note",
+          canonicalKey: "note:crash-boundary",
+          rawSubmittedRef: "note:crash-boundary",
+          whySaved: "Test crash right after Layer 3 op commit",
+          title: "Crash Boundary Note",
+          snapshotContent: Buffer.from(`Snapshot ${crashCanary}`, "utf8"),
+          items: [{ itemKind: "agent_note", text: `Body ${crashCanary}`, spans: [] }],
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: true,
+        });
+        const crashZoom = crashHub1.zoomArtifactOrSpan(owner, { artifactId: crashArt.artifact.id });
+        const crashSpan = crashZoom.spans[0];
+        if (!crashSpan) throw new Error("expected crash span");
+        const crashFact = crashHub1.proposeFactCandidate(owner, {
+          scope: "research/global",
+          itemId: crashSpan.itemId,
+          spanId: crashSpan.spanId,
+          proposedText: `Promoted ${crashCanary}`,
+        });
+        const crashOpId = `promote_${crashFact.id}`;
+        // Simulate: deletion_ledger row recorded 'running', Layer 3 note committed with opId, process crashed BEFORE bridge
+        crashDb.db
+          .prepare(
+            "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json) VALUES (?, ?, ?, 'pending_fact_promotion', 'running', ?)",
+          )
+          .run(
+            "prom_crashed_restart",
+            "research/global",
+            Date.now(),
+            JSON.stringify({
+              factId: crashFact.id,
+              itemId: crashSpan.itemId,
+              artifactId: crashArt.artifact.id,
+              opId: crashOpId,
+              principalId: owner.id,
+            }),
+          );
+        const crashCommittedMem = await crashHub1.relembra.note(owner, {
+          scope: "research/global",
+          text: `Promoted ${crashCanary}`,
+          opId: crashOpId,
+          provenance: { ...owner.provenance, trust: "owner", source: `studio:${crashSpan.itemId}` },
+        });
+        await crashDb.close();
+
+        // Restart fresh StudioHub instance -> executePurge resolves committed op memory_id automatically!
+        const restartedDb = openStudioDatabase({ dbPath, vaultDir });
+        try {
+          const restartedHub = new StudioHub({ studioDb: restartedDb });
+          const crashPlan = restartedHub.planPurge(owner, crashArt.artifact.id);
+          const crashReceipt = await restartedHub.executePurge(
+            owner,
+            crashArt.artifact.id,
+            crashPlan.confirmToken,
+          );
+          expect(crashReceipt.stateReached).toBe("wal_purged");
+          expect(crashReceipt.walCheckpoint).toEqual([0, 0, 0]);
+          const wakeAfterCrash = await restartedHub.relembra.wake(owner, {});
+          expect(wakeAfterCrash.memoryIds).not.toContain(crashCommittedMem.id);
+          const promLedger = restartedDb.db
+            .prepare("SELECT status FROM deletion_ledger WHERE id = 'prom_crashed_restart'")
+            .get() as { status: string } | undefined;
+          expect(promLedger?.status).toBe("done");
+        } finally {
+          await restartedDb.close();
+        }
+      } catch (err) {
+        try {
+          await crashDb.close();
+        } catch {
+          // already closed
+        }
+        throw err;
+      }
+
+      // 5. CMP-06 backup restoration erasure replay (exportErasureTombstones + replayErasures)
+      const backupPath = join(dir, "studio-backup.db");
+      const backupVaultDir = join(dir, "backup-vault");
+      const replayCanary = "BACKUP_REPLAY_CANARY_5512";
+      let tombstones: ReturnType<StudioHub["exportErasureTombstones"]> = [];
+
+      const liveReplayDb = openStudioDatabase({ dbPath, vaultDir });
+      try {
+        const liveHub = new StudioHub({ studioDb: liveReplayDb });
+        const repArt = liveHub.ingestExtractedArtifact(owner, {
+          opId: "op-replay-target",
+          scope: "research/global",
+          modality: "agent_note",
+          canonicalKey: "note:replay-target",
+          rawSubmittedRef: "note:replay-target",
+          whySaved: "Verify erasure tombstones survive backup restore",
+          title: "Replay Target",
+          snapshotContent: Buffer.from(`Backup Snapshot ${replayCanary}`, "utf8"),
+          items: [{ itemKind: "agent_note", text: `Indexed ${replayCanary}`, spans: [] }],
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: true,
+        });
+        const repZoom = liveHub.zoomArtifactOrSpan(owner, { artifactId: repArt.artifact.id });
+        const repSpan = repZoom.spans[0];
+        if (!repSpan) throw new Error("expected replay span");
+        await liveHub.approveFactToRelembra(owner, {
+          factId: liveHub.proposeFactCandidate(owner, {
+            scope: "research/global",
+            itemId: repSpan.itemId,
+            spanId: repSpan.spanId,
+            proposedText: `BackedUp ${replayCanary}`,
+          }).id,
+        });
+        // Flush WAL and copy database to synthetic pre-purge backup
+        expect(liveReplayDb.walCheckpointTruncate()).toEqual([0, 0, 0]);
+        copyFileSync(dbPath, backupPath);
+
+        // Now purge live and export erasure tombstones
+        const repPlan = liveHub.planPurge(owner, repArt.artifact.id);
+        const repReceipt = await liveHub.executePurge(
+          owner,
+          repArt.artifact.id,
+          repPlan.confirmToken,
+        );
+        expect(repReceipt.stateReached).toBe("wal_purged");
+        tombstones = liveHub.exportErasureTombstones(owner);
+        expect(tombstones.some((t) => t.artifactId === repArt.artifact.id)).toBe(true);
+      } finally {
+        await liveReplayDb.close();
+      }
+
+      // Open restored backup copy -> confirm canary resurrected -> replay tombstones -> confirm 0 bytes!
+      const restoredDb = openStudioDatabase({ dbPath: backupPath, vaultDir: backupVaultDir });
+      try {
+        const restoredHub = new StudioHub({ studioDb: restoredDb });
+        const preSearch = await restoredHub.search(owner, { query: replayCanary });
+        expect(preSearch.abstained).toBe(false);
+        const preWake = await restoredHub.relembra.wake(owner, {});
+        expect(preWake.text).toContain(replayCanary);
+
+        const replayOut = await restoredHub.replayErasures(owner, tombstones);
+        expect(replayOut.artifactsRemoved).toBeGreaterThanOrEqual(1);
+        expect(replayOut.memoriesRedacted).toBeGreaterThanOrEqual(1);
+        expect(replayOut.walCheck).toEqual([0, 0, 0]);
+
+        const postSearch = await restoredHub.search(owner, { query: replayCanary });
+        expect(postSearch.hits.length).toBe(0);
+        const postWake = await restoredHub.relembra.wake(owner, {});
+        expect(postWake.text).not.toContain(replayCanary);
+      } finally {
+        await restoredDb.close();
+      }
+      expect(readFileSync(backupPath).includes(Buffer.from(replayCanary, "utf8"))).toBe(false);
+      const backupWal = `${backupPath}-wal`;
+      if (existsSync(backupWal)) {
+        expect(statSync(backupWal).size).toBe(0);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

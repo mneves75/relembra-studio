@@ -212,6 +212,12 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
       "permissive",
     );
     expect(resolveSpdxAndTier("NOASSERTION").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT; GPL-3.0-only").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT/GPL-3.0-only").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR ").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("(MIT").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT WITH Unknown-Exception").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("Apache-2.0 WITH LLVM-exception").cleanRoomTier).toBe("permissive");
 
     const store = new TokenPolicyStore();
     const principal: StudioPrincipal = {
@@ -337,6 +343,60 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     } finally {
       await proxy.close();
       await new Promise<void>((resolve) => floodServer.close(() => resolve()));
+    }
+  });
+
+  test("regression M-07: CONNECT proxy enforces hard wall-clock deadline against slow-trickle streams", async () => {
+    const sockets = new Set<import("node:net").Socket>();
+    const trickleServer = createNetServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      const iv = setInterval(() => {
+        if (!socket.destroyed) {
+          socket.write("tick\n");
+        }
+      }, 30);
+      iv.unref();
+      socket.on("close", () => clearInterval(iv));
+      socket.on("error", () => clearInterval(iv));
+    });
+    await new Promise<void>((resolve) => trickleServer.listen(0, "127.0.0.1", () => resolve()));
+    const trickleAddr = trickleServer.address();
+    if (!trickleAddr || typeof trickleAddr === "string") throw new Error("expected tcp port");
+
+    const proxy = await startSsrfPinningProxy({
+      allowLoopbackForTests: true,
+      allowedPorts: [trickleAddr.port],
+      tunnelTimeoutMs: 5_000,
+      tunnelMaxWallClockMs: 180,
+    });
+    try {
+      const t0 = performance.now();
+      let chunks = 0;
+      await new Promise<void>((resolveClosed, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: proxy.port,
+          method: "CONNECT",
+          path: `127.0.0.1:${trickleAddr.port}`,
+        });
+        req.on("connect", (_res, socket) => {
+          socket.on("data", () => {
+            chunks += 1;
+          });
+          socket.on("close", () => resolveClosed());
+          socket.on("error", () => resolveClosed());
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      const elapsedMs = performance.now() - t0;
+      expect(chunks).toBeGreaterThanOrEqual(1);
+      expect(elapsedMs).toBeLessThan(1500);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await proxy.close();
+      await new Promise<void>((resolve) => trickleServer.close(() => resolve()));
     }
   });
 });

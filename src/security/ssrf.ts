@@ -564,6 +564,7 @@ export async function resolveAndPinFetch(
 export interface SsrfProxyOptions extends ResolveOptions {
   readonly maxTunnelBytes?: number | undefined;
   readonly tunnelTimeoutMs?: number | undefined;
+  readonly tunnelMaxWallClockMs?: number | undefined;
   readonly maxConcurrentTunnels?: number | undefined;
 }
 
@@ -584,6 +585,7 @@ const DEFAULT_MAX_CONCURRENT_TUNNELS = 16;
 export async function startSsrfPinningProxy(options?: SsrfProxyOptions): Promise<SsrfProxyHandle> {
   const maxTunnelBytes = options?.maxTunnelBytes ?? DEFAULT_MAX_TUNNEL_BYTES;
   const tunnelTimeoutMs = options?.tunnelTimeoutMs ?? DEFAULT_TUNNEL_TIMEOUT_MS;
+  const tunnelMaxWallClockMs = options?.tunnelMaxWallClockMs ?? tunnelTimeoutMs;
   const maxConcurrentTunnels = options?.maxConcurrentTunnels ?? DEFAULT_MAX_CONCURRENT_TUNNELS;
   const activeSockets = new Set<Socket>();
   let activeTunnels = 0;
@@ -639,6 +641,8 @@ export async function startSsrfPinningProxy(options?: SsrfProxyOptions): Promise
       releaseTunnel();
     });
 
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+
     void resolveAndPin(
       `${scheme}://${rawTarget.includes(":") && hostPart.includes(":") ? `[${hostPart}]` : hostPart}:${portNum}/`,
       options,
@@ -650,13 +654,19 @@ export async function startSsrfPinningProxy(options?: SsrfProxyOptions): Promise
           family: pinned.family,
         });
         activeSockets.add(upstream);
-        upstream.on("close", () => activeSockets.delete(upstream));
 
         let transferredBytes = head.length;
         let terminated = false;
+        const clearDeadline = () => {
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer);
+            deadlineTimer = undefined;
+          }
+        };
         const abortTunnel = (reason?: Error) => {
           if (terminated) return;
           terminated = true;
+          clearDeadline();
           releaseTunnel();
           upstream.destroy(reason);
           clientSocket.destroy();
@@ -667,6 +677,18 @@ export async function startSsrfPinningProxy(options?: SsrfProxyOptions): Promise
             abortTunnel(new Error("proxy tunnel transfer budget exceeded"));
           }
         };
+
+        upstream.on("close", () => {
+          activeSockets.delete(upstream);
+          clearDeadline();
+        });
+        clientSocket.on("close", clearDeadline);
+
+        deadlineTimer = setTimeout(
+          () => abortTunnel(new Error("proxy tunnel wall-clock deadline exceeded")),
+          tunnelMaxWallClockMs,
+        );
+        deadlineTimer.unref?.();
 
         upstream.setTimeout(tunnelTimeoutMs, () => abortTunnel());
         (clientSocket as Socket).setTimeout?.(tunnelTimeoutMs, () => abortTunnel());

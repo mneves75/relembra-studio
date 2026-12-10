@@ -59,6 +59,20 @@ export const CLEAN_ROOM_TIER_RANK: Readonly<Record<CleanRoomTier, number>> = {
   unknown: 3,
 };
 
+const SPDX_ATOM_RE = /^[A-Z0-9.+-]+$/;
+const SAFE_WITH_EXCEPTIONS = new Set(["LLVM-EXCEPTION"]);
+
+function hasBalancedParens(expr: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
 function stripOuterParens(expr: string): string {
   let current = expr.trim();
   while (current.startsWith("(") && current.endsWith(")")) {
@@ -79,7 +93,7 @@ function stripOuterParens(expr: string): string {
   return current;
 }
 
-function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] {
+function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] | null {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
@@ -109,14 +123,18 @@ function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] {
     i += 1;
   }
   parts.push(expr.slice(start).trim());
-  return parts.filter(Boolean);
+  if (parts.length <= 1) return parts;
+  if (parts.some((p) => p === "")) return null;
+  return parts;
 }
 
 function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: CleanRoomTier } {
+  if (!hasBalancedParens(expr)) return { rank: 3, tier: "unknown" };
   const stripped = stripOuterParens(expr);
   if (stripped === "") return { rank: 3, tier: "unknown" };
 
   const orParts = splitTopLevelSpdx(stripped, "OR");
+  if (orParts === null) return { rank: 3, tier: "unknown" };
   if (orParts.length > 1) {
     let best = { rank: 3, tier: "unknown" as CleanRoomTier };
     for (const part of orParts) {
@@ -127,6 +145,7 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
   }
 
   const andParts = splitTopLevelSpdx(stripped, "AND");
+  if (andParts === null) return { rank: 3, tier: "unknown" };
   if (andParts.length > 1) {
     let worst = { rank: 0, tier: "permissive" as CleanRoomTier };
     for (const part of andParts) {
@@ -136,6 +155,24 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
     return worst;
   }
 
+  const withParts = stripped.split(/\s+WITH\s+/i);
+  if (withParts.length > 2) return { rank: 3, tier: "unknown" };
+  if (withParts.length === 2) {
+    const basePart = (withParts[0] ?? "").trim().toUpperCase();
+    const excPart = (withParts[1] ?? "").trim().toUpperCase();
+    if (!SPDX_ATOM_RE.test(basePart) || !SPDX_ATOM_RE.test(excPart)) {
+      return { rank: 3, tier: "unknown" };
+    }
+    const baseEval = minRankForSpdx(basePart);
+    if (baseEval.tier === "strong_copyleft" || baseEval.tier === "weak_copyleft") {
+      return baseEval;
+    }
+    if (baseEval.tier === "permissive" && SAFE_WITH_EXCEPTIONS.has(excPart)) {
+      return baseEval;
+    }
+    return { rank: 3, tier: "unknown" };
+  }
+
   const atom = stripped.toUpperCase();
   if (UNLICENSED_TOKENS.has(atom)) {
     return {
@@ -143,6 +180,7 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
       tier: atom === "PROPRIETARY" || atom === "COMMERCIAL" ? "proprietary" : "unlicensed",
     };
   }
+  if (!SPDX_ATOM_RE.test(atom)) return { rank: 3, tier: "unknown" };
   if (PROPRIETARY_RE.test(atom)) return { rank: 3, tier: "proprietary" };
   if (UNKNOWN_TOKENS.has(atom)) return { rank: 3, tier: "unknown" };
   if (STRONG_COPYLEFT_RE.test(atom)) return { rank: 2, tier: "strong_copyleft" };
@@ -204,6 +242,22 @@ export function isCleanRoomVisible(
   if (tier === "permissive" || tier === "owner_authored") return true;
   if (tier === "unlicensed" || tier === "proprietary" || tier === "unknown") return false;
   return itemKind === "github_release";
+}
+
+export function canPrincipalViewJob(
+  principal: StudioPrincipal,
+  scope: string,
+  authorPrincipalId: string,
+): boolean {
+  if (
+    !principal.readable.includes(scope) &&
+    !principal.writable.includes(scope) &&
+    !principal.owned.includes(scope)
+  ) {
+    return false;
+  }
+  const isOwner = principal.actorKind === "human" && principal.owned.includes(scope);
+  return isOwner || authorPrincipalId === principal.id;
 }
 
 export function generateCsprngToken(prefix = "rst"): string {

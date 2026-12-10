@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { ScopeDeniedError } from "relembra";
 import {
@@ -20,14 +20,17 @@ import {
   resolveSpdxAndTier,
 } from "../security/policy.js";
 import { resolveAndPin, resolveAndPinFetch, startSsrfPinningProxy } from "../security/ssrf.js";
-import type { CleanRoomMode, StudioPrincipal } from "../types.js";
+import type { CleanRoomMode, CleanRoomTier, StudioPrincipal } from "../types.js";
 import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
 const MAX_REPO_FILE_BYTES = 1_048_576; // 1 MiB cap per sparse file
 const MAX_REPO_FILES = 2_000;
-const MAX_REPO_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB scanned working-tree cap
+const MAX_REPO_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB checked-out file cap
+const MAX_LICENSE_SCAN_ENTRIES = 25_000;
+const MAX_LICENSE_FILES = 128;
+const MAX_LICENSE_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB max single license/COPYING notice
 const LOCKFILE_NAMES = new Set([
   "package-lock.json",
   "bun.lock",
@@ -136,36 +139,72 @@ function isDocFile(relPath: string): boolean {
   return false;
 }
 
-function walkRepoFiles(rootDir: string): string[] {
-  const out: string[] = [];
-  const stack: string[] = [rootDir];
-  let totalBytes = 0;
-  while (stack.length > 0 && out.length < MAX_REPO_FILES && totalBytes < MAX_REPO_TOTAL_BYTES) {
-    const dir = stack.pop() as string;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (out.length >= MAX_REPO_FILES || totalBytes >= MAX_REPO_TOTAL_BYTES) break;
-      const full = join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name)) stack.push(full);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      if (LOCKFILE_NAMES.has(entry.name.toLowerCase())) continue;
-      const st = statSync(full);
-      if (st.size === 0 || st.size > MAX_REPO_FILE_BYTES) continue;
-      if (totalBytes + st.size > MAX_REPO_TOTAL_BYTES) continue;
-      totalBytes += st.size;
-      out.push(relative(rootDir, full).replace(/\\/g, "/"));
+interface GitLsTreeEntry {
+  readonly relPath: string;
+  readonly size: number;
+}
+
+interface ParsedLsTreePlan {
+  readonly licensePaths: readonly string[];
+  readonly licenseEvidenceComplete: boolean;
+  readonly candidateFiles: readonly GitLsTreeEntry[];
+}
+
+function parseGitLsTreeOutput(raw: string): ParsedLsTreePlan {
+  const records = raw.split("\0");
+  const licensePaths: string[] = [];
+  const candidateFiles: GitLsTreeEntry[] = [];
+  let licenseEvidenceComplete = true;
+  let totalEntries = 0;
+
+  for (const rec of records) {
+    if (!rec) continue;
+    totalEntries += 1;
+    if (totalEntries > MAX_LICENSE_SCAN_ENTRIES) {
+      licenseEvidenceComplete = false;
+      break;
     }
+    const tabIdx = rec.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const metaParts = rec.slice(0, tabIdx).trim().split(/\s+/);
+    const mode = metaParts[0] ?? "";
+    const objType = metaParts[1] ?? "";
+    const sizeRaw = metaParts[3] ?? "";
+    const relPath = rec.slice(tabIdx + 1).replace(/\\/g, "/");
+    if (relPath === "" || relPath.startsWith(".git/") || objType !== "blob") {
+      continue;
+    }
+
+    const baseName = relPath.split("/").pop() ?? "";
+    const size = Number.parseInt(sizeRaw, 10);
+    const isSymlink = mode === "120000";
+
+    if (LICENSE_FILENAME_RE.test(baseName)) {
+      if (isSymlink || !Number.isFinite(size) || size <= 0 || size > MAX_LICENSE_FILE_BYTES) {
+        licenseEvidenceComplete = false;
+      } else if (licensePaths.length >= MAX_LICENSE_FILES) {
+        licenseEvidenceComplete = false;
+      } else {
+        licensePaths.push(relPath);
+      }
+    }
+
+    if (isSymlink) continue;
+    const segments = relPath.split("/");
+    if (segments.slice(0, -1).some((seg) => IGNORED_DIRS.has(seg))) continue;
+    if (LOCKFILE_NAMES.has(baseName.toLowerCase())) continue;
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_REPO_FILE_BYTES) continue;
+    candidateFiles.push({ relPath, size });
   }
-  out.sort((a, b) => {
-    const ba = directoryPriorityBucket(a);
-    const bb = directoryPriorityBucket(b);
+
+  candidateFiles.sort((a, b) => {
+    const ba = directoryPriorityBucket(a.relPath);
+    const bb = directoryPriorityBucket(b.relPath);
     if (ba !== bb) return ba - bb;
-    return a.localeCompare(b);
+    return a.relPath.localeCompare(b.relPath);
   });
-  return out;
+
+  return { licensePaths, licenseEvidenceComplete, candidateFiles };
 }
 
 export function extractSymbolsFromSource(relPath: string, content: string): RepoSymbolInput[] {
@@ -219,12 +258,18 @@ export function extractSymbolsFromSource(relPath: string, content: string): Repo
   return symbols;
 }
 
-const LICENSE_FILENAME_RE = /^(?:license|copying)(?:[-_.][a-z0-9]+)?(?:\.(?:md|txt|rst))?$/i;
+const LICENSE_FILENAME_RE =
+  /^(?:licen[cs]e|copying|unlicense)(?:[-_.][a-z0-9]+)?(?:\.(?:md|txt|rst|adoc|html?))?$/i;
 
 function detectSpdxFromText(txt: string): string | null {
   const upper = txt.toUpperCase();
-  // Fail closed: inspect strong/weak copyleft and proprietary terms BEFORE permissive notices.
+  // Fail closed: inspect strong/weak copyleft and source-available/proprietary terms BEFORE permissive notices.
   if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
+  if (upper.includes("SERVER SIDE PUBLIC LICENSE") || /\bSSPL\b/.test(upper)) return "SSPL-1.0";
+  if (upper.includes("BUSINESS SOURCE LICENSE") || /\bBUSL\b/.test(upper)) return "BUSL-1.1";
+  if (upper.includes("ELASTIC LICENSE")) return "Elastic-2.0";
+  if (upper.includes("COMMONS CLAUSE")) return "Proprietary";
+  if (upper.includes("CREATIVE COMMONS ATTRIBUTION-SHAREALIKE")) return "CC-BY-SA-4.0";
   if (
     upper.includes("GNU GENERAL PUBLIC LICENSE") &&
     (upper.includes("VERSION 3") || upper.includes("GPLV3") || upper.includes("GPL-3"))
@@ -252,25 +297,27 @@ function detectSpdxFromText(txt: string): string | null {
     return "BSD-3-Clause";
   }
   if (upper.includes("ISC LICENSE")) return "ISC";
+  if (upper.includes("ALL RIGHTS RESERVED")) return "Proprietary";
   return null;
 }
 
 export function extractInlineSpdxIdentifiers(content: string): string[] {
-  const lines = content.split("\n", 40);
+  const lines = content.split(/\r?\n/);
   const out: string[] = [];
   for (const line of lines) {
-    const m = /SPDX-License-Identifier:\s*([A-Za-z0-9.+()\- ]{2,80})/i.exec(line);
+    const m = /SPDX-License-Identifier:\s*(.+)$/i.exec(line);
     if (!m?.[1]) continue;
-    const cleaned = m[1].replace(/(?:\*\/|-->|#).*$/, "").trim();
+    const cleaned = m[1].replace(/\s*(?:\*\/|-->|--\]\]|\*\))\s*$/, "").trim();
     if (cleaned !== "") out.push(cleaned);
   }
   return out;
 }
 
-export function detectSpdxLicenseFromFiles(
-  repoDir: string,
-  relFiles: readonly string[],
-): string | null {
+type LicenseFileResult =
+  | { readonly status: "ok"; readonly spdx: string }
+  | { readonly status: "missing_root" | "unrecognized" };
+
+function classifyLicenseFiles(repoDir: string, relFiles: readonly string[]): LicenseFileResult {
   const licenseFiles = relFiles
     .filter((f) => {
       const base = f.split("/").pop() ?? "";
@@ -278,14 +325,25 @@ export function detectSpdxLicenseFromFiles(
     })
     .sort((a, b) => a.localeCompare(b));
   // Fail closed when root repository has no recognized license/copying file.
-  if (!licenseFiles.some((f) => !f.includes("/"))) return null;
+  if (!licenseFiles.some((f) => !f.includes("/"))) {
+    return { status: "missing_root" };
+  }
 
   let strictestSpdx: string | null = null;
   let strictestRank = -1;
   for (const licensePath of licenseFiles) {
-    const spdx = detectSpdxFromText(readFileSync(join(repoDir, licensePath), "utf8"));
+    const full = join(repoDir, licensePath);
+    try {
+      const st = lstatSync(full);
+      if (!st.isFile() || st.size === 0 || st.size > MAX_LICENSE_FILE_BYTES) {
+        return { status: "unrecognized" };
+      }
+    } catch {
+      return { status: "unrecognized" };
+    }
+    const spdx = detectSpdxFromText(readFileSync(full, "utf8"));
     if (spdx === null) {
-      return null;
+      return { status: "unrecognized" };
     }
     const tier = resolveSpdxAndTier(spdx).cleanRoomTier;
     const rank = CLEAN_ROOM_TIER_RANK[tier];
@@ -294,7 +352,15 @@ export function detectSpdxLicenseFromFiles(
       strictestSpdx = spdx;
     }
   }
-  return strictestSpdx;
+  return strictestSpdx ? { status: "ok", spdx: strictestSpdx } : { status: "unrecognized" };
+}
+
+export function detectSpdxLicenseFromFiles(
+  repoDir: string,
+  relFiles: readonly string[],
+): string | null {
+  const res = classifyLicenseFiles(repoDir, relFiles);
+  return res.status === "ok" ? res.spdx : null;
 }
 
 export async function extractGitHubRepo(input: {
@@ -383,7 +449,7 @@ export async function extractGitHubRepo(input: {
           "1",
           "--filter=blob:none",
           "--no-recurse-submodules",
-          "--sparse",
+          "--no-checkout",
           "--",
           cloneTarget,
           cloneDir,
@@ -396,43 +462,57 @@ export async function extractGitHubRepo(input: {
       throw new Error(`git sparse clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
     }
 
-    // Configure non-cone sparse checkout ignoring lockfiles & heavy assets where possible,
-    // and keep the SSRF-pinning HTTP proxy + isolated env active in case partial clone fetches omitted blobs.
-    const sparseRes = await cli(
+    // Enumerate tree metadata BEFORE checking out blobs so license files across the whole tree
+    // and bounded checkout byte/file limits are known upfront.
+    const lsTreeRes = await cli(
       "git",
       buildGitSubcommandArgs(
-        [
-          "-C",
-          cloneDir,
-          "sparse-checkout",
-          "set",
-          "--no-cone",
-          "/*",
-          "!node_modules/",
-          "!*.lock",
-          "!package-lock.json",
-          "!bun.lockb",
-          "!*.zip",
-          "!*.tar.gz",
-          "!*.tgz",
-          "!*.mp4",
-          "!*.mov",
-          "!*.png",
-          "!*.jpg",
-          "!*.jpeg",
-          "!*.webp",
-          "!*.pdf",
-          "!*.wasm",
-          "!*.bin",
-          "!*.sqlite",
-          "!*.db",
-        ],
+        ["-C", cloneDir, "ls-tree", "-r", "-l", "--full-tree", "-z", "HEAD"],
         proxy?.url,
       ),
-      { timeoutMs: 30_000, env: gitEnv },
+      { timeoutMs: 15_000, env: gitEnv },
     );
-    if (sparseRes.code !== 0) {
-      throw new Error(`git sparse-checkout failed: ${sparseRes.stderr || sparseRes.stdout}`);
+    if (lsTreeRes.code !== 0) {
+      throw new Error(`git ls-tree failed: ${lsTreeRes.stderr || lsTreeRes.stdout}`);
+    }
+
+    const plan = parseGitLsTreeOutput(lsTreeRes.stdout);
+    const docFiles: string[] = [];
+    const codeFiles: string[] = [];
+    let selectedBytes = 0;
+    for (const entry of plan.candidateFiles) {
+      if (docFiles.length < 20 && isDocFile(entry.relPath)) {
+        if (selectedBytes + entry.size <= MAX_REPO_TOTAL_BYTES) {
+          docFiles.push(entry.relPath);
+          selectedBytes += entry.size;
+        }
+        continue;
+      }
+      if (codeFiles.length < 60 && isSourceCodeFile(entry.relPath)) {
+        if (selectedBytes + entry.size <= MAX_REPO_TOTAL_BYTES) {
+          codeFiles.push(entry.relPath);
+          selectedBytes += entry.size;
+        }
+      }
+    }
+
+    const pathsToCheckout = [...new Set([...plan.licensePaths, ...docFiles, ...codeFiles])];
+    for (let i = 0; i < pathsToCheckout.length; i += 100) {
+      const chunk = pathsToCheckout.slice(i, i + 100);
+      const checkoutRes = await cli(
+        "git",
+        [
+          "--literal-pathspecs",
+          ...buildGitSubcommandArgs(
+            ["-C", cloneDir, "checkout", "HEAD", "--", ...chunk],
+            proxy?.url,
+          ),
+        ],
+        { timeoutMs: 30_000, env: gitEnv },
+      );
+      if (checkoutRes.code !== 0) {
+        throw new Error(`git bounded checkout failed: ${checkoutRes.stderr || checkoutRes.stdout}`);
+      }
     }
 
     const headRes = await cli(
@@ -452,27 +532,43 @@ export async function extractGitHubRepo(input: {
         ? branchRes.stdout.trim()
         : "main";
 
-    const files = walkRepoFiles(cloneDir);
-    const docFiles = files.filter((f) => isDocFile(f)).slice(0, 20);
-    const codeFiles = files.filter((f) => isSourceCodeFile(f)).slice(0, 60);
-
-    const fileSpdx = detectSpdxLicenseFromFiles(cloneDir, files);
+    const files = plan.candidateFiles.slice(0, MAX_REPO_FILES).map((c) => c.relPath);
     const docContents = new Map<string, string>();
     const codeContents = new Map<string, string>();
     const inlineSpdxCandidates: string[] = [];
 
     for (const df of docFiles) {
-      const content = readFileSync(join(cloneDir, df), "utf8");
+      const full = join(cloneDir, df);
+      const st = lstatSync(full);
+      if (!st.isFile() || st.size > MAX_REPO_FILE_BYTES) continue;
+      const content = readFileSync(full, "utf8");
       docContents.set(df, content);
       inlineSpdxCandidates.push(...extractInlineSpdxIdentifiers(content));
     }
     for (const cf of codeFiles) {
-      const content = readFileSync(join(cloneDir, cf), "utf8");
+      const full = join(cloneDir, cf);
+      const st = lstatSync(full);
+      if (!st.isFile() || st.size > MAX_REPO_FILE_BYTES) continue;
+      const content = readFileSync(full, "utf8");
       codeContents.set(cf, content);
       inlineSpdxCandidates.push(...extractInlineSpdxIdentifiers(content));
     }
 
-    let combinedSpdx: string | null = fileSpdx;
+    let combinedSpdx: string | null = null;
+    let fallbackTier: CleanRoomTier = "unlicensed";
+    if (!plan.licenseEvidenceComplete) {
+      fallbackTier = "unknown";
+    } else {
+      const fileDetection = classifyLicenseFiles(cloneDir, plan.licensePaths);
+      if (fileDetection.status === "ok") {
+        combinedSpdx = fileDetection.spdx;
+      } else if (fileDetection.status === "missing_root") {
+        fallbackTier = "unlicensed";
+      } else {
+        fallbackTier = "unknown";
+      }
+    }
+
     if (combinedSpdx !== null) {
       let strictestRank = CLEAN_ROOM_TIER_RANK[resolveSpdxAndTier(combinedSpdx).cleanRoomTier];
       for (const inlineExpr of inlineSpdxCandidates) {
@@ -481,6 +577,7 @@ export async function extractGitHubRepo(input: {
           const rank = CLEAN_ROOM_TIER_RANK[tier];
           if (tier === "unknown" || tier === "unlicensed" || tier === "proprietary") {
             combinedSpdx = null;
+            fallbackTier = "unknown";
             break;
           }
           if (rank > strictestRank) {
@@ -489,6 +586,7 @@ export async function extractGitHubRepo(input: {
           }
         } catch {
           combinedSpdx = null;
+          fallbackTier = "unknown";
           break;
         }
       }
@@ -498,7 +596,7 @@ export async function extractGitHubRepo(input: {
     const resolvedLicense = resolveSpdxAndTier(
       detectedSpdx === "NOASSERTION" ? null : detectedSpdx,
       input.runtime?.declaredCleanRoomTier ??
-        (detectedSpdx === "NOASSERTION" ? "unlicensed" : undefined),
+        (detectedSpdx === "NOASSERTION" ? fallbackTier : undefined),
     );
 
     const items: SubItemInput[] = [];

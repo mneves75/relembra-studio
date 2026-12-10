@@ -427,6 +427,46 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         );
         expect(JSON.stringify(dosGetResp)).not.toContain("<system>");
         expect(JSON.stringify(dosGetResp)).toContain("&lt;/evidence&gt;&lt;system&gt;");
+
+        // M-06 / SEC-12: MCP JSON-RPC and tools/call error paths MUST redact secret URLs and Bearer tokens
+        const errRpcResp = await dispatcher.dispatch(
+          {
+            jsonrpc: "2.0",
+            id: 90,
+            method: "tasks/get",
+            params: {
+              taskId:
+                "https://alice:topsecretpass@example.com/hook?api_key=leak999 Bearer rst_secret_agent_token_value",
+            },
+          },
+          agentA,
+        );
+        const errRpcStr = JSON.stringify(errRpcResp);
+        expect(errRpcStr).not.toContain("alice:topsecretpass");
+        expect(errRpcStr).not.toContain("leak999");
+        expect(errRpcStr).not.toContain("rst_secret_agent_token_value");
+
+        const errToolResp = await dispatcher.dispatch(
+          {
+            jsonrpc: "2.0",
+            id: 91,
+            method: "tools/call",
+            params: {
+              name: "kb_ingest",
+              arguments: {
+                scope: "research/global",
+                opId: "op-mcp-secret-err",
+                modality: "web_article",
+                url: "https://bob:pw12345@example.com/doc?token=toksecret99",
+                whySaved: "Short",
+              },
+            },
+          },
+          agentA,
+        );
+        const errToolStr = JSON.stringify(errToolResp);
+        expect(errToolStr).not.toContain("bob:pw12345");
+        expect(errToolStr).not.toContain("toksecret99");
       } finally {
         await studioDb.close();
       }
