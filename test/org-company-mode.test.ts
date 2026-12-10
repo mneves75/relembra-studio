@@ -1674,4 +1674,179 @@ describe("Relembra Studio company mode: member directory, per-person access and 
     },
     TEST_TIMEOUT_MS,
   );
+
+  test(
+    "HN-02 & HN-03: foreign-scope and nonexistent artifact/item/span IDs return identical 404 responses on facts, matrices, and dossiers",
+    async () => {
+      await withCompany(async (fx) => {
+        const { srv, ownerToken } = fx;
+        const c = seedCompany(fx);
+        const spHit = (
+          (await api(srv, ownerToken, "POST", "/api/search", { query: asQuery(CANARY_SP) }))
+            .json as { hits: { itemId: string; spanId: string }[] }
+        ).hits[0];
+        const poaHit = (
+          (await api(srv, c.anaToken, "POST", "/api/search", { query: asQuery(CANARY_POA) }))
+            .json as { hits: { itemId: string; spanId: string }[] }
+        ).hits[0];
+        if (!spHit || !poaHit) throw new Error("expected both SP and POA search hits");
+
+        const missingArtifactId = "art_missing_00000000";
+        const missingItemId = "itm_missing_00000000";
+        const missingSpanId = "spn_missing_00000000";
+        const normalizeRpc = (txt: string) => txt.replace(/"id":\d+/, '"id":0');
+
+        // 1. HN-02: proposeFactCandidate via HTTP & MCP
+        const factForeignHttp = await api(srv, c.anaToken, "POST", "/api/facts", {
+          scope: SCOPE_POA,
+          itemId: spHit.itemId,
+          spanId: spHit.spanId,
+          proposedText: "Probe foreign itemId.",
+        });
+        const factMissingHttp = await api(srv, c.anaToken, "POST", "/api/facts", {
+          scope: SCOPE_POA,
+          itemId: missingItemId,
+          spanId: missingSpanId,
+          proposedText: "Probe missing itemId.",
+        });
+        expect(factForeignHttp.status).toBe(404);
+        expect(factMissingHttp.status).toBe(404);
+        expect(factForeignHttp.text).toBe(factMissingHttp.text);
+
+        const factForeignMcp = await mcpTool(srv, c.anaToken, "kb_promote_candidate", {
+          action: "propose",
+          scope: SCOPE_POA,
+          itemId: spHit.itemId,
+          spanId: spHit.spanId,
+          proposedText: "Probe foreign via MCP.",
+        });
+        const factMissingMcp = await mcpTool(srv, c.anaToken, "kb_promote_candidate", {
+          action: "propose",
+          scope: SCOPE_POA,
+          itemId: missingItemId,
+          spanId: missingSpanId,
+          proposedText: "Probe missing via MCP.",
+        });
+        expect(factForeignMcp.isError).toBe(true);
+        expect(normalizeRpc(factForeignMcp.text)).toBe(normalizeRpc(factMissingMcp.text));
+
+        // Positive control for same-scope fact proposal
+        const factOk = await api(srv, c.anaToken, "POST", "/api/facts", {
+          scope: SCOPE_POA,
+          itemId: poaHit.itemId,
+          spanId: poaHit.spanId,
+          proposedText: "Fato válido dentro do escopo POA.",
+        });
+        expect(factOk.status).toBe(201);
+
+        // 2. HN-03: upsertComparisonMatrix foreign vs missing artifactId & itemId/spanId
+        const makeMatrixBody = (artifactId: string, itemId: string, spanId: string) => ({
+          scope: SCOPE_POA,
+          slug: "hn03-check",
+          title: "HN-03 Probe",
+          criteria: ["c1"],
+          cells: [
+            {
+              artifactId,
+              criterionKey: "c1",
+              valueText: "v",
+              verdictStatus: "verified",
+              itemId,
+              spanId,
+            },
+          ],
+        });
+        const matForeignArt = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/matrices",
+          makeMatrixBody(c.spDoc.artifact.id, spHit.itemId, spHit.spanId),
+        );
+        const matMissingArt = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/matrices",
+          makeMatrixBody(missingArtifactId, missingItemId, missingSpanId),
+        );
+        expect(matForeignArt.status).toBe(404);
+        expect(matMissingArt.status).toBe(404);
+        expect(matForeignArt.text).toBe(matMissingArt.text);
+
+        const matForeignItem = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/matrices",
+          makeMatrixBody(c.poaDoc.artifact.id, spHit.itemId, spHit.spanId),
+        );
+        const matMissingItem = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/matrices",
+          makeMatrixBody(c.poaDoc.artifact.id, missingItemId, missingSpanId),
+        );
+        expect(matForeignItem.status).toBe(404);
+        expect(matMissingItem.status).toBe(404);
+        expect(matForeignItem.text).toBe(matMissingItem.text);
+
+        const matForeignMcp = await mcpTool(srv, c.anaToken, "kb_compare", {
+          action: "upsert",
+          ...makeMatrixBody(c.spDoc.artifact.id, spHit.itemId, spHit.spanId),
+        });
+        const matMissingMcp = await mcpTool(srv, c.anaToken, "kb_compare", {
+          action: "upsert",
+          ...makeMatrixBody(missingArtifactId, missingItemId, missingSpanId),
+        });
+        expect(matForeignMcp.isError).toBe(true);
+        expect(normalizeRpc(matForeignMcp.text)).toBe(normalizeRpc(matMissingMcp.text));
+
+        // Positive control for same-scope matrix upsert
+        const matOk = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/matrices",
+          makeMatrixBody(c.poaDoc.artifact.id, poaHit.itemId, poaHit.spanId),
+        );
+        expect(matOk.status).toBe(201);
+
+        // 3. compileDossier non-oracle parity
+        const makeDossierBody = (itemId: string, spanId: string) => ({
+          scope: SCOPE_POA,
+          slug: "hn03-dos",
+          title: "HN-03 Dossier",
+          topicKind: "topic",
+          bodyMarkdown: "Resumo",
+          claims: [
+            {
+              claimText: "Afirmação teste",
+              status: "supported",
+              sources: [{ itemId, spanId }],
+            },
+          ],
+        });
+        const dosForeign = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/dossiers",
+          makeDossierBody(spHit.itemId, spHit.spanId),
+        );
+        const dosMissing = await api(
+          srv,
+          c.anaToken,
+          "POST",
+          "/api/dossiers",
+          makeDossierBody(missingItemId, missingSpanId),
+        );
+        expect(dosForeign.status).toBe(404);
+        expect(dosMissing.status).toBe(404);
+        expect(dosForeign.text).toBe(dosMissing.text);
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
 });

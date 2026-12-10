@@ -1781,6 +1781,33 @@ export class StudioHub {
     const now = this.clock.now();
 
     return this.runImmediate(() => {
+      const dossierSources = new Map<string, { revision: number; artifact_id: string | null }>();
+      for (const claim of input.claims) {
+        if (claim.sources.length === 0) {
+          throw new RangeError("every dossier claim requires at least one immutable span source");
+        }
+        for (const src of claim.sources) {
+          const itemRow = this.db
+            .prepare(
+              `SELECT i.revision, i.artifact_id
+               FROM item i
+               LEFT JOIN artifact a ON a.id = i.artifact_id
+               WHERE i.id = ? AND i.scope = ? AND i.deleted_at IS NULL
+                 AND (a.id IS NULL OR a.deleted_at IS NULL)`,
+            )
+            .get(src.itemId, input.scope) as
+            | { revision: number; artifact_id: string | null }
+            | undefined;
+          const spanOk = itemRow
+            ? this.db
+                .prepare("SELECT 1 FROM span WHERE id = ? AND item_id = ?")
+                .get(src.spanId, src.itemId)
+            : undefined;
+          if (!itemRow || !spanOk) throw new MemoryNotFoundError();
+          dossierSources.set(`${src.itemId}\0${src.spanId}`, itemRow);
+        }
+      }
+
       const existing = this.db
         .prepare("SELECT id FROM dossier WHERE scope = ? AND slug = ?")
         .get(input.scope, input.slug) as { id: string } | undefined;
@@ -1827,9 +1854,6 @@ export class StudioHub {
 
       for (let i = 0; i < input.claims.length; i++) {
         const claim = input.claims[i] as DossierClaimInput;
-        if (claim.sources.length === 0) {
-          throw new RangeError("every dossier claim requires at least one immutable span source");
-        }
         const claimId = `dcl_${randomUUID()}`;
         // F6 rule: insert as 'draft', attach span sources, then transition to 'supported'/'contradicted'.
         this.db
@@ -1850,12 +1874,8 @@ export class StudioHub {
           );
 
         for (const src of claim.sources) {
-          const itemRow = this.db
-            .prepare("SELECT revision, artifact_id FROM item WHERE id = ? AND scope = ?")
-            .get(src.itemId, input.scope) as
-            | { revision: number; artifact_id: string | null }
-            | undefined;
-          if (!itemRow) throw new ScopeDeniedError("write");
+          const itemRow = dossierSources.get(`${src.itemId}\0${src.spanId}`);
+          if (!itemRow) throw new MemoryNotFoundError();
           this.db
             .prepare(
               `INSERT INTO dossier_claim_source(id, claim_id, item_id, span_id, source_revision, created_at)
@@ -1989,6 +2009,35 @@ export class StudioHub {
     this.requireWritableScope(principal, input.scope);
     const now = this.clock.now();
     return this.runImmediate(() => {
+      for (const cell of input.cells) {
+        const artOk = this.db
+          .prepare("SELECT 1 FROM artifact WHERE id = ? AND scope = ? AND deleted_at IS NULL")
+          .get(cell.artifactId, input.scope);
+        if (!artOk) throw new MemoryNotFoundError();
+        if (cell.spanId && !cell.itemId) {
+          throw new RangeError("comparison cell spanId requires itemId");
+        }
+        if (cell.verdictStatus === "verified" && (!cell.itemId || !cell.spanId)) {
+          throw new RangeError("verified comparison cell requires itemId and spanId");
+        }
+        if (cell.itemId) {
+          const itemOk = this.db
+            .prepare(
+              `SELECT 1 FROM item
+               WHERE id = ? AND scope = ? AND deleted_at IS NULL AND branch_status = 'canonical'
+                 AND (artifact_id IS NULL OR artifact_id = ?)`,
+            )
+            .get(cell.itemId, input.scope, cell.artifactId);
+          if (!itemOk) throw new MemoryNotFoundError();
+          if (cell.spanId) {
+            const spanOk = this.db
+              .prepare("SELECT 1 FROM span WHERE id = ? AND item_id = ?")
+              .get(cell.spanId, cell.itemId);
+            if (!spanOk) throw new MemoryNotFoundError();
+          }
+        }
+      }
+
       const existing = this.db
         .prepare("SELECT id FROM comparison_matrix WHERE scope = ? AND slug = ?")
         .get(input.scope, input.slug) as { id: string } | undefined;
@@ -2140,6 +2189,24 @@ export class StudioHub {
     }
     const now = this.clock.now();
     return this.runImmediate(() => {
+      // Check referenced source inside the target scope before insert so foreign and missing IDs return identical 404 errors (HN-02).
+      const srcItem = this.db
+        .prepare(
+          `SELECT i.id
+           FROM item i
+           LEFT JOIN artifact a ON a.id = i.artifact_id
+           WHERE i.id = ? AND i.scope = ? AND i.deleted_at IS NULL
+             AND (a.id IS NULL OR a.deleted_at IS NULL)`,
+        )
+        .get(input.itemId, input.scope);
+      const srcSpan = srcItem
+        ? this.db
+            .prepare("SELECT 1 FROM span WHERE id = ? AND item_id = ?")
+            .get(input.spanId, input.itemId)
+        : undefined;
+      if (!srcItem || !srcSpan) {
+        throw new MemoryNotFoundError();
+      }
       const subjName = (input.subjectName ?? "knowledge-fact").trim();
       let ent = this.db
         .prepare("SELECT id FROM entity WHERE scope = ? AND kind = 'topic' AND name = ?")

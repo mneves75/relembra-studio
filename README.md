@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.3.1`)
+# Relembra Studio (`v0.3.2`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](../relembra) (`file:../relembra`) sem dependências externas de runtime.
 
