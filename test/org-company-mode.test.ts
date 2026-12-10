@@ -1140,44 +1140,58 @@ describe("Relembra Studio company mode: member directory, per-person access and 
 
           // Refusals are on the owner's security trail, and members see none of it.
           const trail = (await api(srv, ownerToken, "GET", "/api/audit")).json as {
-            securityEvents: { eventType: string }[];
+            securityEvents: { eventType: string; detail: string | null }[];
           };
-          const seen = new Set(trail.securityEvents.map((e) => e.eventType));
-          expect(seen.has("local_credential_on_public_origin")).toBe(true);
-          expect(seen.has("forwarded_request_on_loopback_host")).toBe(true);
+          expect(
+            trail.securityEvents.some((e) => e.eventType === "local_credential_on_public_origin"),
+          ).toBe(true);
+          expect(
+            trail.securityEvents.some(
+              (e) =>
+                e.eventType === "host_origin_denied" &&
+                e.detail === "forwarded_request_on_loopback_host",
+            ),
+          ).toBe(true);
           const memberTrail = await rawGet(srv.port, "/api/audit", {
             Host: publicHost,
             Authorization: `Bearer ${c.anaToken}`,
           });
           expect(JSON.parse(memberTrail.body).securityEvents).toEqual([]);
 
-          // Anyone on the internet can be refused, so refusals must not cost one row each.
-          const denialRows = () =>
+          // Anyone on the internet can be refused, so refusals must not cost one row each, and a
+          // flood of anonymous refusals must not hide a local credential showing up at the proxy.
+          const rows = (eventType: string) =>
             (
               fx.db.db
-                .prepare("SELECT count(*) AS n FROM security_audit_event WHERE outcome = 'denied'")
-                .get() as { n: number }
+                .prepare("SELECT count(*) AS n FROM security_audit_event WHERE event_type = ?")
+                .get(eventType) as { n: number }
             ).n;
-          const before = denialRows();
-          for (let i = 0; i < 200; i += 1) {
-            const res = await rawGet(srv.port, "/api/me", { Host: publicHost });
-            expect(res.status).toBe(401);
-          }
-          expect(denialRows() - before).toBeLessThanOrEqual(120);
-          // The next minute opens with one summary row for what was left out.
-          setSystemTime(new Date(Date.now() + 61_000));
+          const ownerAtProxy = () =>
+            rawGet(srv.port, "/api/me", {
+              Host: publicHost,
+              Authorization: `Bearer ${ownerToken}`,
+            });
+          // Jump to a fresh minute so every event type starts with a full allowance.
+          setSystemTime(new Date(Date.now() + 120_000));
           try {
-            await rawGet(srv.port, "/api/me", { Host: publicHost });
+            const anonymousBefore = rows("auth_denied");
+            for (let i = 0; i < 200; i += 1) {
+              const res = await rawGet(srv.port, "/api/me", { Host: publicHost });
+              expect(res.status).toBe(401);
+            }
+            expect(rows("auth_denied") - anonymousBefore).toBeLessThanOrEqual(10);
+
+            const localBefore = rows("local_credential_on_public_origin");
+            expect((await ownerAtProxy()).status).toBe(403);
+            expect(rows("local_credential_on_public_origin") - localBefore).toBe(1);
+            // A leaked owner token replayed at the proxy is refused every time and logged sparsely.
+            for (let i = 0; i < 50; i += 1) {
+              expect((await ownerAtProxy()).status).toBe(403);
+            }
+            expect(rows("local_credential_on_public_origin") - localBefore).toBeLessThanOrEqual(10);
           } finally {
             setSystemTime();
           }
-          const summary = fx.db.db
-            .prepare(
-              "SELECT detail FROM security_audit_event WHERE event_type = 'security_events_suppressed'",
-            )
-            .all() as { detail: string }[];
-          expect(summary.length).toBe(1);
-          expect(Number(summary[0]?.detail.replace("count=", ""))).toBeGreaterThanOrEqual(80);
         },
         { publicOrigin: "https://brain.empresa.test" },
       );

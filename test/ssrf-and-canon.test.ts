@@ -218,6 +218,12 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     expect(resolveSpdxAndTier("(MIT").cleanRoomTier).toBe("unknown");
     expect(resolveSpdxAndTier("MIT WITH Unknown-Exception").cleanRoomTier).toBe("unknown");
     expect(resolveSpdxAndTier("Apache-2.0 WITH LLVM-exception").cleanRoomTier).toBe("permissive");
+    expect(resolveSpdxAndTier("MIT OR NOASSERTION").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR GPL;evil").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR (GPL-3.0-only").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR UnknownBogusToken").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR AND Apache-2.0").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT OR Proprietary").cleanRoomTier).toBe("permissive");
 
     const store = new TokenPolicyStore();
     const principal: StudioPrincipal = {

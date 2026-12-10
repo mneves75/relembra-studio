@@ -947,6 +947,124 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
       if (existsSync(backupWal)) {
         expect(statSync(backupWal).size).toBe(0);
       }
+
+      // 6. Dual-handle contract + interrupted 'running' owner_purge recovery + final WAL failure consistency
+      const runDb = openStudioDatabase({ dbPath, vaultDir });
+      try {
+        const l3Triggers = runDb.db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('memories', 'revisions', 'ops', 'events', 'memory_terms', 'wal_scrub')",
+          )
+          .all() as { name: string }[];
+        expect(l3Triggers.length).toBe(0);
+        const integrity = runDb.checkIntegrity();
+        expect(integrity.foreignKeys).toBe(1);
+        expect(integrity.recursiveTriggers).toBe(1);
+        expect(integrity.secureDelete).toBe(1);
+
+        const hRun = new StudioHub({ studioDb: runDb });
+        const runCanary = "INTERRUPTED_RUNNING_PURGE_4409";
+        const runArt = hRun.ingestExtractedArtifact(owner, {
+          opId: "op-interrupted-running-purge",
+          scope: "research/global",
+          modality: "agent_note",
+          canonicalKey: "note:interrupted-running-purge",
+          rawSubmittedRef: "note:interrupted-running-purge",
+          whySaved: "Verify recovery when owner_purge crashes while running",
+          title: "Running Purge Target",
+          snapshotContent: Buffer.from(`Running ${runCanary}`, "utf8"),
+          items: [{ itemKind: "agent_note", text: `Body ${runCanary}`, spans: [] }],
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: true,
+        });
+        const runZoom = hRun.zoomArtifactOrSpan(owner, { artifactId: runArt.artifact.id });
+        const runSpan = runZoom.spans[0];
+        if (!runSpan) throw new Error("expected span for interrupted running purge");
+        const runMem = await hRun.approveFactToRelembra(owner, {
+          factId: hRun.proposeFactCandidate(owner, {
+            scope: "research/global",
+            itemId: runSpan.itemId,
+            spanId: runSpan.spanId,
+            proposedText: `Promoted ${runCanary}`,
+          }).id,
+        });
+
+        // Simulate process crash right after Phase 1 persisted owner_purge 'running'
+        const runDeps = (
+          runDb.db
+            .prepare("SELECT snapshot_envelope_id FROM artifact WHERE id = ?")
+            .get(runArt.artifact.id) as { snapshot_envelope_id: string | null }
+        ).snapshot_envelope_id;
+        runDb.db
+          .prepare(
+            "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json) VALUES (?, ?, ?, 'owner_purge', 'running', ?)",
+          )
+          .run(
+            "del_interrupted_running",
+            "research/global",
+            Date.now(),
+            JSON.stringify({
+              artifactId: runArt.artifact.id,
+              canonicalKey: "note:interrupted-running-purge",
+              envelopeIds: runDeps ? [runDeps] : [],
+              memoryIds: [runMem.memoryId],
+              opRefs: [],
+            }),
+          );
+
+        const runningTombs = hRun.exportErasureTombstones(owner);
+        expect(runningTombs.some((t) => t.artifactId === runArt.artifact.id)).toBe(true);
+
+        const runResumed = await hRun.resumePartialPurges(owner);
+        expect(runResumed.resumed).toBeGreaterThanOrEqual(1);
+        expect(runResumed.completed).toBeGreaterThanOrEqual(1);
+        expect(runResumed.remainingPartial).toBe(0);
+        expect(runResumed.walCheck).toEqual([0, 0, 0]);
+        const runLedgerStatus = runDb.db
+          .prepare("SELECT status FROM deletion_ledger WHERE id = 'del_interrupted_running'")
+          .get() as { status: string };
+        expect(runLedgerStatus.status).toBe("done");
+        expect((await hRun.search(owner, { query: runCanary })).hits.length).toBe(0);
+        expect((await hRun.relembra.wake(owner, {})).memoryIds).not.toContain(runMem.memoryId);
+
+        // Verify final WAL failure marks ledger 'partial' consistently with receipt.stateReached
+        const failWalArt = hRun.ingestExtractedArtifact(owner, {
+          opId: "op-wal-fail-parity",
+          scope: "research/global",
+          modality: "agent_note",
+          canonicalKey: "note:wal-fail-parity",
+          rawSubmittedRef: "note:wal-fail-parity",
+          whySaved: "Verify ledger status downgrades when final WAL truncate fails",
+          title: "WAL Fail Parity",
+          items: [{ itemKind: "agent_note", text: "WAL failure parity check", spans: [] }],
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: true,
+        });
+        const failPlan = hRun.planPurge(owner, failWalArt.artifact.id);
+        const origTruncate = runDb.walCheckpointTruncate.bind(runDb);
+        let truncateCall = 0;
+        (runDb as { walCheckpointTruncate: typeof origTruncate }).walCheckpointTruncate = () => {
+          truncateCall += 1;
+          return truncateCall === 2 ? [1, 1, 1] : origTruncate();
+        };
+        const failReceipt = await hRun.executePurge(
+          owner,
+          failWalArt.artifact.id,
+          failPlan.confirmToken,
+        );
+        (runDb as { walCheckpointTruncate: typeof origTruncate }).walCheckpointTruncate =
+          origTruncate;
+        expect(failReceipt.stateReached).toBe("partial");
+        const failLedger = runDb.db
+          .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
+          .get(failReceipt.ledgerId) as { status: string };
+        expect(failLedger.status).toBe("partial");
+        const cleanedFail = await hRun.resumePartialPurges(owner);
+        expect(cleanedFail.remainingPartial).toBe(0);
+        expect(cleanedFail.walCheck).toEqual([0, 0, 0]);
+      } finally {
+        await runDb.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -60,6 +60,8 @@ export const CLEAN_ROOM_TIER_RANK: Readonly<Record<CleanRoomTier, number>> = {
 };
 
 const SPDX_ATOM_RE = /^[A-Z0-9.+-]+$/;
+const LICENSE_REF_RE = /^LICENSEREF-[A-Z0-9.-]+$/;
+const SPDX_KEYWORDS = new Set(["AND", "OR", "WITH"]);
 const SAFE_WITH_EXCEPTIONS = new Set(["LLVM-EXCEPTION"]);
 
 function hasBalancedParens(expr: string): boolean {
@@ -128,14 +130,65 @@ function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] | null {
   return parts;
 }
 
-function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: CleanRoomTier } {
-  if (!hasBalancedParens(expr)) return { rank: 3, tier: "unknown" };
+function isRecognizedSpdxAtom(atomUpper: string): boolean {
+  if (UNLICENSED_TOKENS.has(atomUpper)) return true;
+  if (!SPDX_ATOM_RE.test(atomUpper)) return false;
+  if (SPDX_KEYWORDS.has(atomUpper) || UNKNOWN_TOKENS.has(atomUpper)) return false;
+  return (
+    PERMISSIVE_SPDX_ALLOWLIST.has(atomUpper) ||
+    WEAK_COPYLEFT_RE.test(atomUpper) ||
+    STRONG_COPYLEFT_RE.test(atomUpper) ||
+    PROPRIETARY_RE.test(atomUpper) ||
+    LICENSE_REF_RE.test(atomUpper)
+  );
+}
+
+export function validateSpdxExpression(expr: string): boolean {
+  if (!hasBalancedParens(expr)) return false;
   const stripped = stripOuterParens(expr);
-  if (stripped === "") return { rank: 3, tier: "unknown" };
+  if (stripped === "") return false;
 
   const orParts = splitTopLevelSpdx(stripped, "OR");
-  if (orParts === null) return { rank: 3, tier: "unknown" };
+  if (orParts === null) return false;
   if (orParts.length > 1) {
+    return orParts.every((part) => validateSpdxExpression(part));
+  }
+
+  const andParts = splitTopLevelSpdx(stripped, "AND");
+  if (andParts === null) return false;
+  if (andParts.length > 1) {
+    return andParts.every((part) => validateSpdxExpression(part));
+  }
+
+  const withParts = stripped.split(/\s+WITH\s+/i);
+  if (withParts.length > 2) return false;
+  if (withParts.length === 2) {
+    const basePart = (withParts[0] ?? "").trim().toUpperCase();
+    const excPart = (withParts[1] ?? "").trim().toUpperCase();
+    if (
+      !SPDX_ATOM_RE.test(basePart) ||
+      !SPDX_ATOM_RE.test(excPart) ||
+      SPDX_KEYWORDS.has(basePart) ||
+      SPDX_KEYWORDS.has(excPart) ||
+      !isRecognizedSpdxAtom(basePart)
+    ) {
+      return false;
+    }
+    if (PERMISSIVE_SPDX_ALLOWLIST.has(basePart) && !SAFE_WITH_EXCEPTIONS.has(excPart)) {
+      return false;
+    }
+    return true;
+  }
+
+  return isRecognizedSpdxAtom(stripped.toUpperCase());
+}
+
+function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: CleanRoomTier } {
+  if (!validateSpdxExpression(expr)) return { rank: 3, tier: "unknown" };
+  const stripped = stripOuterParens(expr);
+
+  const orParts = splitTopLevelSpdx(stripped, "OR");
+  if (orParts && orParts.length > 1) {
     let best = { rank: 3, tier: "unknown" as CleanRoomTier };
     for (const part of orParts) {
       const res = minRankForSpdx(part);
@@ -145,8 +198,7 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
   }
 
   const andParts = splitTopLevelSpdx(stripped, "AND");
-  if (andParts === null) return { rank: 3, tier: "unknown" };
-  if (andParts.length > 1) {
+  if (andParts && andParts.length > 1) {
     let worst = { rank: 0, tier: "permissive" as CleanRoomTier };
     for (const part of andParts) {
       const res = minRankForSpdx(part);
@@ -156,13 +208,9 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
   }
 
   const withParts = stripped.split(/\s+WITH\s+/i);
-  if (withParts.length > 2) return { rank: 3, tier: "unknown" };
   if (withParts.length === 2) {
     const basePart = (withParts[0] ?? "").trim().toUpperCase();
     const excPart = (withParts[1] ?? "").trim().toUpperCase();
-    if (!SPDX_ATOM_RE.test(basePart) || !SPDX_ATOM_RE.test(excPart)) {
-      return { rank: 3, tier: "unknown" };
-    }
     const baseEval = minRankForSpdx(basePart);
     if (baseEval.tier === "strong_copyleft" || baseEval.tier === "weak_copyleft") {
       return baseEval;
@@ -180,9 +228,9 @@ function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: C
       tier: atom === "PROPRIETARY" || atom === "COMMERCIAL" ? "proprietary" : "unlicensed",
     };
   }
-  if (!SPDX_ATOM_RE.test(atom)) return { rank: 3, tier: "unknown" };
-  if (PROPRIETARY_RE.test(atom)) return { rank: 3, tier: "proprietary" };
-  if (UNKNOWN_TOKENS.has(atom)) return { rank: 3, tier: "unknown" };
+  if (PROPRIETARY_RE.test(atom) || LICENSE_REF_RE.test(atom)) {
+    return { rank: 3, tier: "proprietary" };
+  }
   if (STRONG_COPYLEFT_RE.test(atom)) return { rank: 2, tier: "strong_copyleft" };
   if (WEAK_COPYLEFT_RE.test(atom)) return { rank: 1, tier: "weak_copyleft" };
   if (PERMISSIVE_SPDX_ALLOWLIST.has(atom)) return { rank: 0, tier: "permissive" };

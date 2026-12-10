@@ -455,6 +455,31 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             headers: { Authorization: `Bearer ${rotatedOwnerToken}` },
           });
           expect(freshResp.status).toBe(200);
+
+          // 13. R-01 / SEC-18: Rapid unauthenticated 401 floods are rate-bounded and cannot crowd out owner events
+          for (let i = 0; i < 30; i++) {
+            const r = await fetch(`${srvRotated.url}/api/me`, {
+              headers: { Authorization: `Bearer wrong_flood_${i}` },
+            });
+            expect(r.status).toBe(401);
+          }
+          const persistedDenials = (
+            studioDb.db
+              .prepare(
+                "SELECT count(*) AS cnt FROM security_audit_event WHERE event_type = 'auth_denied'",
+              )
+              .get() as { cnt: number }
+          ).cnt;
+          expect(persistedDenials).toBeLessThanOrEqual(11);
+          const postFloodAudit = await fetch(`${srvRotated.url}/api/audit`, {
+            headers: { Authorization: `Bearer ${rotatedOwnerToken}` },
+          });
+          const postFloodJson = (await postFloodAudit.json()) as {
+            securityEvents: { eventType: string }[];
+          };
+          expect(postFloodJson.securityEvents.some((e) => e.eventType === "policy_updated")).toBe(
+            true,
+          );
         } finally {
           await srvRotated.close();
         }

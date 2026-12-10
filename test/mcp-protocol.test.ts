@@ -467,6 +467,53 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         const errToolStr = JSON.stringify(errToolResp);
         expect(errToolStr).not.toContain("bob:pw12345");
         expect(errToolStr).not.toContain("toksecret99");
+
+        // SEC-11: Strict JSON-RPC 2.0 envelope validation + stdio frame size limit without unbounded buffering
+        const nullReq = await dispatcher.handleRawLine("null", agentA);
+        expect(nullReq?.error?.code).toBe(-32600);
+        const arrReq = await dispatcher.handleRawLine("[]", agentA);
+        expect(arrReq?.error?.code).toBe(-32600);
+        const badIdReq = await dispatcher.handleRawLine(
+          '{"jsonrpc":"2.0","id":{"nested":1},"method":"ping"}',
+          agentA,
+        );
+        expect(badIdReq?.error?.code).toBe(-32600);
+        const badParamsReq = await dispatcher.handleRawLine(
+          '{"jsonrpc":"2.0","id":77,"method":"ping","params":[1,2,3]}',
+          agentA,
+        );
+        expect(badParamsReq?.error?.code).toBe(-32602);
+
+        const stdinStream = new PassThrough();
+        const stdoutStream = new PassThrough();
+        let stdioOut = "";
+        stdoutStream.on("data", (c: Buffer) => {
+          stdioOut += c.toString("utf8");
+        });
+        const transport = startMcpStdioTransport({
+          dispatcher,
+          principal: agentA,
+          input: stdinStream,
+          output: stdoutStream,
+          maxLineBytes: 256,
+        });
+        try {
+          stdinStream.write(
+            `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"${"x".repeat(400)}"}}\n`,
+          );
+          stdinStream.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n');
+          stdinStream.end();
+          await new Promise((r) => setTimeout(r, 80));
+          const lines = stdioOut
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as JsonRpcResponse);
+          expect(lines.some((l) => l.error?.code === -32600)).toBe(true);
+          expect(lines.some((l) => l.id === 2 && l.result !== undefined)).toBe(true);
+        } finally {
+          transport.close();
+        }
       } finally {
         await studioDb.close();
       }

@@ -100,7 +100,7 @@ curl -i https://brain.empresa.com/   # esperado: 404 em JSON
 
 Se vier a página HTML do Studio, o proxy está trocando o `Host` pelo endereço local e expondo a interface do dono: corrija antes de seguir. Como segunda barreira, com `--public-origin` ligado o servidor recusa (`403 forwarded_request_on_loopback_host`) toda requisição com `Host` de loopback que traga cabeçalhos de encaminhamento (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). Um proxy que troca o `Host` e não envia nenhum desses cabeçalhos não é detectado, por isso o teste acima continua obrigatório.
 
-As recusas ficam na trilha de eventos de segurança, visível só para o dono em `GET /api/audit`. Como qualquer pessoa na internet pode provocar uma recusa, o servidor grava no máximo 120 delas por minuto e resume o excedente em uma linha `security_events_suppressed`.
+As recusas ficam na trilha de eventos de segurança, visível só para o dono em `GET /api/audit`. Como qualquer pessoa na internet pode provocar uma recusa, a trilha grava no máximo 10 linhas por tipo de evento por minuto e descarta o excedente sem contá-lo. A recusa do `Host` reescrito aparece como `host_origin_denied` com detalhe `forwarded_request_on_loopback_host`. Um token do dono ou do agente local apresentado pelo proxy aparece como `local_credential_on_public_origin`: trate como token vazado e troque-o. Esse evento tem limite próprio e não é apagado junto com as recusas anônimas, então uma enxurrada delas não o esconde.
 
 Quem tem `write` em um escopo pode pedir a ingestão de uma URL pública, e o servidor é quem busca (com as proteções anti-SSRF de sempre). Para um escopo aceitar só texto enviado, o dono desliga `allowExternalFetch` na política desse escopo.
 

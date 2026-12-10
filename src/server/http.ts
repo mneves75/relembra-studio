@@ -32,7 +32,6 @@ import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
-const MAX_DENIAL_EVENTS_PER_MINUTE = 120;
 const FORWARDING_HEADERS = [
   "forwarded",
   "x-forwarded-for",
@@ -217,34 +216,8 @@ export async function startStudioHttpServer(
       if (entry.expiresAt <= now) launchCodes.delete(k);
     }
   };
-  // Denials can be provoked by unauthenticated clients, so they may not cost one row each: past
-  // the minute's budget they are counted, and the next minute opens with a single summary row.
-  let denialWindowStart = 0;
-  let denialsRecorded = 0;
-  let denialsSuppressed = 0;
   const recordSecEventSafe = (entry: Parameters<StudioHub["recordSecurityEvent"]>[0]) => {
     try {
-      if (entry.outcome === "denied") {
-        const now = Date.now();
-        if (now - denialWindowStart >= 60_000) {
-          if (denialsSuppressed > 0) {
-            options.hub.recordSecurityEvent({
-              actor: "server",
-              eventType: "security_events_suppressed",
-              outcome: "denied",
-              detail: `count=${denialsSuppressed}`,
-            });
-          }
-          denialWindowStart = now;
-          denialsRecorded = 0;
-          denialsSuppressed = 0;
-        }
-        if (denialsRecorded >= MAX_DENIAL_EVENTS_PER_MINUTE) {
-          denialsSuppressed += 1;
-          return;
-        }
-        denialsRecorded += 1;
-      }
       options.hub.recordSecurityEvent(entry);
     } catch {
       // ignore audit failure on closed DB
@@ -329,8 +302,9 @@ export async function startStudioHttpServer(
       ) {
         recordSecEventSafe({
           actor: "anonymous",
-          eventType: "forwarded_request_on_loopback_host",
+          eventType: "host_origin_denied",
           outcome: "denied",
+          detail: "forwarded_request_on_loopback_host",
         });
         sendJson(res, 403, {
           error: "forwarded_request_on_loopback_host",
