@@ -1077,4 +1077,53 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("regression F-01: extractInlineSpdxIdentifiers handles 1M whitespace in O(n) and fails closed on oversized inline headers", async () => {
+    const t0 = performance.now();
+    const trailingX = extractInlineSpdxIdentifiers(
+      `// SPDX-License-Identifier: MIT${" ".repeat(1_000_000)}X`,
+    );
+    const trailingCloser = extractInlineSpdxIdentifiers(
+      `/* SPDX-License-Identifier: MIT${" ".repeat(1_000_000)}*/`,
+    );
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(50);
+    expect(trailingX).toEqual(["__SPDX_OVERSIZED__"]);
+    expect(trailingCloser).toEqual(["MIT"]);
+
+    const dir = mkdtempSync(join(tmpdir(), "rst-f01-"));
+    try {
+      const work = join(dir, "work");
+      const bare = join(dir, "bare.git");
+      mkdirSync(join(work, "src"), { recursive: true });
+      writeFileSync(
+        join(work, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      writeFileSync(
+        join(work, "src", "evade.ts"),
+        `// SPDX-License-Identifier: MIT${" ".repeat(400)}AND GPL-3.0-only\nexport const v = 1;\n`,
+      );
+      execFileSync("git", ["init", "-q", "-b", "main", work]);
+      execFileSync("git", ["-C", work, "config", "user.email", "test@example.com"]);
+      execFileSync("git", ["-C", work, "config", "user.name", "Test"]);
+      execFileSync("git", ["-C", work, "add", "."]);
+      execFileSync("git", ["-C", work, "commit", "-q", "-m", "oversized spdx"]);
+      execFileSync("git", ["clone", "-q", "--bare", work, bare]);
+
+      const tRepo = performance.now();
+      const res = await extractGitHubRepo({
+        rawUrl: bare,
+        cleanRoomMode: "standard",
+        runtime: { allowLocalRepoForTests: true },
+      });
+      expect(performance.now() - tRepo).toBeLessThan(5000);
+      expect(res.kind).toBe("ok");
+      if (res.kind === "ok") {
+        expect(res.data.declaredCleanRoomTier).toBe("unknown");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -2,6 +2,12 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [0.3.1] - 2026-12-10
+
+- Fix `F-01` (`SEC-11`, CWE-1333): replace quadratic `upper.slice(i)` + per-whitespace regex splitting in `src/security/policy.ts` and backtracking trailing regex in `src/connectors/github.ts` (`extractInlineSpdxIdentifiers`) with a single-pass `O(n)` SPDX tokenizer and recursive-descent parser capped at `MAX_SPDX_EXPRESSION_LENGTH = 256`, `64` tokens, and paren depth `16`, plus linear comment-closer stripping emitting fail-closed `"__SPDX_OVERSIZED__"` on oversized inline headers.
+- Fix `H-03` & sync security policy docs: replace the absolute-path `../relembra/dist` hash in `SECURITY.md` with the reproducible relative-path aggregate SHA-256 (`1f98b8f5c15a3637b013298a0e69cc4ced1be88e0f153642cd7bd213e7d84f5b` via `(cd ../relembra && find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256)`) and document `v0.3.1` Company Mode member-token / `--public-origin` security boundaries.
+- Add `O(n)` adversarial regression tests (`1,000,000`-space inline `SPDX-License-Identifier:`, `resolveSpdxAndTier`, deep nesting, token overflow, and bare GitHub fixture fail-closed checks) in `test/ssrf-and-canon.test.ts` and `test/connectors.test.ts`.
+
 ## [0.3.0] - 2026-12-10
 
 - Add company mode: a member directory (`org_member`, `org_team`, `org_team_member`, `org_grant`, `org_token`, `org_event`, `org_state`) created in place on existing databases by idempotent DDL, with teams, exact-scope `read`/`write` grants, and per-person `rsm_…` bearer tokens stored only as SHA-256 hashes.

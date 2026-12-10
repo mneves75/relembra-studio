@@ -63,71 +63,52 @@ const SPDX_ATOM_RE = /^[A-Z0-9.+-]+$/;
 const LICENSE_REF_RE = /^LICENSEREF-[A-Z0-9.-]+$/;
 const SPDX_KEYWORDS = new Set(["AND", "OR", "WITH"]);
 const SAFE_WITH_EXCEPTIONS = new Set(["LLVM-EXCEPTION"]);
+export const MAX_SPDX_EXPRESSION_LENGTH = 256;
+const MAX_SPDX_TOKENS = 64;
+const MAX_SPDX_PAREN_DEPTH = 16;
 
-function hasBalancedParens(expr: string): boolean {
-  let depth = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") depth -= 1;
-    if (depth < 0) return false;
-  }
-  return depth === 0;
+interface SpdxEval {
+  readonly rank: number;
+  readonly tier: CleanRoomTier;
 }
 
-function stripOuterParens(expr: string): string {
-  let current = expr.trim();
-  while (current.startsWith("(") && current.endsWith(")")) {
-    let depth = 0;
-    let wraps = true;
-    for (let i = 0; i < current.length; i++) {
-      const ch = current[i];
-      if (ch === "(") depth += 1;
-      else if (ch === ")") depth -= 1;
-      if ((depth === 0 && i < current.length - 1) || depth < 0) {
-        wraps = false;
-        break;
-      }
-    }
-    if (!wraps || depth !== 0) break;
-    current = current.slice(1, -1).trim();
-  }
-  return current;
+function isSingleCharWhitespace(ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\f" ||
+    ch === "\v" ||
+    /\s/.test(ch)
+  );
 }
 
-function splitTopLevelSpdx(expr: string, op: "OR" | "AND"): string[] | null {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
+function tokenizeSpdx(exprUpper: string): string[] | null {
+  const tokens: string[] = [];
   let i = 0;
-  const upper = expr.toUpperCase();
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (ch === "(") {
-      depth += 1;
+  while (i < exprUpper.length) {
+    const ch = exprUpper[i] as string;
+    if (isSingleCharWhitespace(ch)) {
       i += 1;
       continue;
     }
-    if (ch === ")") {
-      if (depth > 0) depth -= 1;
+    if (ch === "(" || ch === ")") {
+      tokens.push(ch);
+      if (tokens.length > MAX_SPDX_TOKENS) return null;
       i += 1;
       continue;
     }
-    if (depth === 0 && /\s/.test(ch as string)) {
-      const m = new RegExp(`^\\s+${op}\\s+`).exec(upper.slice(i));
-      if (m) {
-        parts.push(expr.slice(start, i).trim());
-        i += m[0].length;
-        start = i;
-        continue;
-      }
+    const start = i;
+    while (i < exprUpper.length) {
+      const c = exprUpper[i] as string;
+      if (c === "(" || c === ")" || isSingleCharWhitespace(c)) break;
+      i += 1;
     }
-    i += 1;
+    tokens.push(exprUpper.slice(start, i));
+    if (tokens.length > MAX_SPDX_TOKENS) return null;
   }
-  parts.push(expr.slice(start).trim());
-  if (parts.length <= 1) return parts;
-  if (parts.some((p) => p === "")) return null;
-  return parts;
+  return tokens;
 }
 
 function isRecognizedSpdxAtom(atomUpper: string): boolean {
@@ -143,98 +124,122 @@ function isRecognizedSpdxAtom(atomUpper: string): boolean {
   );
 }
 
-export function validateSpdxExpression(expr: string): boolean {
-  if (!hasBalancedParens(expr)) return false;
-  const stripped = stripOuterParens(expr);
-  if (stripped === "") return false;
-
-  const orParts = splitTopLevelSpdx(stripped, "OR");
-  if (orParts === null) return false;
-  if (orParts.length > 1) {
-    return orParts.every((part) => validateSpdxExpression(part));
-  }
-
-  const andParts = splitTopLevelSpdx(stripped, "AND");
-  if (andParts === null) return false;
-  if (andParts.length > 1) {
-    return andParts.every((part) => validateSpdxExpression(part));
-  }
-
-  const withParts = stripped.split(/\s+WITH\s+/i);
-  if (withParts.length > 2) return false;
-  if (withParts.length === 2) {
-    const basePart = (withParts[0] ?? "").trim().toUpperCase();
-    const excPart = (withParts[1] ?? "").trim().toUpperCase();
-    if (
-      !SPDX_ATOM_RE.test(basePart) ||
-      !SPDX_ATOM_RE.test(excPart) ||
-      SPDX_KEYWORDS.has(basePart) ||
-      SPDX_KEYWORDS.has(excPart) ||
-      !isRecognizedSpdxAtom(basePart)
-    ) {
-      return false;
-    }
-    if (PERMISSIVE_SPDX_ALLOWLIST.has(basePart) && !SAFE_WITH_EXCEPTIONS.has(excPart)) {
-      return false;
-    }
-    return true;
-  }
-
-  return isRecognizedSpdxAtom(stripped.toUpperCase());
-}
-
-function minRankForSpdx(expr: string): { readonly rank: number; readonly tier: CleanRoomTier } {
-  if (!validateSpdxExpression(expr)) return { rank: 3, tier: "unknown" };
-  const stripped = stripOuterParens(expr);
-
-  const orParts = splitTopLevelSpdx(stripped, "OR");
-  if (orParts && orParts.length > 1) {
-    let best = { rank: 3, tier: "unknown" as CleanRoomTier };
-    for (const part of orParts) {
-      const res = minRankForSpdx(part);
-      if (res.rank < best.rank) best = res;
-    }
-    return best;
-  }
-
-  const andParts = splitTopLevelSpdx(stripped, "AND");
-  if (andParts && andParts.length > 1) {
-    let worst = { rank: 0, tier: "permissive" as CleanRoomTier };
-    for (const part of andParts) {
-      const res = minRankForSpdx(part);
-      if (res.rank > worst.rank) worst = res;
-    }
-    return worst;
-  }
-
-  const withParts = stripped.split(/\s+WITH\s+/i);
-  if (withParts.length === 2) {
-    const basePart = (withParts[0] ?? "").trim().toUpperCase();
-    const excPart = (withParts[1] ?? "").trim().toUpperCase();
-    const baseEval = minRankForSpdx(basePart);
-    if (baseEval.tier === "strong_copyleft" || baseEval.tier === "weak_copyleft") {
-      return baseEval;
-    }
-    if (baseEval.tier === "permissive" && SAFE_WITH_EXCEPTIONS.has(excPart)) {
-      return baseEval;
-    }
-    return { rank: 3, tier: "unknown" };
-  }
-
-  const atom = stripped.toUpperCase();
-  if (UNLICENSED_TOKENS.has(atom)) {
+function evalSpdxAtom(atomUpper: string): SpdxEval {
+  if (UNLICENSED_TOKENS.has(atomUpper)) {
     return {
       rank: 3,
-      tier: atom === "PROPRIETARY" || atom === "COMMERCIAL" ? "proprietary" : "unlicensed",
+      tier:
+        atomUpper === "PROPRIETARY" || atomUpper === "COMMERCIAL" ? "proprietary" : "unlicensed",
     };
   }
-  if (PROPRIETARY_RE.test(atom) || LICENSE_REF_RE.test(atom)) {
+  if (PROPRIETARY_RE.test(atomUpper) || LICENSE_REF_RE.test(atomUpper)) {
     return { rank: 3, tier: "proprietary" };
   }
-  if (STRONG_COPYLEFT_RE.test(atom)) return { rank: 2, tier: "strong_copyleft" };
-  if (WEAK_COPYLEFT_RE.test(atom)) return { rank: 1, tier: "weak_copyleft" };
-  if (PERMISSIVE_SPDX_ALLOWLIST.has(atom)) return { rank: 0, tier: "permissive" };
+  if (STRONG_COPYLEFT_RE.test(atomUpper)) return { rank: 2, tier: "strong_copyleft" };
+  if (WEAK_COPYLEFT_RE.test(atomUpper)) return { rank: 1, tier: "weak_copyleft" };
+  if (PERMISSIVE_SPDX_ALLOWLIST.has(atomUpper)) return { rank: 0, tier: "permissive" };
   return { rank: 3, tier: "unknown" };
+}
+
+function parseSpdxExpression(expr: string): SpdxEval | null {
+  if (expr.length > MAX_SPDX_EXPRESSION_LENGTH) return null;
+  const trimmedUpper = expr.trim().toUpperCase();
+  if (trimmedUpper === "") return null;
+  if (UNLICENSED_TOKENS.has(trimmedUpper)) {
+    return {
+      rank: 3,
+      tier:
+        trimmedUpper === "PROPRIETARY" || trimmedUpper === "COMMERCIAL"
+          ? "proprietary"
+          : "unlicensed",
+    };
+  }
+
+  const tokens = tokenizeSpdx(trimmedUpper);
+  if (!tokens || tokens.length === 0) return null;
+
+  let pos = 0;
+  let depth = 0;
+
+  const parsePrimary = (): SpdxEval | null => {
+    const tok = tokens[pos];
+    if (!tok) return null;
+    if (tok === "(") {
+      depth += 1;
+      if (depth > MAX_SPDX_PAREN_DEPTH) return null;
+      pos += 1;
+      const inner = parseOr();
+      if (inner === null || tokens[pos] !== ")") return null;
+      pos += 1;
+      depth -= 1;
+      return inner;
+    }
+    if (tok === ")" || SPDX_KEYWORDS.has(tok)) return null;
+    pos += 1;
+
+    if (tokens[pos] === "WITH") {
+      pos += 1;
+      const exc = tokens[pos];
+      if (!exc || exc === "(" || exc === ")" || !SPDX_ATOM_RE.test(exc) || SPDX_KEYWORDS.has(exc)) {
+        return null;
+      }
+      pos += 1;
+      if (tokens[pos] === "WITH") return null;
+      if (!SPDX_ATOM_RE.test(tok) || !isRecognizedSpdxAtom(tok)) return null;
+      const baseEval = evalSpdxAtom(tok);
+      if (PERMISSIVE_SPDX_ALLOWLIST.has(tok) && !SAFE_WITH_EXCEPTIONS.has(exc)) {
+        return null;
+      }
+      if (baseEval.tier === "strong_copyleft" || baseEval.tier === "weak_copyleft") {
+        return baseEval;
+      }
+      if (baseEval.tier === "permissive" && SAFE_WITH_EXCEPTIONS.has(exc)) {
+        return baseEval;
+      }
+      return { rank: 3, tier: "unknown" };
+    }
+
+    if (!isRecognizedSpdxAtom(tok)) return null;
+    return evalSpdxAtom(tok);
+  };
+
+  const parseAnd = (): SpdxEval | null => {
+    const first = parsePrimary();
+    if (first === null) return null;
+    let worst = first;
+    while (tokens[pos] === "AND") {
+      pos += 1;
+      const right = parsePrimary();
+      if (right === null) return null;
+      if (right.rank > worst.rank) worst = right;
+    }
+    return worst;
+  };
+
+  const parseOr = (): SpdxEval | null => {
+    const first = parseAnd();
+    if (first === null) return null;
+    let best = first;
+    while (tokens[pos] === "OR") {
+      pos += 1;
+      const right = parseAnd();
+      if (right === null) return null;
+      if (right.rank < best.rank) best = right;
+    }
+    return best;
+  };
+
+  const result = parseOr();
+  if (result === null || pos !== tokens.length || depth !== 0) return null;
+  return result;
+}
+
+export function validateSpdxExpression(expr: string): boolean {
+  return parseSpdxExpression(expr) !== null;
+}
+
+function minRankForSpdx(expr: string): SpdxEval {
+  return parseSpdxExpression(expr) ?? { rank: 3, tier: "unknown" };
 }
 
 export class LicenseFirewallError extends Error {
@@ -245,6 +250,14 @@ export function resolveSpdxAndTier(
   rawSpdx: string | null | undefined,
   declaredTier?: CleanRoomTier | undefined,
 ): { readonly licenseSpdx: string | null; readonly cleanRoomTier: CleanRoomTier } {
+  if (rawSpdx !== undefined && rawSpdx !== null && rawSpdx.length > MAX_SPDX_EXPRESSION_LENGTH) {
+    if (declaredTier !== undefined && CLEAN_ROOM_TIER_RANK[declaredTier] < 3) {
+      throw new LicenseFirewallError(
+        `oversized SPDX expression cannot claim tier "${declaredTier}"`,
+      );
+    }
+    return { licenseSpdx: null, cleanRoomTier: declaredTier ?? "unknown" };
+  }
   const spdx =
     rawSpdx === undefined || rawSpdx === null || rawSpdx.trim() === "" ? null : rawSpdx.trim();
   if (spdx === null) {

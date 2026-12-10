@@ -17,6 +17,7 @@ import {
   CLEAN_ROOM_TIER_RANK,
   isCleanRoomVisible,
   LicenseFirewallError,
+  MAX_SPDX_EXPRESSION_LENGTH,
   resolveSpdxAndTier,
 } from "../security/policy.js";
 import { resolveAndPin, resolveAndPinFetch, startSsrfPinningProxy } from "../security/ssrf.js";
@@ -301,14 +302,52 @@ function detectSpdxFromText(txt: string): string | null {
   return null;
 }
 
+const SPDX_MARKER_LOWER = "spdx-license-identifier:";
+const SPDX_COMMENT_CLOSERS = ["*/", "-->", "--]]", "*)"] as const;
+
+function isWhitespaceChar(ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\r" ||
+    ch === "\n" ||
+    ch === "\f" ||
+    ch === "\v" ||
+    /\s/.test(ch)
+  );
+}
+
+function stripTrailingSpdxCloser(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && isWhitespaceChar(raw[start] as string)) start += 1;
+  while (end > start && isWhitespaceChar(raw[end - 1] as string)) end -= 1;
+  for (const closer of SPDX_COMMENT_CLOSERS) {
+    if (end - start >= closer.length && raw.slice(end - closer.length, end) === closer) {
+      end -= closer.length;
+      while (end > start && isWhitespaceChar(raw[end - 1] as string)) end -= 1;
+      break;
+    }
+  }
+  return raw.slice(start, end);
+}
+
 export function extractInlineSpdxIdentifiers(content: string): string[] {
-  const lines = content.split(/\r?\n/);
   const out: string[] = [];
-  for (const line of lines) {
-    const m = /SPDX-License-Identifier:\s*(.+)$/i.exec(line);
-    if (!m?.[1]) continue;
-    const cleaned = m[1].replace(/\s*(?:\*\/|-->|--\]\]|\*\))\s*$/, "").trim();
-    if (cleaned !== "") out.push(cleaned);
+  let lineStart = 0;
+  while (lineStart <= content.length) {
+    const nl = content.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? content.length : nl;
+    const line = content.slice(lineStart, lineEnd);
+    lineStart = nl === -1 ? content.length + 1 : nl + 1;
+
+    const markerIdx = line.toLowerCase().indexOf(SPDX_MARKER_LOWER);
+    if (markerIdx === -1) continue;
+    const raw = line.slice(markerIdx + SPDX_MARKER_LOWER.length);
+    const cleaned = stripTrailingSpdxCloser(raw);
+    if (cleaned === "") continue;
+    // Fail closed when inline header exceeds expression bound instead of skipping obfuscated payloads.
+    out.push(cleaned.length > MAX_SPDX_EXPRESSION_LENGTH ? "__SPDX_OVERSIZED__" : cleaned);
   }
   return out;
 }

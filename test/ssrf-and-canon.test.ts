@@ -15,6 +15,7 @@ import {
   resolveSpdxAndTier,
   TokenPolicyStore,
   validateHostAndOrigin,
+  validateSpdxExpression,
 } from "../src/security/policy.js";
 import { scanAndRedactSecrets } from "../src/security/secrets.js";
 import {
@@ -404,5 +405,31 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
       await proxy.close();
       await new Promise<void>((resolve) => trickleServer.close(() => resolve()));
     }
+  });
+
+  test("regression F-01 (CWE-1333): SPDX parser enforces length, depth, and token caps in linear O(n) time", () => {
+    const hostileWhitespace = `MIT${" ".repeat(1_000_000)}X`;
+    const t0 = performance.now();
+    expect(validateSpdxExpression(hostileWhitespace)).toBe(false);
+    expect(resolveSpdxAndTier(hostileWhitespace).cleanRoomTier).toBe("unknown");
+    expect(() => resolveSpdxAndTier(hostileWhitespace, "permissive")).toThrow(LicenseFirewallError);
+    const hostileSpacesMs = performance.now() - t0;
+    expect(hostileSpacesMs).toBeLessThan(50);
+
+    const deepParens = `${"(".repeat(100)}MIT${")".repeat(100)}`;
+    expect(validateSpdxExpression(deepParens)).toBe(false);
+    expect(resolveSpdxAndTier(deepParens).cleanRoomTier).toBe("unknown");
+
+    const tooManyTokens = Array.from({ length: 70 }, () => "MIT").join(" OR ");
+    expect(validateSpdxExpression(tooManyTokens)).toBe(false);
+    expect(resolveSpdxAndTier(tooManyTokens).cleanRoomTier).toBe("unknown");
+
+    expect(resolveSpdxAndTier("ALL RIGHTS RESERVED").cleanRoomTier).toBe("unlicensed");
+    expect(resolveSpdxAndTier("(MIT) WITH LLVM-exception").cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier("MIT AND (GPL-3.0-only OR InvalidToken)").cleanRoomTier).toBe(
+      "unknown",
+    );
+    expect(resolveSpdxAndTier("MIT AND GPL-3.0-only").cleanRoomTier).toBe("strong_copyleft");
+    expect(resolveSpdxAndTier("(GPL-2.0-only OR MIT)").cleanRoomTier).toBe("permissive");
   });
 });

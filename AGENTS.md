@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.3.0`) — Clean-Room MIT Contributor Contract
+# Relembra Studio (`v0.3.1`) — Clean-Room MIT Contributor Contract
 
 - Clean-room MIT codebase. Never copy AGPL or proprietary source code into this repository.
 - Single source of truth for versioning: `STUDIO_VERSION` in `src/version.ts` and `"version"` in `package.json` must match cleanly (`test/e2e-cli-and-browser.test.ts` asserts parity).
