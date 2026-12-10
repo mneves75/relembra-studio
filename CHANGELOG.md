@@ -2,6 +2,8 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [Unreleased]
+
 ## [0.3.3] - 2026-12-10
 
 - Switch runtime dependency in `package.json` (`bun.lock`) from local workspace path to published npm `relembra@1.0.0-beta.15` for standalone public installation, add public GitHub repository metadata (`mneves75/relembra-studio`), sanitize example Tailnet test vectors and local workstation paths in docs/tests, and stabilize the `F-01` microbenchmark timing assertion under high host load (`P-1`).
