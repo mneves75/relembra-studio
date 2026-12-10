@@ -9,7 +9,7 @@ Um único cérebro para a empresa inteira: cada pessoa entra com o próprio toke
 | Pessoa | E-mail e nome. Está ativa ou desligada. |
 | Time | Um `slug` (`unidade-poa`, `financeiro`) que agrupa pessoas. |
 | Concessão | Liga um time ou uma pessoa a **um escopo exato** com acesso `read` ou `write`. `write` inclui `read`. Não há curingas. |
-| Token | `rsm_…`, individual e revogável. Tipo `agent` (padrão, para Claude, ChatGPT, Codex e outros clientes MCP) ou `human`. O banco guarda só o hash SHA-256; o token aparece uma única vez, na emissão. |
+| Token | `rsm_…`, individual, revogável e com expiração automática (padrão: `90` dias absolutos via `--ttl-days` e `30` dias por inatividade via `--idle-days`, máx. `365`). Tipo `agent` (padrão, para Claude, ChatGPT, Codex e outros clientes MCP) ou `human`. O banco guarda só o hash SHA-256; o token aparece uma única vez, na emissão. |
 
 ## O que um membro pode fazer
 
@@ -36,8 +36,8 @@ relembra-studio org grant --team unidade-poa  --scope empresa/unidade-poa  --acc
 # 3. Conteúdo, como dono
 relembra-studio add --scope empresa/geral --file playbook.md --why "Playbook oficial de onboarding"
 
-# 4. Token individual (mostrado uma vez)
-relembra-studio org token issue --member ana@empresa.com --label claude
+# 4. Token individual (mostrado uma vez; padrão 90d absoluto / 30d inatividade)
+relembra-studio org token issue --member ana@empresa.com --label claude --ttl-days 90 --idle-days 30
 
 # 5. Servidor
 relembra-studio serve --port 4318
@@ -72,7 +72,7 @@ O desligamento vale na chamada seguinte, mesmo com o servidor no ar e a CLI roda
 
 Um job de ingestão que ainda está buscando a página quando a pessoa é desligada, ou perde o `write`, termina como `failed` e não grava nada: quem enviou é conferido de novo no instante de gravar. Revogar só um token não interrompe um job já aceito: a pessoa continua ativa e autorizada, só perdeu aquela credencial.
 
-Isso funciona porque o token de membro é resolvido no banco a cada requisição, sem cache.
+Isso funciona porque o token de membro é resolvido no banco a cada requisição, sem cache. Quando um token atinge `expires_at` (absoluto) ou `last_used_at + idle_ttl_ms` (inatividade — a revalidação passiva de streams SSE não estende `last_used_at`), a próxima chamada retorna `401` e os streams SSE abertos são encerrados automaticamente; bancos criados antes da `v0.3.1` recebem essas colunas e defaults (`90d` / `30d` a partir de `created_at`) de forma idempotente na inicialização.
 
 ## Acesso remoto com `--public-origin`
 
@@ -125,7 +125,7 @@ env -u NODE_OPTIONS RELEMBRA_STUDIO_SCALE_MEMBERS=3000 \
 - Login corporativo (SSO, OIDC, SCIM). A identidade é o token emitido pelo dono.
 - Conectores que espelham permissões de Google Drive, Slack ou Notion. O conteúdo entra por `add` ou `kb_ingest`, no escopo escolhido por quem ingere.
 - Administração delegada e painel web de administração. Quem administra é o dono, pela CLI.
-- Curingas de escopo e expiração automática de token.
+- Curingas de escopo.
 - Escolha de escopo em `kb_dossier get` e `kb_compare get`. O slug é único por escopo; quando o mesmo slug existe em mais de um escopo que a pessoa lê, vem o do primeiro escopo em ordem alfabética. A resposta traz o campo `scope`: confira-o.
 - Alta disponibilidade e hospedagem multi-inquilino. Uma instância é um processo sobre um arquivo SQLite em uma máquina.
 - Interface web para membros. A interface atual é a do dono: com um token de membro ela se desconecta, porque carrega painéis exclusivos do dono (`/api/eval/runs` responde `403`). O caminho validado para membros é MCP e a API HTTP.

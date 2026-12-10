@@ -2223,7 +2223,11 @@ export class StudioHub {
     principal: StudioPrincipal,
     input: { readonly factId: string; readonly editedText?: string | undefined },
   ): Promise<{ readonly memoryId: string; readonly bridgeId: string; readonly scope: string }> {
-    if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+    if (
+      principal.actorKind !== "human" ||
+      principal.trustCeiling !== "owner" ||
+      principal.owned.length === 0
+    ) {
       throw new ScopeDeniedError("own");
     }
     const fact = this.db.prepare("SELECT * FROM fact WHERE id = ?").get(input.factId) as
@@ -2231,7 +2235,7 @@ export class StudioHub {
       | undefined;
     if (!fact) throw new MemoryNotFoundError();
     const fScope = fact["scope"] as string;
-    this.requireOwnedScope(principal, fScope);
+    if (!principal.owned.includes(fScope)) throw new MemoryNotFoundError();
 
     const textToPromote = (input.editedText ?? (fact["object_text"] as string)).trim();
     const itemId = fact["source_item_id"] as string | null;
@@ -2394,11 +2398,19 @@ export class StudioHub {
   }
 
   rejectFactCandidate(principal: StudioPrincipal, factId: string): void {
+    if (
+      principal.actorKind !== "human" ||
+      principal.trustCeiling !== "owner" ||
+      principal.owned.length === 0
+    ) {
+      throw new ScopeDeniedError("own");
+    }
     const fact = this.db.prepare("SELECT scope FROM fact WHERE id = ?").get(factId) as
       | { scope: string }
       | undefined;
-    if (!fact) throw new MemoryNotFoundError();
-    this.requireOwnedScope(principal, fact.scope);
+    if (!fact || !principal.owned.includes(fact.scope)) {
+      throw new MemoryNotFoundError();
+    }
     this.db.prepare("UPDATE fact SET status = 'rejected' WHERE id = ?").run(factId);
   }
 
@@ -2409,9 +2421,17 @@ export class StudioHub {
   }
 
   planPurge(principal: StudioPrincipal, artifactId: string): PurgePlan {
+    if (
+      principal.actorKind !== "human" ||
+      principal.trustCeiling !== "owner" ||
+      principal.owned.length === 0
+    ) {
+      throw new ScopeDeniedError("own");
+    }
     const art = this.readArtifactById(artifactId);
-    if (!art) throw new MemoryNotFoundError();
-    this.requireOwnedScope(principal, art.scope);
+    if (!art || !principal.owned.includes(art.scope)) {
+      throw new MemoryNotFoundError();
+    }
 
     const items = (
       this.db.prepare("SELECT id FROM item WHERE artifact_id = ?").all(artifactId) as {
@@ -2803,9 +2823,17 @@ export class StudioHub {
     artifactId: string,
     confirmToken: string,
   ): Promise<PurgeReceipt> {
+    if (
+      principal.actorKind !== "human" ||
+      principal.trustCeiling !== "owner" ||
+      principal.owned.length === 0
+    ) {
+      throw new ScopeDeniedError("own");
+    }
     const art = this.readArtifactById(artifactId);
-    if (!art) throw new MemoryNotFoundError();
-    this.requireOwnedScope(principal, art.scope);
+    if (!art || !principal.owned.includes(art.scope)) {
+      throw new MemoryNotFoundError();
+    }
 
     const now = this.clock.now();
     const candidateHash = Buffer.from(

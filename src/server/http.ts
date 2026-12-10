@@ -191,15 +191,16 @@ export async function startStudioHttpServer(
   // member's stream ends and a narrowed grant stops delivering events.
   let orgGeneration = org?.generation();
   const syncOrgAccess = (): void => {
-    if (!org) return;
+    if (!org || sse.clientCount() === 0) return;
     let current: number | undefined;
     try {
       current = org.generation();
     } catch {
       current = undefined;
     }
-    if (current !== undefined && current === orgGeneration) return;
-    orgGeneration = current;
+    if (current !== undefined && current !== orgGeneration) {
+      orgGeneration = current;
+    }
     sse.revalidate();
   };
   const sse: SseBroker = new SseBroker({ beforePublish: syncOrgAccess });
@@ -469,7 +470,9 @@ export async function startStudioHttpServer(
           res,
           principal,
           options.hub,
-          staticPrincipal ? undefined : () => org?.authenticate(authorization),
+          staticPrincipal
+            ? undefined
+            : () => org?.authenticate(authorization, { touchLastUsed: false }),
         );
         return;
       }

@@ -4,14 +4,22 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { MemoryNotFoundError } from "relembra";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
 import type { ConnectorRuntimeOptions } from "../src/connectors/types.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
-import { OrgDirectory } from "../src/org/directory.js";
-import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
+import {
+  DAY_MS,
+  DEFAULT_ORG_TOKEN_IDLE_DAYS,
+  DEFAULT_ORG_TOKEN_TTL_DAYS,
+  OrgDirectory,
+  OrgDirectoryError,
+} from "../src/org/directory.js";
+import { generateCsprngToken, hashBearerToken, TokenPolicyStore } from "../src/security/policy.js";
 import { type StudioHttpServerHandle, startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
 
@@ -1408,6 +1416,258 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         } finally {
           await db.close();
         }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "SEC-03 & HN-01: enforces member token absolute/idle TTLs, SSE closure, legacy backfill, CLI flags, and non-oracle owner gates",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rst-org-ttl-"));
+      const dbPath = join(dir, "studio.db");
+      const vaultDir = join(dir, "vault");
+      let nowMs = 1_760_000_000_000;
+      const clock = { now: () => nowMs };
+      try {
+        // 1. Pre-v0.3.1 legacy 8-column org_token backfill verification
+        const legacyDbPath = join(dir, "legacy.db");
+        const legacyRaw = new DatabaseSync(legacyDbPath);
+        legacyRaw.exec(`
+          CREATE TABLE org_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+          CREATE TABLE org_member (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at INTEGER NOT NULL,
+            disabled_at INTEGER
+          );
+          CREATE TABLE org_team (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+          CREATE TABLE org_team_member (team_id TEXT NOT NULL, member_id TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (team_id, member_id)) WITHOUT ROWID;
+          CREATE TABLE org_grant (id TEXT PRIMARY KEY, member_id TEXT, team_id TEXT, scope TEXT NOT NULL, access TEXT NOT NULL, created_at INTEGER NOT NULL);
+          CREATE TABLE org_token (
+            id TEXT PRIMARY KEY,
+            member_id TEXT NOT NULL REFERENCES org_member(id) ON DELETE CASCADE,
+            token_hash TEXT NOT NULL UNIQUE,
+            hint TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            revoked_at INTEGER
+          );
+          CREATE TABLE org_event (id TEXT PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT);
+        `);
+        const legacyTok = generateCsprngToken("rsm");
+        legacyRaw
+          .prepare(
+            "INSERT INTO org_member(id, email, display_name, status, created_at) VALUES (?,?,?,?,?)",
+          )
+          .run("mem_legacy", "legacy@empresa.test", "Legacy", "active", nowMs);
+        legacyRaw
+          .prepare(
+            "INSERT INTO org_token(id, member_id, token_hash, hint, kind, label, created_at) VALUES (?,?,?,?,?,?,?)",
+          )
+          .run(
+            "tok_legacy",
+            "mem_legacy",
+            hashBearerToken(legacyTok),
+            "rsm_leg...",
+            "agent",
+            "old",
+            nowMs,
+          );
+        const migratedOrg = new OrgDirectory(legacyRaw, { actor: "migrate", clock });
+        migratedOrg.grant({ member: "legacy@empresa.test", scope: SCOPE_ALL, access: "read" });
+        const listedLegacy = migratedOrg.listTokens("mem_legacy")[0];
+        expect(listedLegacy?.expiresAt).toBe(nowMs + DEFAULT_ORG_TOKEN_TTL_DAYS * DAY_MS);
+        expect(listedLegacy?.idleTtlMs).toBe(DEFAULT_ORG_TOKEN_IDLE_DAYS * DAY_MS);
+        expect(listedLegacy?.lastUsedAt).toBe(nowMs);
+        expect(migratedOrg.authenticate(`Bearer ${legacyTok}`)?.id).toBe("member:mem_legacy");
+        nowMs += (DEFAULT_ORG_TOKEN_IDLE_DAYS + 1) * DAY_MS;
+        expect(migratedOrg.authenticate(`Bearer ${legacyTok}`)).toBeUndefined();
+        legacyRaw.close();
+
+        // 2. Live HTTP + SSE absolute/idle TTLs + HN-01 non-oracle owner checks
+        nowMs = 1_760_000_000_000;
+        const db = openStudioDatabase({ dbPath, vaultDir });
+        try {
+          const hub = new StudioHub({ studioDb: db, clock });
+          const owner = ownerPrincipal();
+          const ownerToken = generateCsprngToken();
+          const tokenStore = new TokenPolicyStore();
+          tokenStore.register(ownerToken, owner);
+          const org = new OrgDirectory(db.db, { actor: "ttl-owner", clock });
+          const spDoc = seedDoc(
+            hub,
+            owner,
+            SCOPE_SP,
+            "sp-sec",
+            "Segredo SP",
+            "Conteúdo restrito SP.",
+          );
+          const spHit = (await hub.search(owner, { query: "restrito", scopes: [SCOPE_SP] }))
+            .hits[0];
+          if (!spHit) throw new Error("expected spHit");
+          const proposed = hub.proposeFactCandidate(owner, {
+            scope: SCOPE_SP,
+            itemId: spHit.itemId,
+            spanId: spHit.spanId,
+            proposedText: "Fato candidato SP",
+            subjectName: "SP",
+          });
+
+          const ana = org.addMember({ email: "ana@empresa.test", displayName: "Ana" });
+          org.grant({ member: ana.email, scope: SCOPE_POA, access: "read" });
+
+          for (const bad of [
+            { ttlDays: 0 },
+            { ttlDays: -1 },
+            { ttlDays: 366 },
+            { ttlDays: 1.5 },
+            { ttlDays: 5, idleDays: 10 },
+          ]) {
+            expect(() => org.issueToken(ana.id, bad)).toThrow(OrgDirectoryError);
+          }
+
+          const shortTok = org.issueToken(ana.id, { ttlDays: 1, idleDays: 1, label: "short" });
+          const longTok = org.issueToken(ana.id, { ttlDays: 30, idleDays: 20, label: "long" });
+          const idleTok = org.issueToken(ana.id, { ttlDays: 30, idleDays: 5, label: "idle" });
+          expect(org.stats().activeTokens).toBe(3);
+
+          const srv = await startStudioHttpServer({
+            hub,
+            tokenStore,
+            port: 0,
+            orgDirectory: org,
+            orgRevalidateMs: 25,
+          });
+          try {
+            // Absolute expiry kills shortTok + its open SSE stream while longTok stays 200
+            expect((await api(srv, shortTok.token, "GET", "/api/me")).status).toBe(200);
+            expect((await api(srv, longTok.token, "GET", "/api/me")).status).toBe(200);
+            const sseShort = await openSse(srv, shortTok.token);
+            await waitFor(() => sseShort.state.text.includes("event: snapshot"), "short snapshot");
+            nowMs += DAY_MS + 1_000;
+            await waitFor(() => sseShort.state.ended, "shortTok SSE stream closes at 1d expiry");
+            expect((await api(srv, shortTok.token, "GET", "/api/me")).status).toBe(401);
+            expect((await api(srv, longTok.token, "GET", "/api/me")).status).toBe(200);
+            expect(org.stats().activeTokens).toBe(2);
+
+            // Idle sliding on real calls vs passive SSE non-extension
+            nowMs += 2 * DAY_MS; // day 3 since idleTok issue
+            expect((await api(srv, idleTok.token, "GET", "/api/me")).status).toBe(200);
+            nowMs += 3 * DAY_MS; // day 6 overall (>5d original idle), only 3d since last use -> still active
+            expect((await api(srv, idleTok.token, "GET", "/api/me")).status).toBe(200);
+            const sseIdle = await openSse(srv, idleTok.token);
+            await waitFor(() => sseIdle.state.text.includes("event: snapshot"), "idle snapshot");
+            await new Promise((r) => setTimeout(r, 80));
+            // Advance 5d+1s with ONLY passive SSE open -> must expire idleTok & close SSE
+            nowMs += 5 * DAY_MS + 1_000;
+            await waitFor(() => sseIdle.state.ended, "idleTok SSE closes without extending idle");
+            expect((await api(srv, idleTok.token, "GET", "/api/me")).status).toBe(401);
+            expect((await api(srv, longTok.token, "GET", "/api/me")).status).toBe(200);
+            expect(org.stats().activeTokens).toBe(1);
+
+            // HN-01: no 403-vs-404 oracle on owner-only ID endpoints/methods
+            for (const aid of [spDoc.artifact.id, "art_nonexistent_0000"]) {
+              const planRes = await api(srv, longTok.token, "POST", "/api/purge/plan", {
+                artifactId: aid,
+              });
+              expect(planRes.status).toBe(403);
+            }
+            for (const fid of [proposed.id, "fct_nonexistent_0000"]) {
+              const rejRes = await api(srv, longTok.token, "POST", `/api/facts/${fid}/reject`, {});
+              expect(rejRes.status).toBe(403);
+            }
+
+            const poaOnlyOwner: StudioPrincipal = {
+              id: "poa-owner",
+              readable: [SCOPE_POA],
+              writable: [SCOPE_POA],
+              promotable: [SCOPE_POA],
+              owned: [SCOPE_POA],
+              pinnable: [SCOPE_POA],
+              trustCeiling: "owner",
+              cleanRoomMode: "standard",
+              actorKind: "human",
+              provenance: { agent: "cli", harness: "test", model: "local", host: "localhost" },
+            };
+            expect(() => hub.rejectFactCandidate(poaOnlyOwner, proposed.id)).toThrow(
+              MemoryNotFoundError,
+            );
+            expect(() => hub.rejectFactCandidate(poaOnlyOwner, "fct_nonexistent_0000")).toThrow(
+              MemoryNotFoundError,
+            );
+            expect(() => hub.planPurge(poaOnlyOwner, spDoc.artifact.id)).toThrow(
+              MemoryNotFoundError,
+            );
+            expect(() => hub.planPurge(poaOnlyOwner, "art_nonexistent_0000")).toThrow(
+              MemoryNotFoundError,
+            );
+            await expect(hub.executePurge(poaOnlyOwner, spDoc.artifact.id, "0000")).rejects.toThrow(
+              MemoryNotFoundError,
+            );
+            await expect(
+              hub.approveFactToRelembra(poaOnlyOwner, { factId: proposed.id }),
+            ).rejects.toThrow(MemoryNotFoundError);
+          } finally {
+            await srv.close();
+          }
+        } finally {
+          await db.close();
+        }
+
+        // 3. CLI --ttl-days and --idle-days flags + list output
+        const cliDb = join(dir, "cli.db");
+        const cliVault = join(dir, "cli-vault");
+        const paths = ["--db", cliDb, "--vault", cliVault];
+        await runCli([
+          "org",
+          "member",
+          "add",
+          "--email",
+          "bia@empresa.test",
+          "--name",
+          "Bia",
+          ...paths,
+        ]);
+        const cliIssued = JSON.parse(
+          (
+            await runCli([
+              "org",
+              "token",
+              "issue",
+              "--member",
+              "bia@empresa.test",
+              "--ttl-days",
+              "7",
+              "--idle-days",
+              "2",
+              ...paths,
+            ])
+          ).out,
+        ) as { token: string; tokenId: string; expiresAt: number; idleTtlMs: number };
+        expect(cliIssued.token.startsWith("rsm_")).toBe(true);
+        expect(cliIssued.idleTtlMs).toBe(2 * DAY_MS);
+        const cliListed = JSON.parse(
+          (await runCli(["org", "token", "list", "--member", "bia@empresa.test", ...paths])).out,
+        ) as {
+          tokens: {
+            tokenId: string;
+            expiresAt: number;
+            idleTtlMs: number;
+            lastUsedAt: number;
+            idleExpiresAt: number;
+          }[];
+        };
+        expect(cliListed.tokens[0]?.tokenId).toBe(cliIssued.tokenId);
+        expect(cliListed.tokens[0]?.expiresAt).toBe(cliIssued.expiresAt);
+        expect(cliListed.tokens[0]?.idleExpiresAt).toBe(
+          (cliListed.tokens[0]?.lastUsedAt ?? 0) + 2 * DAY_MS,
+        );
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

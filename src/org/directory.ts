@@ -11,6 +11,11 @@ import type { StudioPrincipal } from "../types.js";
  */
 
 export const ORG_MEMBER_PRINCIPAL_PREFIX = "member:";
+export const DAY_MS = 86_400_000;
+export const DEFAULT_ORG_TOKEN_TTL_DAYS = 90;
+export const MAX_ORG_TOKEN_TTL_DAYS = 365;
+export const DEFAULT_ORG_TOKEN_IDLE_DAYS = 30;
+export const MAX_ORG_TOKEN_IDLE_DAYS = 365;
 const ORG_TOKEN_PREFIX = "rsm";
 const MAX_IMPORT_ROWS = 50_000;
 const MAX_SCOPE_BYTES = 256;
@@ -64,14 +69,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS org_grant_team_scope
 CREATE INDEX IF NOT EXISTS org_grant_by_scope ON org_grant(scope);
 
 CREATE TABLE IF NOT EXISTS org_token (
-  id         TEXT PRIMARY KEY,
-  member_id  TEXT NOT NULL REFERENCES org_member(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  hint       TEXT NOT NULL,
-  kind       TEXT NOT NULL CHECK (kind IN ('human','agent')),
-  label      TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  id           TEXT PRIMARY KEY,
+  member_id    TEXT NOT NULL REFERENCES org_member(id) ON DELETE CASCADE,
+  token_hash   TEXT NOT NULL UNIQUE,
+  hint         TEXT NOT NULL,
+  kind         TEXT NOT NULL CHECK (kind IN ('human','agent')),
+  label        TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  idle_ttl_ms  INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  revoked_at   INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS org_token_by_member ON org_token(member_id);
@@ -127,7 +135,19 @@ export interface OrgTokenInfo {
   readonly label: string;
   readonly hint: string;
   readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly idleTtlMs: number;
+  readonly lastUsedAt: number;
   readonly revokedAt: number | null;
+}
+
+export interface IssueOrgTokenOptions {
+  readonly kind?: OrgTokenKind | undefined;
+  readonly label?: string | undefined;
+  readonly ttlDays?: number | undefined;
+  readonly ttlMs?: number | undefined;
+  readonly idleDays?: number | undefined;
+  readonly idleTtlMs?: number | undefined;
 }
 
 export interface IssuedOrgToken extends OrgTokenInfo {
@@ -239,8 +259,43 @@ function mapToken(row: Record<string, unknown>): OrgTokenInfo {
     label: row["label"] as string,
     hint: row["hint"] as string,
     createdAt: row["created_at"] as number,
+    expiresAt: row["expires_at"] as number,
+    idleTtlMs: row["idle_ttl_ms"] as number,
+    lastUsedAt: row["last_used_at"] as number,
     revokedAt: (row["revoked_at"] as number | null) ?? null,
   };
+}
+
+function resolveDurationMs(
+  what: string,
+  days: number | undefined,
+  ms: number | undefined,
+  defaultMs: number,
+  maxDays: number,
+): number {
+  if (days !== undefined && ms !== undefined) {
+    throw new OrgDirectoryError("invalid", `${what} cannot specify both days and milliseconds`);
+  }
+  const maxMs = maxDays * DAY_MS;
+  if (days !== undefined) {
+    if (!Number.isInteger(days) || days < 1 || days > maxDays) {
+      throw new OrgDirectoryError(
+        "invalid",
+        `${what} days must be an integer between 1 and ${maxDays}`,
+      );
+    }
+    return days * DAY_MS;
+  }
+  if (ms !== undefined) {
+    if (!Number.isInteger(ms) || ms < 1 || ms > maxMs) {
+      throw new OrgDirectoryError(
+        "invalid",
+        `${what} duration must be an integer between 1 and ${maxMs} ms`,
+      );
+    }
+    return ms;
+  }
+  return defaultMs;
 }
 
 function newId(prefix: string): string {
@@ -271,6 +326,7 @@ export class OrgDirectory {
   private readonly actor: string;
   private readonly clock: { now(): number };
   private readonly authStmt: StatementSync;
+  private readonly touchTokenStmt: StatementSync;
   private readonly accessStmt: StatementSync;
   private readonly generationStmt: StatementSync;
   private readonly hasTickets: boolean;
@@ -279,13 +335,45 @@ export class OrgDirectory {
     this.db = db;
     this.actor = options.actor ?? "owner";
     this.clock = options.clock ?? { now: () => Date.now() };
-    this.tx(() => this.db.exec(ORG_SCHEMA_SQL));
+    this.tx(() => {
+      this.db.exec(ORG_SCHEMA_SQL);
+      const tokenCols = new Set(
+        (this.db.prepare("PRAGMA table_info(org_token)").all() as { name: string }[]).map(
+          (c) => c.name,
+        ),
+      );
+      if (!tokenCols.has("expires_at")) {
+        this.db.exec("ALTER TABLE org_token ADD COLUMN expires_at INTEGER");
+        this.db
+          .prepare("UPDATE org_token SET expires_at = created_at + ? WHERE expires_at IS NULL")
+          .run(DEFAULT_ORG_TOKEN_TTL_DAYS * DAY_MS);
+      }
+      if (!tokenCols.has("idle_ttl_ms")) {
+        this.db.exec("ALTER TABLE org_token ADD COLUMN idle_ttl_ms INTEGER");
+        this.db
+          .prepare("UPDATE org_token SET idle_ttl_ms = ? WHERE idle_ttl_ms IS NULL")
+          .run(DEFAULT_ORG_TOKEN_IDLE_DAYS * DAY_MS);
+      }
+      if (!tokenCols.has("last_used_at")) {
+        this.db.exec("ALTER TABLE org_token ADD COLUMN last_used_at INTEGER");
+        this.db
+          .prepare("UPDATE org_token SET last_used_at = created_at WHERE last_used_at IS NULL")
+          .run();
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS org_token_by_expires ON org_token(expires_at)");
+    });
     this.authStmt = db.prepare(
-      `SELECT t.kind AS kind, m.id AS member_id
+      `SELECT t.id AS token_id, t.kind AS kind, m.id AS member_id,
+              t.idle_ttl_ms AS idle_ttl_ms, t.last_used_at AS last_used_at
        FROM org_token t
        JOIN org_member m ON m.id = t.member_id
-       WHERE t.token_hash = ? AND t.revoked_at IS NULL AND m.status = 'active'`,
+       WHERE t.token_hash = ?
+         AND t.revoked_at IS NULL
+         AND m.status = 'active'
+         AND t.expires_at > ?
+         AND (t.last_used_at + t.idle_ttl_ms) > ?`,
     );
+    this.touchTokenStmt = db.prepare("UPDATE org_token SET last_used_at = ? WHERE id = ?");
     this.accessStmt = db.prepare(
       `SELECT scope, access FROM org_grant WHERE member_id = ?
        UNION ALL
@@ -737,35 +825,67 @@ export class OrgDirectory {
 
   // ------------------------------------------------------------------- tokens
 
-  issueToken(
-    memberRef: string,
-    options: { readonly kind?: OrgTokenKind | undefined; readonly label?: string | undefined } = {},
-  ): IssuedOrgToken {
+  issueToken(memberRef: string, options: IssueOrgTokenOptions = {}): IssuedOrgToken {
     const kind = options.kind ?? "agent";
     if (kind !== "human" && kind !== "agent") {
       throw new OrgDirectoryError("invalid", 'token kind must be "human" or "agent"');
     }
     const label = normalizeLabel(options.label ?? "", "token label", 100, true);
+    const ttlMs = resolveDurationMs(
+      "token ttl",
+      options.ttlDays,
+      options.ttlMs,
+      DEFAULT_ORG_TOKEN_TTL_DAYS * DAY_MS,
+      MAX_ORG_TOKEN_TTL_DAYS,
+    );
+    const idleTtlMs = resolveDurationMs(
+      "token idle ttl",
+      options.idleDays,
+      options.idleTtlMs,
+      Math.min(DEFAULT_ORG_TOKEN_IDLE_DAYS * DAY_MS, ttlMs),
+      MAX_ORG_TOKEN_IDLE_DAYS,
+    );
+    if (idleTtlMs > ttlMs) {
+      throw new OrgDirectoryError("invalid", "token idle ttl cannot exceed absolute token ttl");
+    }
     return this.tx(() => {
       const member = this.requireMember(memberRef);
       if (member.status !== "active") {
         throw new OrgDirectoryError("conflict", `member is disabled: ${member.email}`);
       }
       const token = generateCsprngToken(ORG_TOKEN_PREFIX);
+      const now = this.clock.now();
       const info: OrgTokenInfo = {
         id: newId("tok"),
         memberId: member.id,
         kind,
         label,
         hint: formatTokenHint(token),
-        createdAt: this.clock.now(),
+        createdAt: now,
+        expiresAt: now + ttlMs,
+        idleTtlMs,
+        lastUsedAt: now,
         revokedAt: null,
       };
       this.db
         .prepare(
-          "INSERT INTO org_token(id, member_id, token_hash, hint, kind, label, created_at) VALUES (?,?,?,?,?,?,?)",
+          `INSERT INTO org_token(
+             id, member_id, token_hash, hint, kind, label,
+             created_at, expires_at, idle_ttl_ms, last_used_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         )
-        .run(info.id, member.id, hashBearerToken(token), info.hint, kind, label, info.createdAt);
+        .run(
+          info.id,
+          member.id,
+          hashBearerToken(token),
+          info.hint,
+          kind,
+          label,
+          info.createdAt,
+          info.expiresAt,
+          info.idleTtlMs,
+          info.lastUsedAt,
+        );
       this.record("token.issue", member.id, info.id);
       return { ...info, token };
     });
@@ -789,7 +909,8 @@ export class OrgDirectory {
     const member = this.requireMember(memberRef);
     const rows = this.db
       .prepare(
-        "SELECT id, member_id, kind, label, hint, created_at, revoked_at FROM org_token WHERE member_id = ? ORDER BY created_at, id",
+        `SELECT id, member_id, kind, label, hint, created_at, expires_at, idle_ttl_ms, last_used_at, revoked_at
+         FROM org_token WHERE member_id = ? ORDER BY created_at, id`,
       )
       .all(member.id) as Record<string, unknown>[];
     return rows.map(mapToken);
@@ -797,16 +918,33 @@ export class OrgDirectory {
 
   /**
    * Resolves a bearer token against the database on every call, so a disabled member, a revoked
-   * token or a changed grant takes effect on the very next request, from any process.
+   * or expired token, or a changed grant takes effect on the very next request, from any process.
    */
-  authenticate(authorizationHeader: string | undefined): StudioPrincipal | undefined {
+  authenticate(
+    authorizationHeader: string | undefined,
+    options?: { readonly touchLastUsed?: boolean | undefined },
+  ): StudioPrincipal | undefined {
     if (!authorizationHeader?.startsWith("Bearer ")) return undefined;
     const token = authorizationHeader.slice("Bearer ".length).trim();
     if (!token.startsWith(`${ORG_TOKEN_PREFIX}_`)) return undefined;
-    const row = this.authStmt.get(hashBearerToken(token)) as
-      | { kind: OrgTokenKind; member_id: string }
+    const now = this.clock.now();
+    const row = this.authStmt.get(hashBearerToken(token), now, now) as
+      | {
+          token_id: string;
+          kind: OrgTokenKind;
+          member_id: string;
+          idle_ttl_ms: number;
+          last_used_at: number;
+        }
       | undefined;
     if (!row) return undefined;
+    if (options?.touchLastUsed !== false) {
+      // Throttled touch keeps idle expiry accurate without turning burst reads into write contention.
+      const touchStep = Math.min(60_000, Math.floor(row.idle_ttl_ms / 4));
+      if (now - row.last_used_at >= touchStep) {
+        this.touchTokenStmt.run(now, row.token_id);
+      }
+    }
     const access = accessLists(
       this.accessStmt.all(row.member_id, row.member_id) as { scope: string; access: string }[],
     );
@@ -855,6 +993,7 @@ export class OrgDirectory {
     readonly grants: number;
     readonly activeTokens: number;
   } {
+    const now = this.clock.now();
     const row = this.db
       .prepare(
         `SELECT
@@ -863,9 +1002,12 @@ export class OrgDirectory {
            (SELECT count(*) FROM org_team) AS teams,
            (SELECT count(*) FROM org_grant) AS grants,
            (SELECT count(*) FROM org_token t JOIN org_member m ON m.id = t.member_id
-             WHERE t.revoked_at IS NULL AND m.status = 'active') AS active_tokens`,
+             WHERE t.revoked_at IS NULL
+               AND m.status = 'active'
+               AND t.expires_at > ?
+               AND (t.last_used_at + t.idle_ttl_ms) > ?) AS active_tokens`,
       )
-      .get() as Record<string, number>;
+      .get(now, now) as Record<string, number>;
     return {
       members: row["members"] ?? 0,
       activeMembers: row["active_members"] ?? 0,

@@ -13,7 +13,7 @@ export const ORG_HELP = `  org member add --email e --name n [--teams a;b]   Cad
   org grant --team s|--member e --scope x --access read|write
   org revoke --team s|--member e --scope x
   org grants [--team s] [--member e] [--scope x]
-  org token issue --member e [--kind agent|human] [--label l]   Mostra o token uma única vez
+  org token issue --member e [--kind agent|human] [--label l] [--ttl-days n] [--idle-days n]   Mostra o token uma única vez (90d / idle 30d)
   org token list --member e | revoke <tokenId>
   org access --member e | --scope x              Quem enxerga o quê, e por qual concessão
   org stats | events [--limit n]                 Totais e trilha de mudanças do diretório`;
@@ -126,6 +126,16 @@ export function runOrgCommand(
     if (!Number.isFinite(parsed)) throw new Error(`--${name} must be a number`);
     return parsed;
   };
+  const positiveDays = (name: string): number | undefined => {
+    const raw = flag(name);
+    if (raw === undefined) return undefined;
+    if (!/^\d+$/.test(raw.trim())) {
+      throw new Error(`--${name} must be a positive integer`);
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (parsed < 1) throw new Error(`--${name} must be >= 1`);
+    return parsed;
+  };
   const subject = () => ({ member: flag("member"), team: flag("team") });
   const unknown = (): never => {
     throw new Error(
@@ -201,12 +211,16 @@ export function runOrgCommand(
           const issued = org.issueToken(need("member"), {
             kind: flag("kind") as OrgTokenKind | undefined,
             label: flag("label"),
+            ttlDays: positiveDays("ttl-days"),
+            idleDays: positiveDays("idle-days"),
           });
           return {
             token: issued.token,
             tokenId: issued.id,
             kind: issued.kind,
             label: issued.label,
+            expiresAt: issued.expiresAt,
+            idleTtlMs: issued.idleTtlMs,
             note: "Shown once. Only its hash is stored; issue a new token if it is lost.",
           };
         }
@@ -218,6 +232,10 @@ export function runOrgCommand(
               label: t.label,
               hint: t.hint,
               createdAt: t.createdAt,
+              expiresAt: t.expiresAt,
+              idleTtlMs: t.idleTtlMs,
+              lastUsedAt: t.lastUsedAt,
+              idleExpiresAt: t.lastUsedAt + t.idleTtlMs,
               revokedAt: t.revokedAt,
             })),
           };
