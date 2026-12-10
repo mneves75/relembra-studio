@@ -1,6 +1,6 @@
 {
   "studioVersion": "0.3.0",
-  "generatedAt": "2026-12-10T03:56:05.288Z",
+  "generatedAt": "2026-12-10T04:10:40.712Z",
   "members": 3000,
   "teams": 61,
   "grants": 61,
@@ -20,44 +20,44 @@
   "latencyMs": {
     "me": {
       "count": 3000,
-      "p50": 279.83,
-      "p95": 854.76,
-      "p99": 1328.4,
-      "max": 2605.02
+      "p50": 176.73,
+      "p95": 677.58,
+      "p99": 947.81,
+      "max": 1770.48
     },
     "search": {
       "count": 3000,
-      "p50": 364.57,
-      "p95": 908.4,
-      "p99": 1398.8,
-      "max": 2615.62
+      "p50": 203.03,
+      "p95": 784.22,
+      "p99": 1011.18,
+      "max": 1336.4
     },
     "mcpSearch": {
       "count": 300,
-      "p50": 320.46,
-      "p95": 855.97,
-      "p99": 1356.81,
-      "max": 1527.66
+      "p50": 198.69,
+      "p95": 665.36,
+      "p99": 920.8,
+      "max": 1087.19
     },
     "disableMember": {
       "count": 300,
-      "p50": 0.57,
-      "p95": 7.44,
-      "p99": 47.72,
-      "max": 67.14
+      "p50": 2.56,
+      "p95": 13.3,
+      "p99": 21.9,
+      "max": 36.57
     }
   },
   "setupMs": {
-    "ingestCorpusMs": 66957,
-    "importRosterMs": 1384,
-    "grantMs": 105,
-    "issueTokensMs": 3384
+    "ingestCorpusMs": 25188,
+    "importRosterMs": 940,
+    "grantMs": 140,
+    "issueTokensMs": 5943
   },
-  "dbBytes": 34971648,
+  "dbBytes": 34951168,
   "host": {
     "runtime": "bun 1.4.6",
     "platform": "darwin arm64",
-    "loadAverage1m": 209.22,
+    "loadAverage1m": 499.15,
     "requestConcurrency": 8
   }
 }

@@ -5,6 +5,7 @@ All notable changes to **Relembra Studio** are documented in this file.
 ## [0.3.0] - 2026-12-10
 
 - Add company mode: a member directory (`org_member`, `org_team`, `org_team_member`, `org_grant`, `org_token`, `org_event`, `org_state`) created in place on existing databases by idempotent DDL, with teams, exact-scope `read`/`write` grants, and per-person `rsm_…` bearer tokens stored only as SHA-256 hashes.
+- `serve` always attaches the directory, so the first `serve` after upgrading adds the seven empty `org_*` tables to the database it opens, including `~/.relembra/relembra.db` under `--use-relembra`. Existing tables and rows are left untouched; this is deliberate, so members added from the CLI work without restarting the server.
 - Resolve member tokens against the directory on every request, so disabling a member, revoking a token, or changing a grant applies on the next call from any process. Offboarding revokes every token of the member, voids their pending attachment tickets, and ends their open SSE streams; a revoked grant narrows open streams.
 - Keep members out of every owner surface: a member principal owns, promotes, and pins nothing, so scope policies, purge, Layer 3 approval and rejection, and `eval` stay owner-only over HTTP and MCP.
 - Restrict `GET /api/audit` for non-owners to the rows they caused; scope owners still see every reader's trail.

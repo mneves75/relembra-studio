@@ -113,4 +113,6 @@ env -u NODE_OPTIONS RELEMBRA_STUDIO_SCALE_MEMBERS=3000 \
 - Alta disponibilidade e hospedagem multi-inquilino. Uma instância é um processo sobre um arquivo SQLite em uma máquina.
 - Interface web para membros. A interface atual é a do dono: com um token de membro ela se desconecta, porque carrega painéis exclusivos do dono (`/api/eval/runs` responde `403`). O caminho validado para membros é MCP e a API HTTP.
 
+O `serve` sempre liga o diretório. Na primeira vez que sobe depois da atualização, ele cria as sete tabelas `org_*`, vazias, no banco que abrir, inclusive em `~/.relembra/relembra.db` quando usado com `--use-relembra`. Nada do que já existe no arquivo é alterado.
+
 Um detalhe de operação: o dono passa a ser dono de todo escopo que aparece em uma concessão, mas a lista é lida quando o `serve` sobe. Depois de conceder um escopo inédito, reinicie o `serve` para vê-lo na interface do dono.
