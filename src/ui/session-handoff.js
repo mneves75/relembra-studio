@@ -11,6 +11,17 @@ export function isLoopbackHost(hostname) {
 }
 
 /**
+ * Owner and agent tokens are loopback-only, and the server refuses them on the public origin, but
+ * by then the browser has already sent the bearer through the reverse proxy. Off loopback the
+ * sign-in form therefore only sends member tokens (`rsm_…`).
+ * @param {string} token
+ * @param {string} hostname `location.hostname`
+ */
+export function isTokenAllowedOnHost(token, hostname) {
+  return isLoopbackHost(hostname) || /^rsm_[A-Za-z0-9_-]+$/.test(token);
+}
+
+/**
  * @param {string} hash `location.hash`
  * @param {string} hostname `location.hostname`
  * @returns {{ present: boolean, token: string | null }}

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
@@ -246,6 +246,60 @@ describe("console and manual assets", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("a flag consumed as another option's value does not turn on --public-ui", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-ui-cli-"));
+    try {
+      const listening = await new Promise<Record<string, unknown>>((done, fail) => {
+        const child = spawn(
+          process.execPath,
+          [
+            join(root, "src", "cli", "main.ts"),
+            "serve",
+            "--public-origin",
+            PUBLIC_ORIGIN,
+            "--token",
+            "--public-ui",
+            "--port",
+            "0",
+            "--db",
+            join(dir, "studio.db"),
+            "--vault",
+            join(dir, "vault"),
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let out = "";
+        let err = "";
+        let settled = false;
+        const timer = setTimeout(() => {
+          child.kill("SIGTERM");
+          fail(new Error(`no listening line; stderr: ${err}`));
+        }, 30_000);
+        child.stderr.on("data", (d) => {
+          err += String(d);
+        });
+        child.stdout.on("data", (d) => {
+          out += String(d);
+          const line = out.split("\n").find((l) => l.includes('"status":"listening"'));
+          if (line && !settled) {
+            settled = true;
+            clearTimeout(timer);
+            child.kill("SIGTERM");
+            done(JSON.parse(line) as Record<string, unknown>);
+          }
+        });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          if (!settled) fail(new Error(`exit ${code}; stderr: ${err}`));
+        });
+      });
+      expect(listening["publicOrigin"]).toBe(PUBLIC_ORIGIN);
+      expect(listening["publicUi"]).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("console markup contract", () => {
@@ -320,6 +374,26 @@ describe("token handoff through the URL fragment", () => {
       present: false,
       token: null,
     });
+  });
+
+  test("off loopback the sign-in form only sends member tokens, so an owner token never crosses the proxy", async () => {
+    const { isTokenAllowedOnHost } = await import("../src/ui/session-handoff.js");
+    for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
+      expect(isTokenAllowedOnHost("rst_owner", host)).toBe(true);
+      expect(isTokenAllowedOnHost("rsm_member", host)).toBe(true);
+    }
+    expect(isTokenAllowedOnHost("rsm_member", PUBLIC_HOST)).toBe(true);
+    for (const tok of ["rst_owner", "custom-owner-token", "RSM_upper", "rsm_", ""]) {
+      expect(isTokenAllowedOnHost(tok, PUBLIC_HOST)).toBe(false);
+    }
+    const app = readFileSync(join(uiDir, "app.js"), "utf8");
+    expect(app).toContain("isTokenAllowedOnHost(tok, window.location.hostname)");
+  });
+
+  test("fragment cleanup rebuilds the URL from href, so a //host path cannot make replaceState throw", () => {
+    const app = readFileSync(join(uiDir, "app.js"), "utf8");
+    expect(app).not.toContain("window.location.pathname + window.location.search");
+    expect(app).toContain('cleanUrl.hash = ""');
   });
 
   test("app.js routes every fragment read through the loopback gate", () => {

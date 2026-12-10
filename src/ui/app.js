@@ -1,4 +1,4 @@
-import { handoffTokenFromHash } from "./session-handoff.js";
+import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
 
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
@@ -45,7 +45,9 @@ function consumeTokenFromHash() {
   if (!handoff.present) {
     return { found: false, refused: false, hasToken: Boolean(getToken()) };
   }
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  const cleanUrl = new URL(window.location.href);
+  cleanUrl.hash = "";
+  window.history.replaceState(null, "", cleanUrl.href);
   if (handoff.token === null) {
     return { found: true, refused: true, hasToken: Boolean(getToken()) };
   }
@@ -54,6 +56,13 @@ function consumeTokenFromHash() {
 }
 
 const initialHandoff = consumeTokenFromHash();
+
+// On the company address the form only takes member tokens; say so before anyone pastes one.
+if (!isLoopbackHost(window.location.hostname)) {
+  document
+    .getElementById("bearer-token-input")
+    ?.setAttribute("placeholder", "rsm_… (token de membro)");
+}
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
@@ -1587,6 +1596,17 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   const tok = document.getElementById("bearer-token-input").value.trim();
   if (!tok) {
     setFieldError("bearer-token-input", "err-token", "Cole o token para entrar.");
+    document.getElementById("bearer-token-input")?.focus();
+    return;
+  }
+  // Checked before anything is sent: an owner token must never travel through the public proxy.
+  if (!isTokenAllowedOnHost(tok, window.location.hostname)) {
+    document.getElementById("bearer-token-input").value = "";
+    setFieldError(
+      "bearer-token-input",
+      "err-token",
+      "Neste endereço só entra token de membro (rsm_…). O token do dono funciona apenas na máquina do Studio.",
+    );
     document.getElementById("bearer-token-input")?.focus();
     return;
   }

@@ -27,8 +27,34 @@ function getFlag(argv: readonly string[], name: string): string | undefined {
   return undefined;
 }
 
+/** Options read with `getFlag`: the argument after each one is its value, never a flag. */
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--agent-token",
+  "--browser",
+  "--budget",
+  "--confirm",
+  "--db",
+  "--file",
+  "--limit",
+  "--modality",
+  "--op-id",
+  "--port",
+  "--public-origin",
+  "--scope",
+  "--text",
+  "--title",
+  "--token",
+  "--url",
+  "--vault",
+  "--why",
+  "--why-saved",
+]);
+
 function hasFlag(argv: readonly string[], name: string): boolean {
-  return argv.includes(`--${name}`);
+  // `--token --public-ui` passes the token "--public-ui"; it must not also switch the UI on.
+  return argv.some(
+    (arg, i) => arg === `--${name}` && !(i > 0 && VALUE_FLAGS.has(argv[i - 1] ?? "")),
+  );
 }
 
 function resolvePaths(argv: readonly string[]): {
