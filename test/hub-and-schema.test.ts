@@ -494,4 +494,178 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("regression M-02c & M-03: unknown item tiers stay blocked under strict_mit and convergent purge catches concurrent Layer 3 writes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-m02-m03-"));
+    const dbPath = join(dir, "studio.db");
+    const vaultDir = join(dir, "vault");
+    try {
+      const studioDb = openStudioDatabase({ dbPath, vaultDir });
+      let artifactId = "";
+      let unknownItemId = "";
+      let zoomSpanItemId = "";
+      let zoomSpanId = "";
+      const owner = makePrincipal("m", ["research/global"], {
+        cleanRoomMode: "strict_mit",
+        actorKind: "human",
+        owned: ["research/global"],
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        hub.setScopePolicy(owner, { scope: "research/global", cleanRoomMode: "strict_mit" });
+
+        // 1. M-02c: Permissive artifact containing an 'unknown'-tier item must NOT leak under strict_mit
+        const ing = hub.ingestExtractedArtifact(owner, {
+          opId: "op-mixed-tier",
+          scope: "research/global",
+          modality: "github_repo",
+          canonicalKey: "gh:org/mixed-tier-repo",
+          canonicalUrl: "https://github.com/org/mixed-tier-repo",
+          rawSubmittedRef: "https://github.com/org/mixed-tier-repo",
+          whySaved: "Verify unknown item tier does not inherit permissive artifact tier",
+          title: "Mixed Tier Repo",
+          repoFullName: "org/mixed-tier-repo",
+          repoCommitSha: "abc1234",
+          licenseSpdx: "MIT",
+          snapshotContent: Buffer.from("Mixed tier vault snapshot CANARY_M03", "utf8"),
+          snapshotFormat: "markdown",
+          items: [
+            {
+              itemKind: "github_doc",
+              text: "Permissive documentation ALPHA_SAFE_SENTINEL",
+              spans: [],
+            },
+            {
+              itemKind: "github_ast_map",
+              text: "Unclassified AST canary ZETA_FORBIDDEN_LEAK",
+              spans: [],
+            },
+          ],
+          extractorUsed: "git_sparse",
+          ssrfPolicyOk: true,
+        });
+        artifactId = ing.artifact.id;
+
+        const unknownItem = studioDb.db
+          .prepare("SELECT id FROM item WHERE artifact_id = ? AND kind = 'github_ast_map'")
+          .get(artifactId) as { id: string } | undefined;
+        if (!unknownItem) throw new Error("expected unknownItem");
+        unknownItemId = unknownItem.id;
+
+        studioDb.db
+          .prepare("UPDATE item SET license_spdx = NULL, clean_room_tier = 'unknown' WHERE id = ?")
+          .run(unknownItemId);
+
+        const sUnknown = await hub.search(owner, { query: "ZETA_FORBIDDEN_LEAK" });
+        expect(sUnknown.hits.length).toBe(0);
+        const sOk = await hub.search(owner, { query: "ALPHA_SAFE_SENTINEL" });
+        expect(sOk.hits.length).toBe(1);
+
+        const zoomRes = hub.zoomArtifactOrSpan(owner, { artifactId });
+        expect(zoomRes.spans.some((sp) => sp.text.includes("ZETA_FORBIDDEN_LEAK"))).toBe(false);
+        expect(zoomRes.spans.some((sp) => sp.text.includes("ALPHA_SAFE_SENTINEL"))).toBe(true);
+        const zoomSpan = zoomRes.spans[0];
+        if (!zoomSpan) throw new Error("expected zoom span");
+        zoomSpanItemId = zoomSpan.itemId;
+        zoomSpanId = zoomSpan.spanId;
+
+        const viewCount = studioDb.db
+          .prepare("SELECT count(*) AS cnt FROM v_clean_room_items WHERE id = ?")
+          .get(unknownItemId) as { cnt: number };
+        expect(viewCount.cnt).toBe(0);
+
+        // Downgrade v_clean_room_items to legacy DDL temporarily and verify reopen upgrades it
+        studioDb.db.exec(`
+          DROP VIEW IF EXISTS v_clean_room_items;
+          CREATE VIEW v_clean_room_items AS
+          SELECT i.*, a.modality AS artifact_modality, a.canonical_key AS artifact_canonical_key,
+                 a.freshness_status AS artifact_freshness_status,
+                 COALESCE(i.license_spdx, a.license_spdx) AS artifact_license_spdx,
+                 CASE WHEN a.id IS NOT NULL AND i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, i.clean_room_tier, 'unknown') END AS artifact_clean_room_tier
+          FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id;
+        `);
+      } finally {
+        await studioDb.close();
+      }
+
+      const upgradedDb = openStudioDatabase({ dbPath, vaultDir });
+      try {
+        const upgradedSql = upgradedDb.db
+          .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v_clean_room_items'",
+          )
+          .get() as { sql: string } | undefined;
+        expect(upgradedSql?.sql).not.toContain("i.clean_room_tier <> 'unknown'");
+        const upgradedCount = upgradedDb.db
+          .prepare("SELECT count(*) AS cnt FROM v_clean_room_items WHERE id = ?")
+          .get(unknownItemId) as { cnt: number };
+        expect(upgradedCount.cnt).toBe(0);
+
+        // 2. M-03: Convergent executePurge + concurrent approveFactToRelembra / late bridge redaction
+        const h2 = new StudioHub({ studioDb: upgradedDb });
+        const fact1 = h2.proposeFactCandidate(owner, {
+          scope: "research/global",
+          itemId: zoomSpanItemId,
+          spanId: zoomSpanId,
+          proposedText: "Fact one promoted before purge start.",
+        });
+        const factConcurrent = h2.proposeFactCandidate(owner, {
+          scope: "research/global",
+          itemId: zoomSpanItemId,
+          spanId: zoomSpanId,
+          proposedText: "Concurrent promotion attempt during purge redaction.",
+        });
+        const mem1 = await h2.approveFactToRelembra(owner, { factId: fact1.id });
+        const orphanMem = await h2.relembra.note(owner, {
+          scope: "research/global",
+          text: "Late orphan bridged memory inserted mid-purge",
+          opId: "op-late-orphan",
+          provenance: owner.provenance,
+        });
+
+        const origRedact = h2.relembra.redact.bind(h2.relembra);
+        let injectedLate = false;
+        let concurrentApproveError: unknown = null;
+        (h2.relembra as { redact: typeof origRedact }).redact = async (p, args) => {
+          const r = await origRedact(p, args);
+          if (!injectedLate && args.memoryId === mem1.memoryId) {
+            injectedLate = true;
+            try {
+              await h2.approveFactToRelembra(owner, { factId: factConcurrent.id });
+            } catch (err) {
+              concurrentApproveError = err;
+            }
+            upgradedDb.db
+              .prepare(
+                `INSERT INTO memory_citation_bridge(
+                   id, relembra_memory_id, relembra_scope, relembra_revision, item_id, span_id, promoted_by, promoted_at
+                 ) VALUES (?, ?, 'research/global', 1, ?, ?, ?, ?)`,
+              )
+              .run("brg_late_race", orphanMem.id, zoomSpanItemId, zoomSpanId, owner.id, Date.now());
+          }
+          return r;
+        };
+
+        const purgePlan = h2.planPurge(owner, artifactId);
+        const receipt = await h2.executePurge(owner, artifactId, purgePlan.confirmToken);
+        expect(concurrentApproveError).toBeDefined();
+        expect(receipt.stateReached).toBe("wal_purged");
+        expect(receipt.walCheckpoint).toEqual([0, 0, 0]);
+        expect(receipt.targets.some((t) => t.id === mem1.memoryId && t.state === "purged")).toBe(
+          true,
+        );
+        expect(receipt.targets.some((t) => t.id === orphanMem.id && t.state === "purged")).toBe(
+          true,
+        );
+        expect(readdirSync(join(vaultDir, "envelopes")).length).toBe(0);
+        const wakeAfter = await h2.relembra.wake(owner, {});
+        expect(wakeAfter.memoryIds).not.toContain(mem1.memoryId);
+        expect(wakeAfter.memoryIds).not.toContain(orphanMem.id);
+      } finally {
+        await upgradedDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1895,7 +1895,8 @@ WHERE f.status = 'accepted'
   AND i.deleted_at IS NULL
   AND i.branch_status = 'canonical';
 
--- F2 & F8 fix: allowlist clean-room em AMBOS os níveis (item e span), respeitando artifact.deleted_at IS NULL.
+-- F2 & F8 fix: allowlist clean-room em AMBOS os níveis (item e span), respeitando artifact.deleted_at IS NULL
+-- e nunca herdando tier permissivo do artifact para itens com clean_room_tier = 'unknown'.
 CREATE VIEW IF NOT EXISTS v_clean_room_items AS
 SELECT
   i.*,
@@ -1903,7 +1904,7 @@ SELECT
   a.canonical_key AS artifact_canonical_key,
   a.freshness_status AS artifact_freshness_status,
   COALESCE(i.license_spdx, a.license_spdx) AS artifact_license_spdx,
-  CASE WHEN a.id IS NOT NULL AND i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, i.clean_room_tier, 'unknown') END AS artifact_clean_room_tier
+  COALESCE(i.clean_room_tier, 'unknown') AS artifact_clean_room_tier
 FROM item i
 LEFT JOIN artifact a ON a.id = i.artifact_id
 LEFT JOIN scope_policy sp ON sp.scope = i.scope
@@ -1911,15 +1912,21 @@ WHERE i.deleted_at IS NULL
   AND i.branch_status = 'canonical'
   AND (a.id IS NULL OR a.deleted_at IS NULL)
   AND NOT (
+    COALESCE(sp.clean_room_mode, 'standard') = 'standard'
+    AND a.id IS NOT NULL
+    AND a.modality IN ('github_repo', 'local_doc')
+    AND COALESCE(i.clean_room_tier, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
+  )
+  AND NOT (
     COALESCE(sp.clean_room_mode, 'standard') = 'strict_mit'
     AND (
       (
         a.id IS NOT NULL
         AND a.modality IN ('github_repo', 'local_doc')
         AND (
-          COALESCE(CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE a.clean_room_tier END, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
+          COALESCE(i.clean_room_tier, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
           OR (
-            COALESCE(CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE a.clean_room_tier END, 'unknown') NOT IN ('permissive', 'owner_authored')
+            COALESCE(i.clean_room_tier, 'unknown') NOT IN ('permissive', 'owner_authored')
             AND i.kind <> 'github_release'
           )
         )

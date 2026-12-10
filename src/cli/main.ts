@@ -10,7 +10,7 @@ import { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
-import { generateCsprngToken, TokenPolicyStore } from "../security/policy.js";
+import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../security/policy.js";
 import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
@@ -307,14 +307,31 @@ async function main(): Promise<void> {
 
       case "serve": {
         const port = Number.parseInt(getFlag(argv, "port") ?? "4318", 10);
-        const ownerToken =
-          getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"] ?? generateCsprngToken();
-        let mcpAgentToken =
-          getFlag(argv, "agent-token") ??
-          process.env["RELEMBRA_STUDIO_AGENT_TOKEN"] ??
-          generateCsprngToken();
-        while (mcpAgentToken === ownerToken) {
+        const rawOwner = getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"];
+        let ownerToken: string;
+        if (rawOwner !== undefined) {
+          ownerToken = rawOwner.trim();
+          if (ownerToken === "") {
+            throw new Error("owner token must be non-empty");
+          }
+        } else {
+          ownerToken = generateCsprngToken();
+        }
+        const rawAgent = getFlag(argv, "agent-token") ?? process.env["RELEMBRA_STUDIO_AGENT_TOKEN"];
+        let mcpAgentToken: string;
+        if (rawAgent !== undefined) {
+          mcpAgentToken = rawAgent.trim();
+          if (mcpAgentToken === "") {
+            throw new Error("agent token must be non-empty");
+          }
+          if (mcpAgentToken === ownerToken) {
+            throw new Error("agent token must differ from owner token");
+          }
+        } else {
           mcpAgentToken = generateCsprngToken();
+          while (mcpAgentToken === ownerToken) {
+            mcpAgentToken = generateCsprngToken();
+          }
         }
         const tokenStore = new TokenPolicyStore();
         tokenStore.register(ownerToken, owner);
@@ -348,9 +365,9 @@ async function main(): Promise<void> {
             url: handle.url,
             dbPath,
             vaultDir,
-            tokenHint: `${ownerToken.slice(0, 8)}...`,
-            ownerTokenHint: `${ownerToken.slice(0, 8)}...`,
-            agentTokenHint: `${mcpAgentToken.slice(0, 8)}...`,
+            tokenHint: formatTokenHint(ownerToken),
+            ownerTokenHint: formatTokenHint(ownerToken),
+            agentTokenHint: formatTokenHint(mcpAgentToken),
             hasUi: existsSync(
               join(dirname(import.meta.url.replace("file://", "")), "..", "ui", "index.html"),
             ),

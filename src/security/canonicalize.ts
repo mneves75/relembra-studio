@@ -212,7 +212,22 @@ export function canonicalizeRef(rawUrl: string): CanonicalArtifactRef {
     }
   }
 
-  // 3. GitHub
+  // 3. GitHub (including raw.githubusercontent.com repo raw paths)
+  if (host === "raw.githubusercontent.com") {
+    const seg = parsed.pathname.split("/").filter(Boolean);
+    const first = seg[0]?.toLowerCase();
+    const second = seg[1]?.toLowerCase();
+    if (first && second && !GITHUB_RESERVED_OWNERS.has(first)) {
+      const repo = second.endsWith(".git") ? second.slice(0, -4) : second;
+      const repoFullName = `${first}/${repo}`;
+      return {
+        canonicalKey: `gh:${repoFullName}`,
+        canonicalUrl: `https://github.com/${repoFullName}`,
+        modality: "github_repo",
+        repoFullName,
+      };
+    }
+  }
   if (host === "github.com" || host === "www.github.com") {
     const seg = parsed.pathname.split("/").filter(Boolean);
     const first = seg[0]?.toLowerCase();

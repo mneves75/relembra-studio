@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { MCP_PROTOCOL_VERSION } from "relembra";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
-import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
+import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
 
@@ -300,6 +300,16 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             { redirect: "manual" },
           );
           expect(secondLaunch.status).toBe(404);
+
+          // 9. L-01: TokenPolicyStore trims custom tokens, rejects empty ones, and masks short hints
+          const trimStore = new TokenPolicyStore();
+          trimStore.register("  custom-trimmed-token-012345  ", agentPrincipal);
+          expect(trimStore.authenticate("Bearer custom-trimmed-token-012345")?.id).toBe(
+            "http-agent",
+          );
+          expect(() => trimStore.register("   ", agentPrincipal)).toThrow();
+          expect(formatTokenHint("short")).toBe("***");
+          expect(formatTokenHint("rst_1234567890abcdef")).toBe("rst_1234...");
         } finally {
           await srv.close();
         }

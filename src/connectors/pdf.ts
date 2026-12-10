@@ -26,50 +26,203 @@ const defaultCliRunner: CliRunner = async (cmd, args, options) => {
   }
 };
 
-function decodePdfLiteralString(raw: string): string {
-  return raw
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\t/g, "\t")
-    .replace(/\\([()\\])/g, "$1");
+const MAX_PDF_SCAN_BYTES = 4 * 1024 * 1024;
+const MAX_PDF_BT_BLOCKS = 10_000;
+
+function isPdfDelimiterOrSpace(code: number): boolean {
+  return (
+    code <= 32 ||
+    code === 40 || // (
+    code === 41 || // )
+    code === 60 || // <
+    code === 62 || // >
+    code === 91 || // [
+    code === 93 || // ]
+    code === 123 || // {
+    code === 125 || // }
+    code === 47 || // /
+    code === 37 // %
+  );
+}
+
+function isTokenBoundary(src: string, idx: number, len: number): boolean {
+  const beforeOk = idx === 0 || isPdfDelimiterOrSpace(src.charCodeAt(idx - 1));
+  const afterIdx = idx + len;
+  const afterOk = afterIdx >= src.length || isPdfDelimiterOrSpace(src.charCodeAt(afterIdx));
+  return beforeOk && afterOk;
+}
+
+function readPdfLiteralAt(
+  src: string,
+  openIdx: number,
+  limit: number,
+): { readonly closed: boolean; readonly value: string; readonly nextIdx: number } {
+  let i = openIdx + 1;
+  let depth = 1;
+  let out = "";
+  while (i < limit && depth > 0) {
+    const ch = src.charCodeAt(i);
+    if (ch === 92) {
+      // Backslash escape
+      i += 1;
+      if (i >= limit) break;
+      const esc = src[i] as string;
+      if (esc === "n") out += "\n";
+      else if (esc === "r") out += "\r";
+      else if (esc === "t") out += "\t";
+      else if (esc === "(" || esc === ")" || esc === "\\") out += esc;
+      else out += esc;
+      i += 1;
+      continue;
+    }
+    if (ch === 40) {
+      depth += 1;
+      out += "(";
+      i += 1;
+      continue;
+    }
+    if (ch === 41) {
+      depth -= 1;
+      if (depth > 0) out += ")";
+      i += 1;
+      continue;
+    }
+    out += src[i] as string;
+    i += 1;
+  }
+  if (depth !== 0) {
+    return { closed: false, value: "", nextIdx: limit };
+  }
+  return { closed: true, value: out, nextIdx: i };
+}
+
+function skipPdfWhitespace(src: string, idx: number, limit: number): number {
+  let i = idx;
+  while (i < limit) {
+    const code = src.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 0) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function extractTextFromBtBlock(src: string, start: number, end: number): string {
+  const pieces: string[] = [];
+  let i = start;
+  while (i < end) {
+    const ch = src.charCodeAt(i);
+    if (ch === 40) {
+      const lit = readPdfLiteralAt(src, i, end);
+      i = lit.nextIdx;
+      if (!lit.closed) break;
+      const opIdx = skipPdfWhitespace(src, i, end);
+      if (
+        opIdx + 1 < end &&
+        src[opIdx] === "T" &&
+        src[opIdx + 1] === "j" &&
+        (opIdx + 2 >= end || isPdfDelimiterOrSpace(src.charCodeAt(opIdx + 2)))
+      ) {
+        const trimmed = lit.value.trim();
+        if (trimmed !== "") pieces.push(trimmed);
+        i = opIdx + 2;
+      } else if (opIdx < end && (src[opIdx] === "'" || src[opIdx] === '"')) {
+        const trimmed = lit.value.trim();
+        if (trimmed !== "") pieces.push(trimmed);
+        i = opIdx + 1;
+      }
+      continue;
+    }
+    if (ch === 91) {
+      // [ ... ] TJ array scanned linearly in O(n)
+      const arrParts: string[] = [];
+      let j = i + 1;
+      let closedArr = false;
+      while (j < end) {
+        const c = src.charCodeAt(j);
+        if (c === 40) {
+          const lit = readPdfLiteralAt(src, j, end);
+          j = lit.nextIdx;
+          if (!lit.closed) break;
+          arrParts.push(lit.value);
+          continue;
+        }
+        if (c === 93) {
+          closedArr = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (!closedArr) {
+        break;
+      }
+      const opIdx = skipPdfWhitespace(src, j, end);
+      if (
+        opIdx + 1 < end &&
+        src[opIdx] === "T" &&
+        src[opIdx + 1] === "J" &&
+        (opIdx + 2 >= end || isPdfDelimiterOrSpace(src.charCodeAt(opIdx + 2)))
+      ) {
+        const joined = arrParts.join("").trim();
+        if (joined !== "") pieces.push(joined);
+        i = opIdx + 2;
+      } else {
+        i = j;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return pieces.join(" ").trim();
 }
 
 export function extractPagesFromPdfBuffer(
   rawBytes: Buffer,
 ): readonly { readonly pageNumber: number; readonly text: string }[] {
-  const latin = rawBytes.toString("latin1");
+  const bounded =
+    rawBytes.length > MAX_PDF_SCAN_BYTES ? rawBytes.subarray(0, MAX_PDF_SCAN_BYTES) : rawBytes;
+  const latin = bounded.toString("latin1");
   const pages: { pageNumber: number; text: string }[] = [];
 
   if (latin.includes("%PDF-")) {
-    const streamMatches = [...latin.matchAll(/BT([\s\S]*?)ET/g)];
-    if (streamMatches.length > 0) {
-      let pageNum = 1;
-      for (const sm of streamMatches) {
-        const block = sm[1] ?? "";
-        const pieces: string[] = [];
-        for (const lit of block.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g)) {
-          const val = decodePdfLiteralString(lit[1] ?? "").trim();
-          if (val !== "") pieces.push(val);
-        }
-        for (const arr of block.matchAll(/\[([\s\S]*?)\]\s*TJ/g)) {
-          const inner = arr[1] ?? "";
-          const joined = [...inner.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)]
-            .map((m) => decodePdfLiteralString(m[1] ?? ""))
-            .join("");
-          if (joined.trim() !== "") pieces.push(joined.trim());
-        }
-        const pageText = pieces.join(" ").trim();
-        if (pageText !== "") {
-          pages.push({ pageNumber: pageNum, text: pageText });
-          pageNum += 1;
-        }
+    let pos = 0;
+    let pageNum = 1;
+    let blocks = 0;
+    while (pos < latin.length && blocks < MAX_PDF_BT_BLOCKS) {
+      const btIdx = latin.indexOf("BT", pos);
+      if (btIdx === -1) break;
+      if (!isTokenBoundary(latin, btIdx, 2)) {
+        pos = btIdx + 2;
+        continue;
       }
-      if (pages.length > 0) return pages;
+      let etSearchPos = btIdx + 2;
+      let etIdx = -1;
+      while (etSearchPos < latin.length) {
+        const candidate = latin.indexOf("ET", etSearchPos);
+        if (candidate === -1) break;
+        if (isTokenBoundary(latin, candidate, 2)) {
+          etIdx = candidate;
+          break;
+        }
+        etSearchPos = candidate + 2;
+      }
+      if (etIdx === -1) break;
+      blocks += 1;
+      const pageText = extractTextFromBtBlock(latin, btIdx + 2, etIdx);
+      if (pageText !== "") {
+        pages.push({ pageNumber: pageNum, text: pageText });
+        pageNum += 1;
+      }
+      pos = etIdx + 2;
     }
+    return pages;
   }
 
   // Fallback for form-feed delimited text or raw UTF-8 text exports
-  const utf8 = rawBytes.toString("utf8").replace(/\r\n?/g, "\n").trim();
+  const utf8 = bounded.toString("utf8").replace(/\r\n?/g, "\n").trim();
   const ffPages = utf8
     .split("\f")
     .map((p) => p.trim())

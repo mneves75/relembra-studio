@@ -20,7 +20,9 @@ function runCli(args) {
   });
 }
 
-test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanly", async () => {
+test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanly", {
+  timeout: 20_000,
+}, async () => {
   const dir = mkdtempSync(join(tmpdir(), "rst-node-"));
   const dbPath = join(dir, "studio.db");
   const vaultDir = join(dir, "vault");

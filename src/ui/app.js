@@ -1,26 +1,46 @@
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
+let sessionEpoch = 0;
+let sessionAbortController = new AbortController();
+
+function bumpSessionEpoch() {
+  sessionEpoch += 1;
+  sessionAbortController.abort();
+  sessionAbortController = new AbortController();
+  return sessionEpoch;
+}
+
+function isSessionCurrent(epoch) {
+  return epoch === sessionEpoch && Boolean(getToken());
+}
+
 function getToken() {
   return sessionStorage.getItem(STORAGE_TOKEN_KEY) || "";
 }
 
 function setToken(tok) {
-  if (tok) sessionStorage.setItem(STORAGE_TOKEN_KEY, tok);
+  const normalized = typeof tok === "string" ? tok.trim() : "";
+  if (normalized) sessionStorage.setItem(STORAGE_TOKEN_KEY, normalized);
   else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+  bumpSessionEpoch();
 }
 
 // Allow local loopback launch via #token=<tok>, then strip fragment immediately from URL
 function consumeTokenFromHash() {
-  if (!window.location.hash.startsWith("#token=")) return false;
+  if (!window.location.hash.startsWith("#token=")) {
+    return { found: false, hasToken: Boolean(getToken()) };
+  }
   const rawToken = window.location.hash.slice("#token=".length);
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  let decoded = rawToken;
   try {
-    setToken(decodeURIComponent(rawToken));
+    decoded = decodeURIComponent(rawToken);
   } catch {
-    setToken(rawToken);
+    decoded = rawToken;
   }
-  return Boolean(getToken());
+  setToken(decoded);
+  return { found: true, hasToken: Boolean(getToken()) };
 }
 
 consumeTokenFromHash();
@@ -42,7 +62,11 @@ async function apiFetch(path, options = {}) {
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    signal: options.signal ?? sessionAbortController.signal,
+  });
   const text = await res.text();
   let parsed = null;
   try {
@@ -155,11 +179,13 @@ let pendingPurgeArtifactId = "";
 document.getElementById("purge-cancel-btn")?.addEventListener("click", () => purgeDialog?.close());
 
 async function openZoom(query) {
+  const epoch = sessionEpoch;
   try {
     const qs = query.spanId
       ? `spanId=${encodeURIComponent(query.spanId)}&requestTicket=1`
       : `artifactId=${encodeURIComponent(query.artifactId)}&requestTicket=1`;
     const zoom = await apiFetch(`/api/zoom?${qs}`);
+    if (!isSessionCurrent(epoch)) return;
     const nodes = [];
 
     const meta = document.createElement("p");
@@ -189,12 +215,16 @@ async function openZoom(query) {
           `Baixar anexo one-shot (${ticket.ticketId.slice(0, 12)}…)`,
           "btn-secondary",
           async () => {
+            const dlEpoch = sessionEpoch;
             try {
               const resp = await fetch(`/tickets/${encodeURIComponent(ticket.ticketId)}`, {
                 headers: { Authorization: `Bearer ${getToken()}` },
+                signal: sessionAbortController.signal,
               });
+              if (!isSessionCurrent(dlEpoch)) return;
               if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
               const blob = await resp.blob();
+              if (!isSessionCurrent(dlEpoch)) return;
               const cd = resp.headers.get("Content-Disposition") || "";
               const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
               const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
@@ -210,6 +240,7 @@ async function openZoom(query) {
               const msg = `Anexo baixado (${blob.size} bytes). Ticket invalidado após leitura.`;
               announceStatus(msg);
             } catch (err) {
+              if (!isSessionCurrent(dlEpoch)) return;
               announceStatus(`Erro ao baixar ticket: ${err.message}`);
             }
           },
@@ -221,16 +252,19 @@ async function openZoom(query) {
     zoomBody?.replaceChildren(...nodes);
     zoomDialog?.showModal();
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(`Falha ao abrir Zoom: ${err.message}`);
   }
 }
 
 async function openPurgePlan(artifactId) {
+  const epoch = sessionEpoch;
   try {
     const out = await apiFetch("/api/purge/plan", {
       method: "POST",
       body: JSON.stringify({ artifactId }),
     });
+    if (!isSessionCurrent(epoch)) return;
     const plan = out.plan;
     pendingPurgeArtifactId = artifactId;
     if (purgeSummary) {
@@ -246,6 +280,7 @@ async function openPurgePlan(artifactId) {
     }
     purgeDialog?.showModal();
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(`Falha ao planejar purga: ${err.message}`);
   }
 }
@@ -262,17 +297,20 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
     purgeTokenInput?.focus();
     return;
   }
+  const epoch = sessionEpoch;
   try {
     const out = await apiFetch("/api/purge/execute", {
       method: "POST",
       body: JSON.stringify({ artifactId: pendingPurgeArtifactId, confirmToken: tokenVal }),
     });
+    if (!isSessionCurrent(epoch)) return;
     purgeDialog?.close();
     announceStatus(
       `Purga concluída: estado=${out.receipt.stateReached}, checkpoint WAL=${JSON.stringify(out.receipt.walCheckpoint)}.`,
     );
     await refreshAll();
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
     if (errPurgeToken) {
       errPurgeToken.textContent = `Token inválido ou erro: ${err.message}`;
@@ -284,7 +322,9 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
 
 // ---------------------------------------------------------------- Renderers
 async function loadInbox() {
+  const epoch = sessionEpoch;
   const [jobsRes, artRes] = await Promise.all([apiFetch("/api/jobs"), apiFetch("/api/artifacts")]);
+  if (!isSessionCurrent(epoch)) return;
 
   const jRows = jobsRes.jobs.map((j) => {
     const tr = document.createElement("tr");
@@ -306,13 +346,16 @@ async function loadInbox() {
     acts.append(
       makeButton("Zoom", "btn-secondary", () => openZoom({ artifactId: a.id })),
       makeButton("Revalidar", "btn-secondary", async () => {
+        const btnEpoch = sessionEpoch;
         try {
           const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
             method: "POST",
           });
+          if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Frescor: ${ref.refresh.freshnessStatus}`);
           await refreshAll();
         } catch (err) {
+          if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Erro ao revalidar: ${err.message}`);
         }
       }),
@@ -359,6 +402,7 @@ function renderSearchHits(res) {
     acts.append(
       makeButton("Zoom", "btn-secondary", () => openZoom({ spanId: h.spanId })),
       makeButton("Propor fato", "btn-secondary", async () => {
+        const btnEpoch = sessionEpoch;
         try {
           await apiFetch("/api/facts", {
             method: "POST",
@@ -369,9 +413,11 @@ function renderSearchHits(res) {
               proposedText: h.text.slice(0, 240),
             }),
           });
+          if (!isSessionCurrent(btnEpoch)) return;
           announceStatus("Candidato a fato enviado para fila de promoção.");
           await loadFacts();
         } catch (err) {
+          if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Erro ao propor fato: ${err.message}`);
         }
       }),
@@ -415,7 +461,9 @@ function renderRelembraHits(memRes) {
 }
 
 async function loadDossiersAndMatrices() {
+  const epoch = sessionEpoch;
   const [dRes, mRes] = await Promise.all([apiFetch("/api/dossiers"), apiFetch("/api/matrices")]);
+  if (!isSessionCurrent(epoch)) return;
 
   const dNodes = dRes.dossiers.map((d) => {
     const card = document.createElement("div");
@@ -460,7 +508,9 @@ async function loadDossiersAndMatrices() {
 }
 
 async function loadFacts() {
+  const epoch = sessionEpoch;
   const res = await apiFetch("/api/facts");
+  if (!isSessionCurrent(epoch)) return;
   const nodes = res.facts.map((f) => {
     const card = document.createElement("div");
     card.className = "evidence-card";
@@ -475,24 +525,34 @@ async function loadFacts() {
     if (f.status === "proposed") {
       acts.append(
         makeButton("Aprovar para relembra", "btn-primary", async () => {
+          const btnEpoch = sessionEpoch;
           try {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/approve`, {
               method: "POST",
               body: JSON.stringify({}),
             });
+            if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato aprovado pelo proprietário e promovido ao relembra.");
             await loadFacts();
             await loadWake();
           } catch (err) {
+            if (!isSessionCurrent(btnEpoch)) return;
             announceStatus(`Promoção recusada: ${err.message}`);
           }
         }),
         makeButton("Rejeitar", "btn-secondary", async () => {
-          await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/reject`, {
-            method: "POST",
-            body: JSON.stringify({}),
-          });
-          await loadFacts();
+          const btnEpoch = sessionEpoch;
+          try {
+            await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/reject`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            if (!isSessionCurrent(btnEpoch)) return;
+            await loadFacts();
+          } catch (err) {
+            if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus(`Erro ao rejeitar fato: ${err.message}`);
+          }
         }),
       );
     }
@@ -509,30 +569,38 @@ async function loadFacts() {
 }
 
 async function loadWake() {
+  const epoch = sessionEpoch;
   try {
     const wake = await apiFetch("/api/relembra/wake");
+    if (!isSessionCurrent(epoch)) return;
     const box = document.getElementById("wake-output");
     if (box) box.textContent = wake.text || "(vazio)";
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     const box = document.getElementById("wake-output");
     if (box) box.textContent = `Erro: ${err.message}`;
   }
 }
 
 async function loadGovernance() {
+  const epoch = sessionEpoch;
   const [polRes, audRes] = await Promise.all([apiFetch("/api/policies"), apiFetch("/api/audit")]);
+  if (!isSessionCurrent(epoch)) return;
   const pRows = polRes.policies.map((p) => {
     const tr = document.createElement("tr");
     const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
     const btn = makeButton(`Alternar (${nextMode})`, "btn-secondary", async () => {
+      const btnEpoch = sessionEpoch;
       try {
         await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
           method: "PUT",
           body: JSON.stringify({ cleanRoomMode: nextMode }),
         });
+        if (!isSessionCurrent(btnEpoch)) return;
         announceStatus(`Política de ${p.scope} alterada para ${nextMode}.`);
         await loadGovernance();
       } catch (err) {
+        if (!isSessionCurrent(btnEpoch)) return;
         announceStatus(`Erro ao alterar política: ${err.message}`);
       }
     });
@@ -590,10 +658,12 @@ function renderEvalMetrics(report) {
 }
 
 async function loadEvalAndCemetery() {
+  const epoch = sessionEpoch;
   const [evRes, cemRes] = await Promise.all([
     apiFetch("/api/eval/runs"),
     apiFetch("/api/cemetery"),
   ]);
+  if (!isSessionCurrent(epoch)) return;
   const runs = evRes.runs || [];
   if (runs[0]?.metrics) renderEvalMetrics(runs[0].metrics);
 
@@ -651,6 +721,7 @@ function syncScopeOptions(me) {
 }
 
 async function refreshAll() {
+  const epoch = sessionEpoch;
   if (!getToken()) return;
   await Promise.all([
     loadInbox(),
@@ -660,13 +731,17 @@ async function refreshAll() {
     loadGovernance(),
     loadEvalAndCemetery(),
   ]);
+  if (!isSessionCurrent(epoch)) return;
 }
 
 async function connectSession() {
+  const epoch = sessionEpoch;
+  if (!getToken()) return;
   const [me, stats] = await Promise.all([
     apiFetch("/api/me"),
     apiFetch("/api/relembra/stats").catch(() => null),
   ]);
+  if (!isSessionCurrent(epoch)) return;
   syncScopeOptions(me);
   const memWord = stats?.liveMemories === 1 ? "memória" : "memórias";
   const scopeWord = stats?.scopesCount === 1 ? "escopo" : "escopos";
@@ -675,13 +750,15 @@ async function connectSession() {
     : "";
   announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}${memSummary}).`);
   await refreshAll();
-  void connectSse();
+  if (!isSessionCurrent(epoch)) return;
+  void connectSse(epoch);
 }
 
 // ---------------------------------------------------------------- SSE Stream via Fetch
 let sseController = null;
 
 function clearProtectedViews() {
+  bumpSessionEpoch();
   if (sseController) {
     sseController.abort();
     sseController = null;
@@ -707,22 +784,34 @@ function clearProtectedViews() {
   }
   syncScopeOptions({ readable: [] });
   document.getElementById("eval-summary")?.replaceChildren();
+  zoomBody?.replaceChildren();
+  pendingPurgeArtifactId = "";
+  if (purgeSummary) purgeSummary.textContent = "";
+  if (purgeTokenInput) {
+    purgeTokenInput.value = "";
+    purgeTokenInput.removeAttribute("aria-invalid");
+  }
+  if (errPurgeToken) {
+    errPurgeToken.textContent = "";
+    errPurgeToken.hidden = true;
+  }
   const wakeBox = document.getElementById("wake-output");
   if (wakeBox) wakeBox.textContent = "Conecte um Bearer token para visualizar memórias.";
   zoomDialog?.close();
   purgeDialog?.close();
 }
 
-async function connectSse() {
+async function connectSse(expectedEpoch = sessionEpoch) {
   if (sseController) sseController.abort();
   const token = getToken();
-  if (!token) return;
+  if (!token || expectedEpoch !== sessionEpoch) return;
   sseController = new AbortController();
   try {
     const res = await fetch("/api/events", {
       headers: { Authorization: `Bearer ${token}` },
       signal: sseController.signal,
     });
+    if (!isSessionCurrent(expectedEpoch)) return;
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
     if (sseIndicator) {
       sseIndicator.textContent = "Conectado (SSE)";
@@ -733,12 +822,13 @@ async function connectSse() {
     let buf = "";
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || !isSessionCurrent(expectedEpoch)) break;
       buf += decoder.decode(value, { stream: true });
       if (buf.includes("\n\n")) {
         const frames = buf.split("\n\n");
         buf = frames.pop() || "";
         for (const frame of frames) {
+          if (!isSessionCurrent(expectedEpoch)) break;
           if (frame.includes("event: upsert") || frame.includes("event: purge")) {
             void refreshAll();
           }
@@ -746,7 +836,7 @@ async function connectSse() {
       }
     }
   } catch {
-    if (sseIndicator) {
+    if (sseIndicator && (!getToken() || expectedEpoch === sessionEpoch)) {
       sseIndicator.textContent = "Desconectado";
       sseIndicator.setAttribute("data-state", "offline");
     }
@@ -824,6 +914,7 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     return;
   }
 
+  const epoch = sessionEpoch;
   try {
     const out = await apiFetch("/api/ingest", {
       method: "POST",
@@ -836,6 +927,7 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
         whySaved,
       }),
     });
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(
       out.artifact
         ? `Artefato salvo: ${out.artifact.canonicalKey}`
@@ -846,6 +938,7 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     document.getElementById("ingest-scope").value = scope;
     await refreshAll();
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`);
   }
 });
@@ -860,6 +953,7 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
   }
   setFieldError("search-query", "err-search-query", null);
   const scopeVal = document.getElementById("search-scope")?.value || "";
+  const epoch = sessionEpoch;
   try {
     const [res, memRes] = await Promise.all([
       apiFetch("/api/search", {
@@ -879,6 +973,7 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
         }),
       }),
     ]);
+    if (!isSessionCurrent(epoch)) return;
     renderSearchHits(res);
     renderRelembraHits(memRes);
     const hubMsg = res.abstained
@@ -887,6 +982,7 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
     const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
     announceStatus(`${hubMsg} · ${memCount} memórias Layer 3 no relembra.`);
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(`Erro na pesquisa: ${err.message}`);
   }
 });
@@ -900,9 +996,11 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
     announceStatus("Sessão desconectada.");
     return;
   }
+  const epoch = sessionEpoch;
   try {
     await connectSession();
   } catch (err) {
+    if (epoch !== sessionEpoch) return;
     setToken("");
     clearProtectedViews();
     announceStatus(`Falha de autenticação: ${err.message}`);
@@ -916,31 +1014,44 @@ document
 document.getElementById("btn-reload-facts")?.addEventListener("click", () => void loadFacts());
 document.getElementById("btn-reload-wake")?.addEventListener("click", () => void loadWake());
 document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
+  const epoch = sessionEpoch;
   announceStatus("Executando suíte de 40 perguntas × 13 categorias...");
   try {
     const out = await apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
+    if (!isSessionCurrent(epoch)) return;
     renderEvalMetrics(out.report);
     await loadEvalAndCemetery();
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(
       `Avaliação concluída: Hub ${(out.report.bm25Accuracy * 100).toFixed(1)}% vs grep ${(out.report.grepAccuracy * 100).toFixed(1)}% (p=${out.report.mcnemarPValue}).`,
     );
   } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
     announceStatus(`Falha ao executar avaliação: ${err.message}`);
   }
 });
 
 window.addEventListener("hashchange", () => {
-  if (consumeTokenFromHash()) {
-    void connectSession().catch((err) => {
-      setToken("");
-      clearProtectedViews();
-      announceStatus(`Token inválido ou expirado: ${err.message}`);
-    });
+  const hashState = consumeTokenFromHash();
+  if (!hashState.found) return;
+  if (!hashState.hasToken) {
+    clearProtectedViews();
+    announceStatus("Sessão desconectada.");
+    return;
   }
+  const epoch = sessionEpoch;
+  void connectSession().catch((err) => {
+    if (epoch !== sessionEpoch) return;
+    setToken("");
+    clearProtectedViews();
+    announceStatus(`Token inválido ou expirado: ${err.message}`);
+  });
 });
 
 if (getToken()) {
+  const epoch = sessionEpoch;
   void connectSession().catch((err) => {
+    if (epoch !== sessionEpoch) return;
     setToken("");
     clearProtectedViews();
     announceStatus(`Token inválido ou expirado: ${err.message}`);

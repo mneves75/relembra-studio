@@ -126,6 +126,58 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
     if (hasStudioSchema.cnt === 0) {
       const schemaSql = readFileSync(resolveSchemaPath(), "utf8");
       db.exec(schemaSql);
+    } else {
+      // Idempotent upgrade: ensure v_clean_room_items never promotes item.clean_room_tier = 'unknown'.
+      const viewRow = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v_clean_room_items'",
+        )
+        .get() as { sql: string | null } | undefined;
+      if (
+        viewRow?.sql?.includes("i.clean_room_tier <> 'unknown'") ||
+        !viewRow?.sql?.includes("= 'standard'")
+      ) {
+        db.exec(`
+          DROP VIEW IF EXISTS v_clean_room_items;
+          CREATE VIEW v_clean_room_items AS
+          SELECT
+            i.*,
+            a.modality AS artifact_modality,
+            a.canonical_key AS artifact_canonical_key,
+            a.freshness_status AS artifact_freshness_status,
+            COALESCE(i.license_spdx, a.license_spdx) AS artifact_license_spdx,
+            COALESCE(i.clean_room_tier, 'unknown') AS artifact_clean_room_tier
+          FROM item i
+          LEFT JOIN artifact a ON a.id = i.artifact_id
+          LEFT JOIN scope_policy sp ON sp.scope = i.scope
+          WHERE i.deleted_at IS NULL
+            AND i.branch_status = 'canonical'
+            AND (a.id IS NULL OR a.deleted_at IS NULL)
+            AND NOT (
+              COALESCE(sp.clean_room_mode, 'standard') = 'standard'
+              AND a.id IS NOT NULL
+              AND a.modality IN ('github_repo', 'local_doc')
+              AND COALESCE(i.clean_room_tier, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
+            )
+            AND NOT (
+              COALESCE(sp.clean_room_mode, 'standard') = 'strict_mit'
+              AND (
+                (
+                  a.id IS NOT NULL
+                  AND a.modality IN ('github_repo', 'local_doc')
+                  AND (
+                    COALESCE(i.clean_room_tier, 'unknown') IN ('unlicensed', 'proprietary', 'unknown')
+                    OR (
+                      COALESCE(i.clean_room_tier, 'unknown') NOT IN ('permissive', 'owner_authored')
+                      AND i.kind <> 'github_release'
+                    )
+                  )
+                )
+                OR (i.kind IN ('github_ast_map', 'github_doc') AND a.id IS NULL)
+              )
+            );
+        `);
+      }
     }
 
     const defaultAccountId = "acc_studio_default";

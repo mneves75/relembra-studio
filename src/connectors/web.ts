@@ -1,6 +1,7 @@
 import { chunkStructuredMarkdown, sha256Hex } from "../db/chunker.js";
 import type { UnresolvedLinkInput } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
+import { LicenseFirewallError } from "../security/policy.js";
 import { resolveAndPinFetch } from "../security/ssrf.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -167,6 +168,11 @@ export async function extractWebArticle(input: {
   readonly runtime?: ConnectorRuntimeOptions | undefined;
 }): Promise<ConnectorExtractResult> {
   const canon = canonicalizeRef(input.rawUrl);
+  if (canon.modality === "github_repo") {
+    throw new LicenseFirewallError(
+      `GitHub repository URL ${canon.canonicalKey} must use github_repo connector for clean-room SPDX checks`,
+    );
+  }
   const targetUrl = canon.canonicalUrl ?? input.rawUrl;
   const parsed = new URL(targetUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -185,6 +191,18 @@ export async function extractWebArticle(input: {
     customFetcher: input.runtime?.customFetcher,
     headers: reqHeaders,
   });
+
+  let finalCanonModality: string | undefined;
+  try {
+    finalCanonModality = canonicalizeRef(res.finalUrl).modality;
+  } catch {
+    finalCanonModality = undefined;
+  }
+  if (finalCanonModality === "github_repo") {
+    throw new LicenseFirewallError(
+      `redirect target ${res.finalUrl} resolves to a GitHub repository and cannot use web connector`,
+    );
+  }
 
   if (res.status === 304) {
     return {

@@ -3,7 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { sep } from "node:path";
 import { ScopeDeniedError } from "relembra";
 import type { StudioHub } from "../db/hub.js";
-import { canonicalizeRef } from "../security/canonicalize.js";
+import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import { LicenseFirewallError, strictestCleanRoomMode } from "../security/policy.js";
 import type { Artifact, IngestJob, JobState, Modality, StudioPrincipal } from "../types.js";
 import { checkArtifactFreshness, extractGitHubRepo } from "./github.js";
@@ -50,16 +50,25 @@ function assertAllowedImportPath(
 }
 
 function inferModality(req: IngestRequest): Modality {
+  if (req.url && !req.url.startsWith("file://") && !req.url.startsWith("/")) {
+    try {
+      const canon = canonicalizeRef(req.url);
+      if (canon.modality === "github_repo") {
+        // Never allow explicit web_article/link/etc. overrides to bypass SPDX firewall on GitHub repos.
+        return "github_repo";
+      }
+      if (!req.modality) return canon.modality;
+    } catch {
+      if (!req.modality) return canonicalizeRef(req.url).modality;
+    }
+  }
   if (req.modality) return req.modality;
   if (req.text && !req.url && !req.filePath) return "agent_note";
   if (req.filePath) {
     return req.filePath.toLowerCase().endsWith(".pdf") ? "pdf_paper" : "local_doc";
   }
   if (req.rawBytesBase64) return "pdf_paper";
-  if (req.url) {
-    if (req.url.startsWith("file://") || req.url.startsWith("/")) return "github_repo";
-    return canonicalizeRef(req.url).modality;
-  }
+  if (req.url && (req.url.startsWith("file://") || req.url.startsWith("/"))) return "github_repo";
   return "agent_note";
 }
 
@@ -211,7 +220,11 @@ export class IngestJobRunner {
     const taskId = `tsk_${randomUUID()}`;
     const now = Date.now();
     const submittedUrlForRow =
-      req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch ? null : (req.url ?? null);
+      req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch
+        ? null
+        : req.url
+          ? redactUrlSecrets(req.url)
+          : null;
 
     this.hub.db
       .prepare(

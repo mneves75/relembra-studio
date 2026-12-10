@@ -1062,8 +1062,7 @@ export class StudioHub {
       filterSql += " AND a.freshness_status = 'fresh'";
     }
 
-    const tierExpr =
-      "CASE WHEN i.clean_room_tier <> 'unknown' THEN i.clean_room_tier ELSE COALESCE(a.clean_room_tier, 'unknown') END";
+    const tierExpr = "COALESCE(i.clean_room_tier, 'unknown')";
     const cleanRoomSql =
       effectiveMode === "unrestricted"
         ? "1=1"
@@ -1457,7 +1456,7 @@ export class StudioHub {
 
     const spanRows = this.db
       .prepare(
-        `SELECT s.*, i.kind AS item_kind, i.revision, i.trust, i.clean_room_tier AS item_clean_room_tier
+        `SELECT s.*, i.kind AS item_kind, i.revision, i.trust, i.license_spdx AS item_license_spdx, i.clean_room_tier AS item_clean_room_tier
          FROM span s
          JOIN item i ON i.id = s.item_id
          WHERE i.artifact_id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
@@ -1469,8 +1468,8 @@ export class StudioHub {
     const attachmentIds = new Set<string>();
     for (const r of spanRows) {
       const kind = r["item_kind"] as ItemKind;
-      const itemTier = (r["item_clean_room_tier"] as CleanRoomTier | undefined) ?? "unknown";
-      const effectiveTier = itemTier !== "unknown" ? itemTier : artifact.cleanRoomTier;
+      const effectiveTier =
+        (r["item_clean_room_tier"] as CleanRoomTier | null | undefined) ?? "unknown";
       if (!isCleanRoomVisible(effectiveMode, effectiveTier, kind, isRepoLike)) continue;
       const attId = (r["keyframe_attachment_id"] as string | null) ?? null;
       if (attId) attachmentIds.add(attId);
@@ -1486,8 +1485,8 @@ export class StudioHub {
         canonicalKey: artifact.canonicalKey,
         repoFullName: artifact.repoFullName,
         repoCommitSha: artifact.repoCommitSha,
-        licenseSpdx: artifact.licenseSpdx,
-        cleanRoomTier: artifact.cleanRoomTier,
+        licenseSpdx: (r["item_license_spdx"] as string | null) ?? artifact.licenseSpdx,
+        cleanRoomTier: effectiveTier,
         freshnessStatus: artifact.freshnessStatus,
         trust: r["trust"] as Trust,
         revision: r["revision"] as number,
@@ -2057,6 +2056,13 @@ export class StudioHub {
     const spanId = fact["source_span_id"] as string | null;
     if (!itemId) throw new RangeError("fact must cite an immutable source item");
 
+    const sourceAliveQuery = `SELECT i.id FROM item i
+       LEFT JOIN artifact a ON a.id = i.artifact_id
+       WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)`;
+    if (!this.db.prepare(sourceAliveQuery).get(itemId)) {
+      throw new MemoryNotFoundError();
+    }
+
     const noted = await this.relembra.note(principal, {
       scope: fScope,
       text: textToPromote,
@@ -2070,7 +2076,12 @@ export class StudioHub {
 
     const bridgeId = `brg_${randomUUID()}`;
     const now = this.clock.now();
+    let sourceStillAlive = true;
     this.runImmediate(() => {
+      if (!this.db.prepare(sourceAliveQuery).get(itemId)) {
+        sourceStillAlive = false;
+        return;
+      }
       this.db.prepare("UPDATE fact SET status = 'accepted' WHERE id = ?").run(input.factId);
       this.db
         .prepare(
@@ -2090,6 +2101,14 @@ export class StudioHub {
           now,
         );
     });
+    if (!sourceStillAlive) {
+      try {
+        await this.relembra.redact(principal, { memoryId: noted.id });
+      } catch {
+        // best-effort rollback when source item was purged mid-flight
+      }
+      throw new MemoryNotFoundError();
+    }
 
     return { memoryId: noted.id, bridgeId, scope: fScope };
   }
@@ -2215,66 +2234,21 @@ export class StudioHub {
     };
   }
 
-  async executePurge(
-    principal: StudioPrincipal,
-    artifactId: string,
-    confirmToken: string,
-  ): Promise<PurgeReceipt> {
-    const art = this.readArtifactById(artifactId);
-    if (!art) throw new MemoryNotFoundError();
-    this.requireOwnedScope(principal, art.scope);
+  private collectArtifactPurgeDeps(artifactId: string): {
+    readonly envelopeIds: string[];
+    readonly bridgedMemoryIds: string[];
+    readonly affectedDossierIds: string[];
+    readonly affectedMatrixIds: string[];
+  } {
+    const artRow = this.db
+      .prepare("SELECT snapshot_envelope_id FROM artifact WHERE id = ?")
+      .get(artifactId) as { snapshot_envelope_id: string | null } | undefined;
+    const envelopeIds: string[] = [];
+    if (artRow?.snapshot_envelope_id) envelopeIds.push(artRow.snapshot_envelope_id);
 
-    const now = this.clock.now();
-    const candidateHash = Buffer.from(
-      this.hashPurgeNonce(confirmToken, principal.id, artifactId),
-      "hex",
-    );
-    const pendingPlans = this.db
-      .prepare(
-        "SELECT id, proof_json FROM deletion_ledger WHERE scope = ? AND status = 'pending' AND reason = 'owner_purge_plan' ORDER BY requested_at DESC LIMIT 50",
-      )
-      .all(art.scope) as { id: string; proof_json: string | null }[];
-
-    let matchedPlanId: string | undefined;
-    for (const p of pendingPlans) {
-      if (!p.proof_json) continue;
-      try {
-        const meta = JSON.parse(p.proof_json) as {
-          nonceHash?: string;
-          principalId?: string;
-          artifactId?: string;
-          expiresAt?: number;
-        };
-        if (
-          meta.principalId === principal.id &&
-          meta.artifactId === artifactId &&
-          typeof meta.expiresAt === "number" &&
-          meta.expiresAt > now &&
-          typeof meta.nonceHash === "string"
-        ) {
-          const expectedBuf = Buffer.from(meta.nonceHash, "hex");
-          if (
-            expectedBuf.length === candidateHash.length &&
-            timingSafeEqual(expectedBuf, candidateHash)
-          ) {
-            matchedPlanId = p.id;
-            break;
-          }
-        }
-      } catch {
-        // ignore invalid proof JSON
-      }
-    }
-    if (!matchedPlanId) {
-      throw new ScopeDeniedError("own");
-    }
-
-    // Collect dependencies BEFORE deleting anything in SQLite.
     const itemRows = this.db
       .prepare("SELECT id, envelope_id FROM item WHERE artifact_id = ?")
       .all(artifactId) as { id: string; envelope_id: string | null }[];
-    const envelopeIds: string[] = [];
-    if (art.snapshotEnvelopeId) envelopeIds.push(art.snapshotEnvelopeId);
     const itemIds = itemRows.map((r) => {
       if (r.envelope_id) envelopeIds.push(r.envelope_id);
       return r.id;
@@ -2309,6 +2283,7 @@ export class StudioHub {
         .all(...itemIds) as { id: string }[];
       affectedDossierIds = dRows.map((r) => r.id);
     }
+
     const matrixRows = this.db
       .prepare(
         `SELECT DISTINCT cm.id FROM comparison_matrix cm
@@ -2317,81 +2292,191 @@ export class StudioHub {
       )
       .all(artifactId) as { id: string }[];
     const affectedMatrixIds = matrixRows.map((r) => r.id);
-    const uniqueEnvs = [...new Set(envelopeIds)];
 
-    // Redact bridged Layer 3 relembra memories cleanly first!
-    const memResults: { readonly memoryId: string; readonly ok: boolean }[] = [];
-    for (const memId of bridgedMemoryIds) {
-      try {
-        await this.relembra.redact(principal, { memoryId: memId });
-        memResults.push({ memoryId: memId, ok: true });
-      } catch {
-        memResults.push({ memoryId: memId, ok: false });
-      }
-    }
+    return {
+      envelopeIds: [...new Set(envelopeIds)],
+      bridgedMemoryIds,
+      affectedDossierIds,
+      affectedMatrixIds,
+    };
+  }
 
+  async executePurge(
+    principal: StudioPrincipal,
+    artifactId: string,
+    confirmToken: string,
+  ): Promise<PurgeReceipt> {
+    const art = this.readArtifactById(artifactId);
+    if (!art) throw new MemoryNotFoundError();
+    this.requireOwnedScope(principal, art.scope);
+
+    const now = this.clock.now();
+    const candidateHash = Buffer.from(
+      this.hashPurgeNonce(confirmToken, principal.id, artifactId),
+      "hex",
+    );
     const ledgerId = `del_${randomUUID()}`;
-    this.runImmediate(() => {
-      // Consume one-use purge plan nonce cleanly
+
+    // Phase 1 (holding SQLite IMMEDIATE lock): consume confirm plan once, soft-hide artifact/items so
+    // concurrent writes cannot re-attach revisions or promote facts, and take initial dependency snapshot.
+    const initialDeps = this.runImmediate(() => {
+      const pendingPlans = this.db
+        .prepare(
+          "SELECT id, proof_json FROM deletion_ledger WHERE scope = ? AND status = 'pending' AND reason = 'owner_purge_plan' ORDER BY requested_at DESC LIMIT 50",
+        )
+        .all(art.scope) as { id: string; proof_json: string | null }[];
+
+      let matchedPlanId: string | undefined;
+      for (const p of pendingPlans) {
+        if (!p.proof_json) continue;
+        try {
+          const meta = JSON.parse(p.proof_json) as {
+            nonceHash?: string;
+            principalId?: string;
+            artifactId?: string;
+            expiresAt?: number;
+          };
+          if (
+            meta.principalId === principal.id &&
+            meta.artifactId === artifactId &&
+            typeof meta.expiresAt === "number" &&
+            meta.expiresAt > now &&
+            typeof meta.nonceHash === "string"
+          ) {
+            const expectedBuf = Buffer.from(meta.nonceHash, "hex");
+            if (
+              expectedBuf.length === candidateHash.length &&
+              timingSafeEqual(expectedBuf, candidateHash)
+            ) {
+              matchedPlanId = p.id;
+              break;
+            }
+          }
+        } catch {
+          // ignore invalid proof JSON
+        }
+      }
+      if (!matchedPlanId) {
+        throw new ScopeDeniedError("own");
+      }
+
+      const claimed = this.db
+        .prepare(
+          "UPDATE deletion_ledger SET status = 'running' WHERE id = ? AND status = 'pending'",
+        )
+        .run(matchedPlanId);
+      if (claimed.changes !== 1) {
+        throw new ScopeDeniedError("own");
+      }
+
+      const deps = this.collectArtifactPurgeDeps(artifactId);
+
+      // Step 1: hidden (soft delete) prevents new revisions/fact promotions onto this artifactId.
       this.db
-        .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
-        .run(now, matchedPlanId);
+        .prepare("UPDATE artifact SET deleted_at = COALESCE(deleted_at, ?) WHERE id = ?")
+        .run(now, artifactId);
+      this.db
+        .prepare("UPDATE item SET deleted_at = COALESCE(deleted_at, ?) WHERE artifact_id = ?")
+        .run(now, artifactId);
 
       this.db
         .prepare(
           "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status) VALUES (?, ?, ?, 'owner_purge', 'running')",
         )
         .run(ledgerId, art.scope, now);
-
-      // Scrub readable body text on derived dossiers/matrices before artifact cascade deletes links
-      for (const did of affectedDossierIds) {
-        this.db
-          .prepare(
-            "UPDATE dossier SET status = 'stale', stale_reason = 'source_purged', body_markdown = '[Conteúdo removido após purga verificável do artefato-fonte]', updated_at = ? WHERE id = ?",
-          )
-          .run(now, did);
-        this.db
-          .prepare(
-            "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'dossier', ?, 'purged', 'rebuild', ?)",
-          )
-          .run(`dt_${randomUUID()}`, ledgerId, did, now);
-      }
-
-      for (const mid of affectedMatrixIds) {
-        this.db
-          .prepare(
-            "UPDATE comparison_cell SET value_text = '[purged]', verdict_status = CASE WHEN verdict_status = 'missing' THEN 'missing' ELSE 'stale' END, updated_at = ? WHERE matrix_id = ? AND artifact_id = ?",
-          )
-          .run(now, mid, artifactId);
-      }
-
-      for (const mr of memResults) {
-        this.db
-          .prepare(
-            "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'relembra_memory', ?, ?, 'relembra_redact', ?)",
-          )
-          .run(`dt_${randomUUID()}`, ledgerId, mr.memoryId, mr.ok ? "purged" : "failed", now);
-      }
-
-      // Step 1: hidden (soft delete)
-      this.db.prepare("UPDATE artifact SET deleted_at = ? WHERE id = ?").run(now, artifactId);
-      this.db.prepare("UPDATE item SET deleted_at = ? WHERE artifact_id = ?").run(now, artifactId);
       this.db
         .prepare(
           "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'artifact', ?, 'hidden', 'search', ?)",
         )
         .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
 
-      // Step 2: unindexed (hard delete cascades items/spans/FTS5/trigram & records derived_purge_trail)
-      this.db.prepare("DELETE FROM artifact WHERE id = ?").run(artifactId);
-      this.db
-        .prepare(
-          "INSERT OR REPLACE INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'artifact', ?, 'unindexed', 'scan', ?)",
-        )
-        .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
-
-      this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
+      return { matchedPlanId, deps };
     });
+
+    // Phase 2: redact bridged Layer 3 memories outside the DB write lock, then re-verify under
+    // runImmediate until no newly bridged memories remain before committing hard delete.
+    const memResults = new Map<string, boolean>();
+    let pendingMems = [...initialDeps.deps.bridgedMemoryIds];
+    let uniqueEnvs: string[] = [];
+
+    for (let pass = 0; pass < 4; pass++) {
+      for (const memId of pendingMems) {
+        if (memResults.has(memId)) continue;
+        try {
+          await this.relembra.redact(principal, { memoryId: memId });
+          memResults.set(memId, true);
+        } catch {
+          memResults.set(memId, false);
+        }
+      }
+
+      const commitAttempt = this.runImmediate(() => {
+        const finalDeps = this.collectArtifactPurgeDeps(artifactId);
+        const newlyDiscovered = finalDeps.bridgedMemoryIds.filter((id) => !memResults.has(id));
+        if (newlyDiscovered.length > 0 && pass < 3) {
+          return { committed: false as const, newlyDiscovered, uniqueEnvs: [] as string[] };
+        }
+        for (const unredactedId of newlyDiscovered) {
+          memResults.set(unredactedId, false);
+        }
+
+        // Mark one-use purge plan complete
+        this.db
+          .prepare("UPDATE deletion_ledger SET status = 'done', completed_at = ? WHERE id = ?")
+          .run(now, initialDeps.matchedPlanId);
+
+        // Scrub readable body text on derived dossiers/matrices before artifact cascade deletes links
+        for (const did of finalDeps.affectedDossierIds) {
+          this.db
+            .prepare(
+              "UPDATE dossier SET status = 'stale', stale_reason = 'source_purged', body_markdown = '[Conteúdo removido após purga verificável do artefato-fonte]', updated_at = ? WHERE id = ?",
+            )
+            .run(now, did);
+          this.db
+            .prepare(
+              "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'dossier', ?, 'purged', 'rebuild', ?)",
+            )
+            .run(`dt_${randomUUID()}`, ledgerId, did, now);
+        }
+
+        for (const mid of finalDeps.affectedMatrixIds) {
+          this.db
+            .prepare(
+              "UPDATE comparison_cell SET value_text = '[purged]', verdict_status = CASE WHEN verdict_status = 'missing' THEN 'missing' ELSE 'stale' END, updated_at = ? WHERE matrix_id = ? AND artifact_id = ?",
+            )
+            .run(now, mid, artifactId);
+        }
+
+        for (const [memoryId, ok] of memResults.entries()) {
+          this.db
+            .prepare(
+              "INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'relembra_memory', ?, ?, 'relembra_redact', ?)",
+            )
+            .run(`dt_${randomUUID()}`, ledgerId, memoryId, ok ? "purged" : "failed", now);
+        }
+
+        // Step 2: unindexed (hard delete cascades items/spans/FTS5/trigram & records derived_purge_trail)
+        this.db.prepare("DELETE FROM artifact WHERE id = ?").run(artifactId);
+        this.db
+          .prepare(
+            "INSERT OR REPLACE INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, updated_at) VALUES (?, ?, 'artifact', ?, 'unindexed', 'scan', ?)",
+          )
+          .run(`dt_${randomUUID()}`, ledgerId, artifactId, now);
+
+        this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
+        return {
+          committed: true as const,
+          newlyDiscovered: [] as string[],
+          uniqueEnvs: finalDeps.envelopeIds,
+        };
+      });
+
+      if (commitAttempt.committed) {
+        uniqueEnvs = commitAttempt.uniqueEnvs;
+        break;
+      }
+      pendingMems = commitAttempt.newlyDiscovered;
+    }
 
     // Step 3: shred vault files ONLY AFTER SQLite commit succeeds (HIGH 7 guarantee)!
     let envFailed = 0;
@@ -2411,7 +2496,7 @@ export class StudioHub {
         .run(`dt_${randomUUID()}`, ledgerId, envId, ok ? "envelope_shredded" : "failed", now);
     }
 
-    const memFailed = memResults.filter((m) => !m.ok).length;
+    const memFailed = [...memResults.values()].filter((ok) => !ok).length;
     const redactedCount = (
       this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
     ).redacted;

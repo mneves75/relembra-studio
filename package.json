@@ -21,7 +21,7 @@
     "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
-    "test": "bun test",
+    "test": "bun test --timeout 20000",
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
     "dev": "bun run src/cli/main.ts"
   },

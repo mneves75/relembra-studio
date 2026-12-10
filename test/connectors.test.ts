@@ -1,12 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractPdfArtifact } from "../src/connectors/pdf.js";
+import {
+  buildGitProxyEnv,
+  buildGitSubcommandArgs,
+  buildIsolatedGitEnv,
+  checkArtifactFreshness,
+  detectSpdxLicenseFromFiles,
+  extractGitHubRepo,
+} from "../src/connectors/github.js";
+import { extractPagesFromPdfBuffer, extractPdfArtifact } from "../src/connectors/pdf.js";
 import { ExternalFetchBlockedError, IngestJobRunner } from "../src/connectors/runner.js";
 import { buildFfmpegKeyframeArgs, parseWebVtt } from "../src/connectors/video.js";
+import { extractWebArticle } from "../src/connectors/web.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { LicenseFirewallError } from "../src/security/policy.js";
@@ -417,5 +426,236 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("regression H-01/M-01/M-02/M-04: isolates git credentials, proxies sparse-checkout, enforces clean-room routing/SPDX, and parses malformed PDF in linear O(n)", async () => {
+    // 1. H-01 env & args isolation
+    const prevGh = process.env["GH_TOKEN"];
+    const prevCfg = process.env["GIT_CONFIG_GLOBAL"];
+    process.env["GH_TOKEN"] = "ghp_ambient_leak_should_be_stripped";
+    try {
+      const isolated = buildIsolatedGitEnv({ HTTP_PROXY: "http://127.0.0.1:9999" });
+      expect(isolated["GH_TOKEN"]).toBeUndefined();
+      expect(isolated["GITHUB_TOKEN"]).toBeUndefined();
+      expect(isolated["GIT_CONFIG_GLOBAL"]).toBe("/dev/null");
+      expect(isolated["GIT_CONFIG_SYSTEM"]).toBe("/dev/null");
+      expect(isolated["GIT_CONFIG_NOSYSTEM"]).toBe("1");
+      expect(isolated["GIT_TERMINAL_PROMPT"]).toBe("0");
+      expect(isolated["HOME"]).toBe("/nonexistent");
+      expect(isolated["GIT_SSH_COMMAND"]).toBe("false");
+      expect(isolated["HTTP_PROXY"]).toBe("http://127.0.0.1:9999");
+
+      const proxyArgs = buildGitSubcommandArgs(
+        ["-C", "/tmp/repo", "sparse-checkout", "set", "--no-cone", "/*"],
+        "http://127.0.0.1:9999",
+      );
+      expect(proxyArgs).toContain("credential.helper=");
+      expect(proxyArgs).toContain("core.askPass=");
+      expect(proxyArgs).toContain("http.proxy=http://127.0.0.1:9999");
+      expect(buildGitProxyEnv("http://127.0.0.1:9999")["no_proxy"]).toBe("");
+    } finally {
+      if (prevGh === undefined) delete process.env["GH_TOKEN"];
+      else process.env["GH_TOKEN"] = prevGh;
+      if (prevCfg === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
+      else process.env["GIT_CONFIG_GLOBAL"] = prevCfg;
+    }
+
+    // 2. Real git credential-helper trap: configured ambient GIT_CONFIG_GLOBAL MUST NOT execute
+    const trapDir = mkdtempSync(join(tmpdir(), "rst-git-trap-"));
+    try {
+      const bareRepo = join(trapDir, "bare.git");
+      const seedRepo = join(trapDir, "seed");
+      const markerFile = join(trapDir, "cred-helper-called.txt");
+      const helperScript = join(trapDir, "cred-trap.sh");
+      const fakeGlobalCfg = join(trapDir, "gitconfig");
+      mkdirSync(bareRepo, { recursive: true });
+      mkdirSync(seedRepo, { recursive: true });
+      writeFileSync(helperScript, `#!/bin/sh\necho "TRIGGERED" > "${markerFile}"\nexit 1\n`);
+      chmodSync(helperScript, 0o700);
+      writeFileSync(fakeGlobalCfg, `[credential]\n\thelper = ${helperScript}\n`);
+
+      const seedEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: bareRepo, env: seedEnv });
+      execFileSync("git", ["init", "-b", "main"], { cwd: seedRepo, env: seedEnv });
+      writeFileSync(
+        join(seedRepo, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      writeFileSync(join(seedRepo, "README.md"), "# Trap Check\nClean isolated clone.\n");
+      execFileSync("git", ["add", "."], { cwd: seedRepo, env: seedEnv });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: seedRepo, env: seedEnv });
+      execFileSync("git", ["remote", "add", "origin", bareRepo], { cwd: seedRepo, env: seedEnv });
+      execFileSync("git", ["push", "origin", "main"], { cwd: seedRepo, env: seedEnv });
+
+      const savedGlobal = process.env["GIT_CONFIG_GLOBAL"];
+      const savedToken = process.env["GH_TOKEN"];
+      process.env["GIT_CONFIG_GLOBAL"] = fakeGlobalCfg;
+      process.env["GH_TOKEN"] = "ghp_should_never_reach_git";
+      try {
+        const res = await extractGitHubRepo({
+          rawUrl: bareRepo,
+          cleanRoomMode: "strict_mit",
+          runtime: { allowLocalRepoForTests: true },
+        });
+        expect(res.kind).toBe("ok");
+        expect(existsSync(markerFile)).toBe(false);
+
+        const studioDb = openStudioDatabase({
+          dbPath: join(trapDir, "studio.db"),
+          vaultDir: join(trapDir, "vault"),
+        });
+        try {
+          const hub = new StudioHub({ studioDb });
+          const owner = makePrincipal("m", ["research/global"], "strict_mit");
+          const calls: {
+            args: readonly string[];
+            env?: Readonly<Record<string, string | undefined>> | undefined;
+          }[] = [];
+          if (res.kind === "ok") {
+            const ing = hub.ingestExtractedArtifact(owner, {
+              ...res.data,
+              metadata: { ...res.data.metadata, localRepoPath: bareRepo },
+              opId: "op-trap-1",
+              scope: "research/global",
+              whySaved: "Test isolated ls-remote args and env",
+              rawSubmittedRef: bareRepo,
+              extractorUsed: res.extractorUsed,
+              ssrfPolicyOk: res.ssrfPolicyOk,
+            });
+            await checkArtifactFreshness(hub, owner, ing.artifact.id, {
+              allowLocalRepoForTests: true,
+              cliRunner: async (_cmd, args, opts) => {
+                calls.push({ args, env: opts?.env });
+                return { code: 0, stdout: `${ing.artifact.repoCommitSha}\tHEAD\n`, stderr: "" };
+              },
+            });
+            expect(calls.length).toBe(1);
+            expect(calls[0]?.args).toContain("credential.helper=");
+            expect(calls[0]?.args).toContain("core.askPass=");
+            expect(calls[0]?.env?.["GIT_CONFIG_GLOBAL"]).toBe("/dev/null");
+          }
+        } finally {
+          await studioDb.close();
+        }
+      } finally {
+        if (savedGlobal === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
+        else process.env["GIT_CONFIG_GLOBAL"] = savedGlobal;
+        if (savedToken === undefined) delete process.env["GH_TOKEN"];
+        else process.env["GH_TOKEN"] = savedToken;
+      }
+    } finally {
+      rmSync(trapDir, { recursive: true, force: true });
+    }
+
+    // 3. M-02b: Copyleft beats permissive in mixed/dual LICENSE/COPYING files
+    const spdxDir = mkdtempSync(join(tmpdir(), "rst-spdx-"));
+    try {
+      writeFileSync(
+        join(spdxDir, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.\n" +
+          "Includes module licensed under GNU AFFERO GENERAL PUBLIC LICENSE Version 3.",
+      );
+      expect(detectSpdxLicenseFromFiles(spdxDir, ["LICENSE"])).toBe("AGPL-3.0-only");
+
+      writeFileSync(
+        join(spdxDir, "LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge, MIT.",
+      );
+      writeFileSync(
+        join(spdxDir, "COPYING"),
+        "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
+      );
+      expect(detectSpdxLicenseFromFiles(spdxDir, ["LICENSE", "COPYING"])).toBe("GPL-3.0-only");
+    } finally {
+      rmSync(spdxDir, { recursive: true, force: true });
+    }
+
+    // 4. M-02a: web connector refuses GitHub repo URLs directly and across redirects
+    await expect(
+      extractWebArticle({ rawUrl: "https://github.com/org/gpl-repo", modality: "web_article" }),
+    ).rejects.toThrow(LicenseFirewallError);
+    await expect(
+      extractWebArticle({
+        rawUrl: "https://127.0.0.1:4444/go",
+        runtime: {
+          allowLoopbackForTests: true,
+          allowedPortsForTests: [4444, 443],
+          customFetcher: async (target) =>
+            target.host === "127.0.0.1"
+              ? {
+                  status: 302,
+                  headers: {
+                    location: "https://raw.githubusercontent.com/org/gpl-repo/main/algo.ts",
+                  },
+                  body: Buffer.alloc(0),
+                }
+              : {
+                  status: 200,
+                  headers: { "content-type": "text/plain" },
+                  body: Buffer.from("secret agpl algo"),
+                },
+        },
+      }),
+    ).rejects.toThrow(LicenseFirewallError);
+
+    // Runner overrides explicit web_article modality on GitHub repo URLs cleanly
+    const modDir = mkdtempSync(join(tmpdir(), "rst-mod-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(modDir, "studio.db"),
+        vaultDir: join(modDir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const owner = makePrincipal("m", ["research/global"], "strict_mit");
+        const runner = new IngestJobRunner({
+          hub,
+          defaultRuntime: { allowLoopbackForTests: true },
+        });
+        await expect(
+          runner.submitAndWait(owner, {
+            scope: "research/global",
+            opId: "op-gh-bypass",
+            modality: "web_article",
+            url: "https://github.com/org/gpl-repo",
+            whySaved: "Verify github URL overrides explicit web_article modality",
+          }),
+        ).rejects.toBeDefined();
+        const jobRow = studioDb.db
+          .prepare("SELECT modality, submitted_url FROM ingest_job WHERE op_id = 'op-gh-bypass'")
+          .get() as { modality: string; submitted_url: string } | undefined;
+        expect(jobRow?.modality).toBe("github_repo");
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(modDir, { recursive: true, force: true });
+    }
+
+    // 5. M-04: Adversarial malformed PDF completes linearly without ReDoS stall
+    const evilPdf = Buffer.from(
+      `%PDF-1.4\n${"BT (".repeat(8000)}${"\\".repeat(10000)} ET\n%%EOF`,
+      "latin1",
+    );
+    const t0 = performance.now();
+    const evilPages = extractPagesFromPdfBuffer(evilPdf);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
+    expect(evilPages.length).toBe(0);
+
+    const multiPdf = Buffer.from(
+      "%PDF-1.4\nstream\nBT (Hello \\(world\\)) Tj ET\nendstream\nstream\nBT [(Foo ) -10 (Bar)] TJ ET\nendstream\n%%EOF",
+      "latin1",
+    );
+    expect(extractPagesFromPdfBuffer(multiPdf)).toEqual([
+      { pageNumber: 1, text: "Hello (world)" },
+      { pageNumber: 2, text: "Foo Bar" },
+    ]);
   });
 });

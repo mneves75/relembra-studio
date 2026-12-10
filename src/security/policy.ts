@@ -49,7 +49,7 @@ const UNLICENSED_TOKENS = new Set([
   "ALL RIGHTS RESERVED",
 ]);
 
-const TIER_RANK: Readonly<Record<CleanRoomTier, number>> = {
+export const CLEAN_ROOM_TIER_RANK: Readonly<Record<CleanRoomTier, number>> = {
   owner_authored: 0,
   permissive: 0,
   weak_copyleft: 1,
@@ -175,7 +175,7 @@ export function resolveSpdxAndTier(
   }
 
   const derived = minRankForSpdx(spdx);
-  if (declaredTier !== undefined && TIER_RANK[declaredTier] < derived.rank) {
+  if (declaredTier !== undefined && CLEAN_ROOM_TIER_RANK[declaredTier] < derived.rank) {
     throw new LicenseFirewallError(`SPDX "${spdx}" cannot claim tier "${declaredTier}"`);
   }
   return {
@@ -214,6 +214,12 @@ export function hashBearerToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
+export function formatTokenHint(token: string): string {
+  const trimmed = token.trim();
+  if (trimmed.length <= 12) return "***";
+  return `${trimmed.slice(0, 8)}...`;
+}
+
 export class TokenPolicyStore {
   private readonly entries = new Map<
     string,
@@ -221,7 +227,11 @@ export class TokenPolicyStore {
   >();
 
   register(token: string, principal: StudioPrincipal): void {
-    const hashHex = hashBearerToken(token);
+    const normalized = token.trim();
+    if (normalized === "") {
+      throw new Error("Bearer token must be non-empty");
+    }
+    const hashHex = hashBearerToken(normalized);
     this.entries.set(hashHex, {
       hashBuf: Buffer.from(hashHex, "hex"),
       principal,

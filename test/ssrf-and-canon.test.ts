@@ -148,7 +148,11 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
 
     const ghA = canonicalizeRef("https://github.com/Mneves75/Relembra/blob/main/README.md");
     const ghB = canonicalizeRef("https://github.com/mneves75/relembra.git");
+    const ghRaw = canonicalizeRef(
+      "https://raw.githubusercontent.com/Mneves75/Relembra/main/src/index.ts",
+    );
     expect(ghA).toEqual(ghB);
+    expect(ghRaw).toEqual(ghA);
     expect(ghA.canonicalKey).toBe("gh:mneves75/relembra");
     expect(canonicalizeRef("https://github.com/features/copilot").modality).toBe("web_article");
     expect(

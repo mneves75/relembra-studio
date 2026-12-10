@@ -13,6 +13,7 @@ import {
 import type { StudioHub, SubItemInput } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import {
+  CLEAN_ROOM_TIER_RANK,
   isCleanRoomVisible,
   LicenseFirewallError,
   resolveSpdxAndTier,
@@ -36,13 +37,101 @@ const LOCKFILE_NAMES = new Set([
 ]);
 const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", "target", ".next"]);
 
+export const ISOLATED_GIT_CONFIG_ARGS = [
+  "-c",
+  "credential.helper=",
+  "-c",
+  "core.askPass=",
+  "-c",
+  "http.extraHeader=",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "advice.detachedHead=false",
+] as const;
+
+const STRIPPED_GIT_ENV_KEYS = new Set([
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "SSH_AUTH_SOCK",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "SSH_ASKPASS",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "NETRC",
+]);
+
+export function buildIsolatedGitEnv(
+  extraEnv?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (STRIPPED_GIT_ENV_KEYS.has(k) || /^GIT_CONFIG_(?:KEY|VALUE)_/i.test(k)) {
+      continue;
+    }
+    sanitized[k] = v;
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) continue;
+      if (STRIPPED_GIT_ENV_KEYS.has(k) || /^GIT_CONFIG_(?:KEY|VALUE)_/i.test(k)) {
+        continue;
+      }
+      sanitized[k] = v;
+    }
+  }
+  return {
+    ...sanitized,
+    HOME: "/nonexistent",
+    XDG_CONFIG_HOME: "/nonexistent",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GCM_INTERACTIVE: "never",
+    GIT_ASKPASS: "",
+    SSH_ASKPASS: "",
+    GIT_SSH_COMMAND: "false",
+  };
+}
+
+export function buildGitProxyEnv(proxyUrl: string): Record<string, string> {
+  return {
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+    ALL_PROXY: proxyUrl,
+    http_proxy: proxyUrl,
+    https_proxy: proxyUrl,
+    all_proxy: proxyUrl,
+    NO_PROXY: "",
+    no_proxy: "",
+  };
+}
+
+export function buildGitSubcommandArgs(
+  subcommandArgs: readonly string[],
+  proxyUrl?: string,
+): string[] {
+  return [
+    ...ISOLATED_GIT_CONFIG_ARGS,
+    ...(proxyUrl ? ["-c", `http.proxy=${proxyUrl}`] : []),
+    ...subcommandArgs,
+  ];
+}
+
 const defaultGitRunner: CliRunner = async (cmd, args, options) => {
   try {
     const out = await execFileAsync(cmd, [...args], {
       cwd: options?.cwd,
       timeout: options?.timeoutMs ?? 60_000,
       maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, ...(options?.env ?? {}), GIT_TERMINAL_PROMPT: "0" },
+      env: buildIsolatedGitEnv(options?.env),
     });
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (err) {
@@ -154,23 +243,33 @@ export function extractSymbolsFromSource(relPath: string, content: string): Repo
   return symbols;
 }
 
-function detectSpdxLicenseFromFiles(repoDir: string, relFiles: readonly string[]): string | null {
-  const licensePath = relFiles.find((f) => /^(?:license|copying)(?:\.(?:md|txt))?$/i.test(f));
-  if (!licensePath) return null;
+const LICENSE_FILENAME_RE =
+  /^(?:license|copying)(?:[-_.](?:mit|apache|bsd|isc|gplv?[23]?|agplv?3?|lgpl|mpl|unlicense|0bsd))?(?:\.(?:md|txt))?$/i;
 
-  const txt = readFileSync(join(repoDir, licensePath), "utf8");
+function detectSpdxFromText(txt: string): string | null {
   const upper = txt.toUpperCase();
+  // Fail closed: inspect strong/weak copyleft and proprietary terms BEFORE permissive notices.
+  if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
+  if (
+    upper.includes("GNU GENERAL PUBLIC LICENSE") &&
+    (upper.includes("VERSION 3") || upper.includes("GPLV3") || upper.includes("GPL-3"))
+  ) {
+    return "GPL-3.0-only";
+  }
+  if (
+    upper.includes("GNU GENERAL PUBLIC LICENSE") &&
+    (upper.includes("VERSION 2") || upper.includes("GPLV2") || upper.includes("GPL-2"))
+  ) {
+    return "GPL-2.0-only";
+  }
+  if (upper.includes("GNU GENERAL PUBLIC LICENSE")) return "GPL-3.0-only";
+  if (upper.includes("GNU LESSER GENERAL PUBLIC LICENSE")) return "LGPL-3.0-or-later";
+  if (upper.includes("MOZILLA PUBLIC LICENSE") && upper.includes("VERSION 2.0")) return "MPL-2.0";
+
   if (upper.includes("PERMISSION IS HEREBY GRANTED, FREE OF CHARGE") && upper.includes("MIT")) {
     return "MIT";
   }
   if (upper.includes("APACHE LICENSE") && upper.includes("VERSION 2.0")) return "Apache-2.0";
-  if (upper.includes("AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0-only";
-  if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 3")) {
-    return "GPL-3.0-only";
-  }
-  if (upper.includes("GNU GENERAL PUBLIC LICENSE") && upper.includes("VERSION 2")) {
-    return "GPL-2.0-only";
-  }
   if (
     upper.includes("BSD 3-CLAUSE") ||
     upper.includes("REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS")
@@ -179,6 +278,32 @@ function detectSpdxLicenseFromFiles(repoDir: string, relFiles: readonly string[]
   }
   if (upper.includes("ISC LICENSE")) return "ISC";
   return null;
+}
+
+export function detectSpdxLicenseFromFiles(
+  repoDir: string,
+  relFiles: readonly string[],
+): string | null {
+  const licenseFiles = relFiles
+    .filter((f) => LICENSE_FILENAME_RE.test(f))
+    .sort((a, b) => a.localeCompare(b));
+  if (licenseFiles.length === 0) return null;
+
+  let strictestSpdx: string | null = null;
+  let strictestRank = -1;
+  for (const licensePath of licenseFiles) {
+    const spdx = detectSpdxFromText(readFileSync(join(repoDir, licensePath), "utf8"));
+    if (spdx === null) {
+      return null;
+    }
+    const tier = resolveSpdxAndTier(spdx).cleanRoomTier;
+    const rank = CLEAN_ROOM_TIER_RANK[tier];
+    if (rank > strictestRank) {
+      strictestRank = rank;
+      strictestSpdx = spdx;
+    }
+  }
+  return strictestSpdx;
 }
 
 export async function extractGitHubRepo(input: {
@@ -255,68 +380,58 @@ export async function extractGitHubRepo(input: {
           allowedPorts: input.runtime?.allowedPortsForTests,
         })
       : null;
-  const proxyEnv = proxy
-    ? {
-        HTTP_PROXY: proxy.url,
-        HTTPS_PROXY: proxy.url,
-        ALL_PROXY: proxy.url,
-        http_proxy: proxy.url,
-        https_proxy: proxy.url,
-        all_proxy: proxy.url,
-        NO_PROXY: "",
-      }
-    : undefined;
+  const proxyEnv = proxy ? buildGitProxyEnv(proxy.url) : undefined;
+  const gitEnv = buildIsolatedGitEnv(proxyEnv);
   try {
     const cloneRes = await cli(
       "git",
-      [
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "advice.detachedHead=false",
-        ...(proxy ? ["-c", `http.proxy=${proxy.url}`] : []),
-        "clone",
-        "--depth",
-        "1",
-        "--filter=blob:none",
-        "--sparse",
-        "--",
-        cloneTarget,
-        cloneDir,
-      ],
-      { timeoutMs: 60_000, env: proxyEnv },
+      buildGitSubcommandArgs(
+        ["clone", "--depth", "1", "--filter=blob:none", "--sparse", "--", cloneTarget, cloneDir],
+        proxy?.url,
+      ),
+      { timeoutMs: 60_000, env: gitEnv },
     );
     if (cloneRes.code !== 0) {
       throw new Error(`git sparse clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
     }
 
     // Configure non-cone sparse checkout ignoring lockfiles & heavy assets where possible,
-    // and materialize default tree cleanly.
-    await cli(
+    // and keep the SSRF-pinning HTTP proxy + isolated env active in case partial clone fetches omitted blobs.
+    const sparseRes = await cli(
       "git",
-      [
-        "-C",
-        cloneDir,
-        "sparse-checkout",
-        "set",
-        "--no-cone",
-        "/*",
-        "!node_modules/",
-        "!*.lock",
-        "!package-lock.json",
-        "!bun.lockb",
-      ],
-      {
-        timeoutMs: 30_000,
-      },
+      buildGitSubcommandArgs(
+        [
+          "-C",
+          cloneDir,
+          "sparse-checkout",
+          "set",
+          "--no-cone",
+          "/*",
+          "!node_modules/",
+          "!*.lock",
+          "!package-lock.json",
+          "!bun.lockb",
+        ],
+        proxy?.url,
+      ),
+      { timeoutMs: 30_000, env: gitEnv },
     );
+    if (sparseRes.code !== 0) {
+      throw new Error(`git sparse-checkout failed: ${sparseRes.stderr || sparseRes.stdout}`);
+    }
 
-    const headRes = await cli("git", ["-C", cloneDir, "rev-parse", "HEAD"], { timeoutMs: 10_000 });
+    const headRes = await cli(
+      "git",
+      buildGitSubcommandArgs(["-C", cloneDir, "rev-parse", "HEAD"]),
+      { timeoutMs: 10_000, env: gitEnv },
+    );
     const commitSha = headRes.stdout.trim() || "0000000";
 
-    const branchRes = await cli("git", ["-C", cloneDir, "rev-parse", "--abbrev-ref", "HEAD"], {
-      timeoutMs: 10_000,
-    });
+    const branchRes = await cli(
+      "git",
+      buildGitSubcommandArgs(["-C", cloneDir, "rev-parse", "--abbrev-ref", "HEAD"]),
+      { timeoutMs: 10_000, env: gitEnv },
+    );
     const defaultBranch =
       branchRes.stdout.trim() && branchRes.stdout.trim() !== "HEAD"
         ? branchRes.stdout.trim()
@@ -383,15 +498,15 @@ export async function extractGitHubRepo(input: {
     // Layer 3: github_release (ONLY genuine annotated git tags — NEVER synthesize fake releases!)
     const tagRes = await cli(
       "git",
-      [
+      buildGitSubcommandArgs([
         "-C",
         cloneDir,
         "for-each-ref",
         "refs/tags",
         "--sort=-creatordate",
         "--format=%(refname:short)\t%(objecttype)\t%(contents:subject)",
-      ],
-      { timeoutMs: 10_000 },
+      ]),
+      { timeoutMs: 10_000, env: gitEnv },
     );
     const realReleases = tagRes.stdout
       .split("\n")
@@ -520,21 +635,13 @@ export async function checkArtifactFreshness(
             allowedPorts: runtime?.allowedPortsForTests,
           })
         : null;
-    const res = proxy
-      ? await cli(
-          "git",
-          ["-c", `http.proxy=${proxy.url}`, "ls-remote", "--", lsRemoteUrl, "HEAD"],
-          {
-            timeoutMs: 20_000,
-            env: {
-              HTTP_PROXY: proxy.url,
-              HTTPS_PROXY: proxy.url,
-              ALL_PROXY: proxy.url,
-              NO_PROXY: "",
-            },
-          },
-        ).finally(() => proxy.close())
-      : await cli("git", ["ls-remote", "--", lsRemoteUrl, "HEAD"], { timeoutMs: 20_000 });
+    const lsProxyEnv = proxy ? buildGitProxyEnv(proxy.url) : undefined;
+    const lsGitEnv = buildIsolatedGitEnv(lsProxyEnv);
+    const res = await cli(
+      "git",
+      buildGitSubcommandArgs(["ls-remote", "--", lsRemoteUrl, "HEAD"], proxy?.url),
+      { timeoutMs: 20_000, env: lsGitEnv },
+    ).finally(() => (proxy ? proxy.close() : Promise.resolve()));
     if (res.code !== 0) {
       db.prepare(
         "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",
