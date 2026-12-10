@@ -7,18 +7,25 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_SUPPORTED_VERSIONS,
   MemoryNotFoundError,
+  OpConflictError,
   ScopeDeniedError,
 } from "relembra";
-import { ExternalFetchBlockedError, IngestJobRunner } from "../connectors/runner.js";
+import {
+  ExternalFetchBlockedError,
+  IngestJobRunner,
+  IngestRateLimitError,
+} from "../connectors/runner.js";
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import { redactUrlsInText } from "../security/canonicalize.js";
 import {
   LicenseFirewallError,
   type TokenPolicyStore,
   validateHostAndOrigin,
 } from "../security/policy.js";
+import { scanAndRedactSecrets } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { SseBroker } from "./sse.js";
 
@@ -719,16 +726,22 @@ export async function startStudioHttpServer(
         err instanceof LicenseFirewallError ||
         err instanceof ExternalFetchBlockedError
           ? 403
-          : err instanceof MemoryNotFoundError
-            ? 404
-            : err instanceof RangeError || err instanceof TypeError
-              ? 400
-              : typeof (err as { statusCode?: unknown }).statusCode === "number"
-                ? (err as { statusCode: number }).statusCode
-                : 500;
+          : err instanceof IngestRateLimitError
+            ? 429
+            : err instanceof OpConflictError
+              ? 409
+              : err instanceof MemoryNotFoundError
+                ? 404
+                : err instanceof RangeError || err instanceof TypeError
+                  ? 400
+                  : typeof (err as { statusCode?: unknown }).statusCode === "number"
+                    ? (err as { statusCode: number }).statusCode
+                    : 500;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const safeMessage = scanAndRedactSecrets(redactUrlsInText(rawMessage)).redactedText;
       sendJson(res, status, {
         error: err instanceof Error ? err.name : "server_error",
-        message: err instanceof Error ? err.message : String(err),
+        message: safeMessage,
       });
     }
   });

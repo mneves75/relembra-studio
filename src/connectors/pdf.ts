@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import { chunkPdfPages, sha256Hex } from "../db/chunker.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
+import { buildMinimalSubprocessEnv } from "../security/policy.js";
 import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -14,6 +15,7 @@ const defaultCliRunner: CliRunner = async (cmd, args, options) => {
       cwd: options?.cwd,
       timeout: options?.timeoutMs ?? 60_000,
       maxBuffer: 16 * 1024 * 1024,
+      env: buildMinimalSubprocessEnv(options?.env),
     });
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (err) {

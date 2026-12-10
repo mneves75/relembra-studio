@@ -1,6 +1,6 @@
 import { chunkStructuredMarkdown, sha256Hex } from "../db/chunker.js";
 import type { UnresolvedLinkInput } from "../db/hub.js";
-import { canonicalizeRef } from "../security/canonicalize.js";
+import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
 import { LicenseFirewallError } from "../security/policy.js";
 import { resolveAndPinFetch } from "../security/ssrf.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
@@ -200,7 +200,7 @@ export async function extractWebArticle(input: {
   }
   if (finalCanonModality === "github_repo") {
     throw new LicenseFirewallError(
-      `redirect target ${res.finalUrl} resolves to a GitHub repository and cannot use web connector`,
+      `redirect target ${redactUrlForError(res.finalUrl)} resolves to a GitHub repository and cannot use web connector`,
     );
   }
 
@@ -228,7 +228,7 @@ export async function extractWebArticle(input: {
   }
 
   if (res.status >= 400) {
-    throw new Error(`HTTP ${res.status} fetching ${targetUrl}`);
+    throw new Error(`HTTP ${res.status} fetching ${redactUrlForError(targetUrl)}`);
   }
 
   const contentType = (res.headers["content-type"] ?? "").toLowerCase();

@@ -220,6 +220,57 @@ export function formatTokenHint(token: string): string {
   return `${trimmed.slice(0, 8)}...`;
 }
 
+const SAFE_SUBPROCESS_ENV_KEYS = [
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TERM",
+  "SYSTEMROOT",
+] as const;
+
+const SAFE_PROXY_ENV_KEYS = new Set([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+]);
+
+/**
+ * Constructs a minimal allowlist environment for child connectors (`git`, `yt-dlp`, `pdftotext`,
+ * `mlx_whisper`) so host credentials, Studio tokens, TLS overrides, and linker vars never leak.
+ */
+export function buildMinimalSubprocessEnv(
+  extraEnv?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_SUBPROCESS_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  if (!env["PATH"]) {
+    env["PATH"] = "/usr/local/bin:/usr/bin:/bin";
+  }
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (val !== undefined && SAFE_PROXY_ENV_KEYS.has(key)) {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
+}
+
 export class TokenPolicyStore {
   private readonly entries = new Map<
     string,

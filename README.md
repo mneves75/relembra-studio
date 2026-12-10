@@ -46,6 +46,7 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 - **Anti-SSRF e DNS Rebinding:** `resolveAndPinFetch` e o proxy local `startSsrfPinningProxy` (usado por `git` e `yt-dlp`) bloqueiam loopback, RFC1918, Tailscale CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), IPv4-mapped/translated, NAT64 e redirecionamentos não-públicos.
 - **CVE-2025-66414 & Auth:** `validateHostAndOrigin` exige `Host`/`Origin` com porta exata em `127.0.0.1`/`localhost`; `GET /auth/launch` aceita apenas código CSPRNG de uso único (TTL 60 s) e redireciona com `Referrer-Policy: no-referrer`; tokens de agente são bloqueados para aprovação no `relembra`, `eval` e purga.
 - **CaMeL & SPDX:** saídas MCP aplicam escape XML unificado (`escapeCaMeLValue`) em conteúdo estruturado e texto plano; `PERMISSIVE_SPDX_ALLOWLIST` falha fechado em `"unknown"` e grava `clean_room_tier` imutável por revisão de `item`.
+- **Modelo completo de segurança, privacidade e resposta a incidentes:** consulte [SECURITY.md](./SECURITY.md) (inventário de dependências/binários locais, retenção/backup cifrado em disco, rotação de tokens CSPRNG e contato de divulgação).
 - **Backup e restauração do `relembra.db`:**
 
 ```sh

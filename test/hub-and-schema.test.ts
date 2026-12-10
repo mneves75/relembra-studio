@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MemoryNotFoundError, OpConflictError } from "relembra";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
@@ -661,6 +662,112 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         const wakeAfter = await h2.relembra.wake(owner, {});
         expect(wakeAfter.memoryIds).not.toContain(mem1.memoryId);
         expect(wakeAfter.memoryIds).not.toContain(orphanMem.id);
+
+        // 3. M-03 ingest fence + durable pending_fact_promotion recovery when rollback redact fails
+        const fenceArt = h2.ingestExtractedArtifact(owner, {
+          opId: "op-fence-target",
+          scope: "research/global",
+          modality: "agent_note",
+          canonicalKey: "note:fence-target",
+          rawSubmittedRef: "note:fence-target",
+          whySaved: "Test purge ingest fence and durable promotion rollback recovery",
+          title: "Fence Target",
+          items: [{ itemKind: "agent_note", text: "Fence target content FENCE_UNIQUE", spans: [] }],
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: true,
+        });
+        const fenceZoom = h2.zoomArtifactOrSpan(owner, { artifactId: fenceArt.artifact.id });
+        const fenceSpan = fenceZoom.spans[0];
+        if (!fenceSpan) throw new Error("expected fence span");
+        const fenceMem1 = await h2.approveFactToRelembra(owner, {
+          factId: h2.proposeFactCandidate(owner, {
+            scope: "research/global",
+            itemId: fenceSpan.itemId,
+            spanId: fenceSpan.spanId,
+            proposedText: "Fence memory one.",
+          }).id,
+        });
+        const fenceFact2 = h2.proposeFactCandidate(owner, {
+          scope: "research/global",
+          itemId: fenceSpan.itemId,
+          spanId: fenceSpan.spanId,
+          proposedText: "Fence concurrent promotion should preserve orphan on failed redact.",
+        });
+
+        let sawIngestConflict: unknown = null;
+        let sawPromFail: unknown = null;
+        let transientFailure = true;
+        const baseNote = h2.relembra.note.bind(h2.relembra);
+        const baseRedact = h2.relembra.redact.bind(h2.relembra);
+        let didMidPurgeChecks = false;
+
+        (h2.relembra as { redact: typeof baseRedact }).redact = async (p, args) => {
+          if (args.memoryId !== fenceMem1.memoryId && transientFailure) {
+            transientFailure = false;
+            throw new Error("simulated transient redact failure");
+          }
+          const out = await baseRedact(p, args);
+          if (!didMidPurgeChecks && args.memoryId === fenceMem1.memoryId) {
+            didMidPurgeChecks = true;
+            // (a) Concurrent ingest on the purging canonicalKey throws OpConflictError
+            try {
+              h2.ingestExtractedArtifact(owner, {
+                opId: "op-fence-collide",
+                scope: "research/global",
+                modality: "agent_note",
+                canonicalKey: "note:fence-target",
+                rawSubmittedRef: "note:fence-target",
+                whySaved: "Colliding capture during active purge",
+                title: "Collide",
+                items: [{ itemKind: "agent_note", text: "Collide", spans: [] }],
+                extractorUsed: "inline_note",
+                ssrfPolicyOk: true,
+              });
+            } catch (err) {
+              sawIngestConflict = err;
+            }
+          }
+          return out;
+        };
+
+        // Start a concurrent approveFactToRelembra whose note resolves AFTER Phase 1 soft-hide
+        let releasePromNote!: () => void;
+        const promGate = new Promise<void>((r) => {
+          releasePromNote = r;
+        });
+        (h2.relembra as { note: typeof baseNote }).note = async (p, args) => {
+          await promGate;
+          return baseNote(p, args);
+        };
+        const promPromise = h2
+          .approveFactToRelembra(owner, { factId: fenceFact2.id })
+          .catch((err) => {
+            sawPromFail = err;
+          });
+        // Flush microtask so approveFactToRelembra enters pending_fact_promotion 'running' before purge begins
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const fencePlan = h2.planPurge(owner, fenceArt.artifact.id);
+        const fenceReceipt = await h2.executePurge(
+          owner,
+          fenceArt.artifact.id,
+          fencePlan.confirmToken,
+        );
+        expect(sawIngestConflict).toBeInstanceOf(OpConflictError);
+        // Active 'running' promotion must keep receipt at partial rather than falsely claiming full wal_purged
+        expect(fenceReceipt.stateReached).toBe("partial");
+
+        // Now release relembra.note -> approveFactToRelembra sees source gone, tries redact (fails once), records durable 'failed' row
+        releasePromNote();
+        await promPromise;
+        expect(sawPromFail).toBeInstanceOf(MemoryNotFoundError);
+
+        // Reconcile pending promotions redacts the preserved orphan memory cleanly!
+        const rec = await h2.reconcilePendingPromotions(owner);
+        expect(rec.attempted).toBe(1);
+        expect(rec.redacted).toBe(1);
+        expect(rec.failed).toBe(0);
       } finally {
         await upgradedDb.close();
       }
