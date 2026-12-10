@@ -15,6 +15,7 @@ import {
 } from "./manifest.js";
 
 export const MAX_PENDING_REQUESTS = 64;
+export const MAX_MCP_LINE_BYTES = 4 * 1024 * 1024;
 export const JSONRPC_OVERLOADED = -31000;
 
 interface JsonRpcRequest {
@@ -22,6 +23,10 @@ interface JsonRpcRequest {
   readonly id?: string | number | null | undefined;
   readonly method?: string | undefined;
   readonly params?: Readonly<Record<string, unknown>> | undefined;
+}
+
+function isValidRpcId(v: unknown): v is string | number | null {
+  return v === null || typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
 }
 
 export interface JsonRpcResponse {
@@ -97,6 +102,16 @@ export class StudioMcpDispatcher {
     rawLine: string,
     principal: StudioPrincipal,
   ): Promise<JsonRpcResponse | null> {
+    if (Buffer.byteLength(rawLine, "utf8") > MAX_MCP_LINE_BYTES) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `Invalid Request: frame exceeds ${MAX_MCP_LINE_BYTES} byte limit`,
+        },
+      };
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawLine);
@@ -107,17 +122,49 @@ export class StudioMcpDispatcher {
         error: { code: -32700, message: "Parse error" },
       };
     }
-    return this.dispatch(parsed as JsonRpcRequest, principal);
+    return this.dispatch(parsed, principal);
   }
 
-  async dispatch(req: JsonRpcRequest, principal: StudioPrincipal): Promise<JsonRpcResponse | null> {
-    const id = req.id ?? null;
-    const isNotification = req.id === undefined;
+  async dispatch(rawReq: unknown, principal: StudioPrincipal): Promise<JsonRpcResponse | null> {
+    if (rawReq === null || typeof rawReq !== "object" || Array.isArray(rawReq)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    }
+    const reqRec = rawReq as Record<string, unknown>;
+    const hasIdField = Object.hasOwn(reqRec, "id") && reqRec["id"] !== undefined;
+    if (hasIdField && !isValidRpcId(reqRec["id"])) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    }
+    const id = hasIdField ? (reqRec["id"] as string | number | null) : null;
+    const isNotification = !hasIdField;
 
-    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+    if (
+      reqRec["jsonrpc"] !== "2.0" ||
+      typeof reqRec["method"] !== "string" ||
+      reqRec["method"].trim() === ""
+    ) {
       if (isNotification) return null;
       return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } };
     }
+
+    const rawParams = reqRec["params"];
+    if (
+      rawParams !== undefined &&
+      (rawParams === null || typeof rawParams !== "object" || Array.isArray(rawParams))
+    ) {
+      if (isNotification) return null;
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: params must be an object" },
+      };
+    }
+
+    const req: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id: isNotification ? undefined : id,
+      method: reqRec["method"] as string,
+      params: (rawParams as Readonly<Record<string, unknown>> | undefined) ?? {},
+    };
 
     if (req.method === "notifications/initialized") {
       return null;
@@ -137,7 +184,7 @@ export class StudioMcpDispatcher {
 
     this.pendingRequests += 1;
     try {
-      const result = await this.handleMethod(req.method, req.params ?? {}, principal);
+      const result = await this.handleMethod(req.method as string, req.params ?? {}, principal);
       if (isNotification) return null;
       return { jsonrpc: "2.0", id, result };
     } catch (err) {

@@ -217,6 +217,11 @@ export function buildSpanCitation(row: {
   return `[${row.modality} · ${row.sectionPath ?? row.canonicalKey}]`;
 }
 
+const DENIAL_EVENT_TYPES = new Set(["auth_denied", "host_origin_denied", "launch_code_denied"]);
+const DENIAL_WINDOW_MS = 60_000;
+const MAX_DENIAL_PER_WINDOW = 10;
+const MAX_DENIAL_ROWS = 500;
+
 export class StudioHub {
   readonly db: StudioDatabase["db"];
   readonly relembra: Relembra<StudioPrincipal>;
@@ -225,6 +230,8 @@ export class StudioHub {
   private readonly embedder: Embedder | undefined;
   private readonly defaultEgress: EgressFilter;
   private readonly inProcessPromotions = new Set<string>();
+  private readonly inProcessPurges = new Set<string>();
+  private readonly denialWindow = new Map<string, { windowStart: number; count: number }>();
 
   constructor(options: StudioHubOptions) {
     this.studioDb = options.studioDb;
@@ -389,6 +396,20 @@ export class StudioHub {
     readonly outcome: string;
     readonly detail?: string | null | undefined;
   }): void {
+    const now = this.clock.now();
+    const isDenial = DENIAL_EVENT_TYPES.has(entry.eventType);
+    if (isDenial) {
+      const bucket = this.denialWindow.get(entry.eventType);
+      if (!bucket || now - bucket.windowStart >= DENIAL_WINDOW_MS) {
+        this.denialWindow.set(entry.eventType, { windowStart: now, count: 1 });
+      } else {
+        bucket.count += 1;
+        if (bucket.count > MAX_DENIAL_PER_WINDOW) {
+          return;
+        }
+      }
+    }
+
     const safeDetail =
       entry.detail === undefined || entry.detail === null
         ? null
@@ -400,23 +421,63 @@ export class StudioHub {
       )
       .run(
         `sec_${randomUUID()}`,
-        this.clock.now(),
+        now,
         entry.actor,
         entry.eventType,
         entry.scope ?? null,
         entry.outcome,
         safeDetail,
       );
+
+    if (isDenial) {
+      this.db
+        .prepare(
+          `DELETE FROM security_audit_event
+           WHERE id IN (
+             SELECT id FROM security_audit_event
+             WHERE event_type IN ('auth_denied', 'host_origin_denied', 'launch_code_denied')
+             ORDER BY at DESC, id DESC
+             LIMIT -1 OFFSET ?
+           )`,
+        )
+        .run(MAX_DENIAL_ROWS);
+    }
   }
 
   listSecurityEvents(principal: StudioPrincipal, limit = 100): SecurityAuditEvent[] {
     if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
       return [];
     }
-    const rows = this.db
-      .prepare("SELECT * FROM security_audit_event ORDER BY at DESC LIMIT ?")
-      .all(limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    const nonDenials = this.db
+      .prepare(
+        `SELECT * FROM security_audit_event
+         WHERE event_type NOT IN ('auth_denied', 'host_origin_denied', 'launch_code_denied')
+         ORDER BY at DESC, id DESC LIMIT ?`,
+      )
+      .all(safeLimit) as Record<string, unknown>[];
+    const denials = this.db
+      .prepare(
+        `SELECT * FROM security_audit_event
+         WHERE event_type IN ('auth_denied', 'host_origin_denied', 'launch_code_denied')
+         ORDER BY at DESC, id DESC LIMIT ?`,
+      )
+      .all(safeLimit) as Record<string, unknown>[];
+
+    let selected: Record<string, unknown>[];
+    if (nonDenials.length + denials.length <= safeLimit) {
+      selected = [...nonDenials, ...denials];
+    } else {
+      const keepNonDenials = Math.min(
+        nonDenials.length,
+        Math.max(Math.ceil(safeLimit * 0.6), safeLimit - denials.length),
+      );
+      const keepDenials = Math.max(0, safeLimit - keepNonDenials);
+      selected = [...nonDenials.slice(0, keepNonDenials), ...denials.slice(0, keepDenials)];
+    }
+
+    selected.sort((a, b) => Number(b["at"]) - Number(a["at"]));
+    return selected.map((r) => ({
       id: r["id"] as string,
       at: r["at"] as number,
       actor: r["actor"] as string,
@@ -2780,6 +2841,13 @@ export class StudioHub {
         .prepare("UPDATE item SET deleted_at = COALESCE(deleted_at, ?) WHERE artifact_id = ?")
         .run(now, artifactId);
 
+      const initialMemoryIds = [
+        ...new Set([
+          ...deps.bridgedMemoryIds,
+          ...pendingProms.orphanEntries.map((o) => o.memoryId),
+        ]),
+      ];
+
       this.db
         .prepare(
           "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json) VALUES (?, ?, ?, 'owner_purge', 'running', ?)",
@@ -2788,7 +2856,13 @@ export class StudioHub {
           ledgerId,
           art.scope,
           now,
-          JSON.stringify({ artifactId, canonicalKey: art.canonicalKey }),
+          JSON.stringify({
+            artifactId,
+            canonicalKey: art.canonicalKey,
+            envelopeIds: deps.envelopeIds,
+            memoryIds: initialMemoryIds,
+            opRefs: deps.bridgedOpRefs,
+          }),
         );
       this.db
         .prepare(
@@ -2799,6 +2873,7 @@ export class StudioHub {
       return { matchedPlanId, deps, pendingProms };
     });
 
+    this.inProcessPurges.add(ledgerId);
     try {
       // Phase 2: redact bridged Layer 3 memories outside the DB write lock, then re-verify under
       // runImmediate until no newly bridged memories or orphan promotions remain before hard delete.
@@ -3053,6 +3128,21 @@ export class StudioHub {
       // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
       const walFinal = this.studioDb.walCheckpointTruncate();
       const finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
+      if (walPurged && !finalOk) {
+        const failAt = this.clock.now();
+        this.db
+          .prepare(
+            "UPDATE deletion_target SET state = 'failed', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+          )
+          .run(
+            JSON.stringify({ walCheck1, walFinal, integrity, envFailed, memFailed }),
+            failAt,
+            ledgerId,
+          );
+        this.db
+          .prepare("UPDATE deletion_ledger SET status = 'partial', proof_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...purgeProofMeta, walFinal }), ledgerId);
+      }
 
       const targets = (
         this.db
@@ -3090,6 +3180,8 @@ export class StudioHub {
         // ignore secondary cleanup failure
       }
       throw err;
+    } finally {
+      this.inProcessPurges.delete(ledgerId);
     }
   }
 
@@ -3103,14 +3195,17 @@ export class StudioHub {
     const ph = scopes.map(() => "?").join(", ");
     const partialRows = this.db
       .prepare(
-        `SELECT id, scope, proof_json FROM deletion_ledger
-         WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('partial', 'failed')`,
+        `SELECT id, scope, status, proof_json FROM deletion_ledger
+         WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('running', 'partial', 'failed')`,
       )
-      .all(...scopes) as { id: string; scope: string; proof_json: string | null }[];
+      .all(...scopes) as { id: string; scope: string; status: string; proof_json: string | null }[];
 
     let resumed = 0;
     let completed = 0;
     for (const row of partialRows) {
+      if (row.status === "running" && this.inProcessPurges.has(row.id)) {
+        continue;
+      }
       resumed += 1;
       const now = this.clock.now();
       let meta: {
@@ -3126,6 +3221,23 @@ export class StudioHub {
           meta = JSON.parse(row.proof_json) as typeof meta;
         } catch {
           meta = {};
+        }
+      }
+
+      // Redact any memories / opRefs recorded in metadata before checking remaining targets
+      let metaRedactFail = 0;
+      const metaMems = new Set<string>(meta.memoryIds ?? []);
+      for (const ref of meta.opRefs ?? []) {
+        const opMem = this.lookupCommittedOpMemoryId(ref.principalId, ref.opId);
+        if (opMem) metaMems.add(opMem);
+      }
+      for (const mid of metaMems) {
+        if (!this.isMemoryAlreadyRedacted(mid)) {
+          try {
+            await this.relembra.redact(principal, { memoryId: mid });
+          } catch {
+            metaRedactFail += 1;
+          }
         }
       }
 
@@ -3217,18 +3329,20 @@ export class StudioHub {
         }
       }
 
+      const envIdsToShred = new Set<string>(meta.envelopeIds ?? []);
       if (meta.artifactId) {
         const stillExists = this.db
           .prepare("SELECT 1 FROM artifact WHERE id = ?")
           .get(meta.artifactId);
         if (stillExists) {
           const deps = this.collectArtifactPurgeDeps(meta.artifactId);
+          for (const eid of deps.envelopeIds) envIdsToShred.add(eid);
           for (const mid of deps.bridgedMemoryIds) {
             if (!this.isMemoryAlreadyRedacted(mid)) {
               try {
                 await this.relembra.redact(principal, { memoryId: mid });
               } catch {
-                // ignore if still locked; checked below
+                metaRedactFail += 1;
               }
             }
           }
@@ -3239,7 +3353,7 @@ export class StudioHub {
               )
               .get(row.id) as { cnt: number }
           ).cnt;
-          if (remainingFailNow === 0) {
+          if (remainingFailNow === 0 && metaRedactFail === 0) {
             this.runImmediate(() => {
               for (const did of deps.affectedDossierIds) {
                 this.db
@@ -3256,18 +3370,24 @@ export class StudioHub {
                   .run(now, mid, meta.artifactId as string);
               }
               this.db.prepare("DELETE FROM artifact WHERE id = ?").run(meta.artifactId as string);
+              this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
+              this.db
+                .prepare(
+                  "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
+                )
+                .run();
             });
-            for (const envId of deps.envelopeIds) {
-              try {
-                shredEnvelope(this.studioDb.vaultDir, envId);
-                this.db
-                  .prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?")
-                  .run(now, envId);
-              } catch {
-                // ignore
-              }
-            }
           }
+        }
+      }
+
+      let envResumeFail = 0;
+      for (const envId of envIdsToShred) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, envId);
+          this.db.prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?").run(now, envId);
+        } catch {
+          envResumeFail += 1;
         }
       }
 
@@ -3279,7 +3399,7 @@ export class StudioHub {
           .get(row.id) as { cnt: number }
       ).cnt;
 
-      if (remainingFailed === 0) {
+      if (remainingFailed === 0 && metaRedactFail === 0 && envResumeFail === 0) {
         this.db.exec("VACUUM");
         const walCheck1 = this.studioDb.walCheckpointTruncate();
         const integrity = this.studioDb.checkIntegrity();
@@ -3292,9 +3412,16 @@ export class StudioHub {
         if (cleanWal) {
           this.db
             .prepare(
-              "UPDATE deletion_target SET state = 'wal_purged', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+              `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
+               VALUES (?, ?, 'wal_truncate', 'main_wal', 'wal_purged', 'wal_checkpoint_truncate', ?, ?)
+               ON CONFLICT(ledger_id, target_kind, target_id) DO UPDATE SET state = 'wal_purged', detail = excluded.detail, updated_at = excluded.updated_at`,
             )
-            .run(JSON.stringify({ resumed: true, walCheck1, integrity }), now, row.id);
+            .run(
+              `dt_${randomUUID()}`,
+              row.id,
+              JSON.stringify({ resumed: true, walCheck1, integrity }),
+              now,
+            );
           this.db
             .prepare(
               "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
@@ -3307,19 +3434,32 @@ export class StudioHub {
             outcome: "ok",
             detail: `resumed ledger ${row.id}`,
           });
-          completed += 1;
+          const walPost = this.studioDb.walCheckpointTruncate();
+          if (walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0) {
+            completed += 1;
+          } else {
+            this.db
+              .prepare(
+                "UPDATE deletion_target SET state = 'failed', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+              )
+              .run(JSON.stringify({ resumed: true, walCheck1, walPost }), now, row.id);
+            this.db
+              .prepare("UPDATE deletion_ledger SET status = 'partial' WHERE id = ?")
+              .run(row.id);
+          }
         }
       }
     }
 
-    const remainingPartial = (
-      this.db
-        .prepare(
-          `SELECT count(*) AS cnt FROM deletion_ledger
-           WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('partial', 'failed')`,
-        )
-        .get(...scopes) as { cnt: number }
-    ).cnt;
+    const remainingRows = this.db
+      .prepare(
+        `SELECT id, status FROM deletion_ledger
+         WHERE scope IN (${ph}) AND reason = 'owner_purge' AND status IN ('running', 'partial', 'failed')`,
+      )
+      .all(...scopes) as { id: string; status: string }[];
+    const remainingPartial = remainingRows.filter(
+      (r) => !(r.status === "running" && this.inProcessPurges.has(r.id)),
+    ).length;
     const walCheck = this.studioDb.walCheckpointTruncate();
     return { resumed, completed, remainingPartial, walCheck };
   }
@@ -3333,7 +3473,7 @@ export class StudioHub {
     const rows = this.db
       .prepare(
         `SELECT id, scope, reason, completed_at, proof_json FROM deletion_ledger
-         WHERE scope IN (${ph}) AND reason IN ('owner_purge', 'pending_fact_promotion') AND status IN ('done', 'partial', 'pending', 'failed')
+         WHERE scope IN (${ph}) AND reason IN ('owner_purge', 'pending_fact_promotion') AND status IN ('running', 'done', 'partial', 'pending', 'failed')
          ORDER BY requested_at ASC`,
       )
       .all(...scopes) as {
