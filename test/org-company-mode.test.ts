@@ -441,6 +441,16 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         );
         expect(ownerApprove.status).toBe(200);
 
+        // The promoted memory sits in a scope Ana can write to, and it is still not hers to retract.
+        const promotedMemoryId = (ownerApprove.json as { promoted: { memoryId: string } }).promoted
+          .memoryId;
+        const memberRetract = await mcpTool(srv, c.anaToken, "retract", {
+          memoryId: promotedMemoryId,
+        });
+        expect(memberRetract.isError).toBe(true);
+        const stillLive = await hub.relembra.zoom(owner, { memoryId: promotedMemoryId });
+        expect(stillLive.status).toBe("live");
+
         // Audit: a member reads only their own trail, even inside a shared scope.
         await api(srv, c.brunoToken, "POST", "/api/search", { query: asQuery(CANARY_ALL) });
         const anaAudit = (await api(srv, c.anaToken, "GET", "/api/audit")).json as {
@@ -546,6 +556,15 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         for (const bad of ["rsm_invalido", "", `${c.anaToken}x`]) {
           expect((await api(srv, bad, "GET", "/api/me")).status).toBe(401);
         }
+
+        // Control for the retract denial above: the same call succeeds for the scope owner.
+        const ownerRetract = await mcpTool(srv, ownerToken, "retract", {
+          memoryId: promotedMemoryId,
+        });
+        expect(ownerRetract.isError).toBe(false);
+        expect((await hub.relembra.zoom(owner, { memoryId: promotedMemoryId })).status).toBe(
+          "retracted",
+        );
       });
     },
     TEST_TIMEOUT_MS,
@@ -1019,6 +1038,52 @@ describe("Relembra Studio company mode: member directory, per-person access and 
             const me = await api(srv, issued.token, "GET", "/api/me");
             expect(me.status).toBe(200);
             expect((me.json as { readable: string[] }).readable).toEqual([SCOPE_ALL, SCOPE_POA]);
+
+            // Leaving a team takes its scopes away on the next call; the credential itself lives on.
+            const left = await runCli([
+              "org",
+              "team",
+              "leave",
+              "--team",
+              "poa",
+              "--member",
+              "ana@empresa.test",
+              ...paths,
+            ]);
+            expect(JSON.parse(left.out)).toEqual({ left: true });
+            const afterLeave = await api(srv, issued.token, "GET", "/api/me");
+            expect(afterLeave.status).toBe(200);
+            expect(afterLeave.json as { readable: string[]; writable: string[] }).toMatchObject({
+              readable: [SCOPE_ALL],
+              writable: [],
+            });
+
+            // Removing a member deletes the person and kills every credential they held.
+            const removed = await runCli([
+              "org",
+              "member",
+              "remove",
+              "--member",
+              "ana@empresa.test",
+              ...paths,
+            ]);
+            expect(JSON.parse(removed.out)).toEqual({ removed: true });
+            expect((await api(srv, issued.token, "GET", "/api/me")).status).toBe(401);
+            const roster = (await runCli(["org", "member", "list", ...paths])).out;
+            expect(roster).not.toContain("ana@empresa.test");
+            expect(roster).toContain("bruno@empresa.test");
+            const gone = await runCli([
+              "org",
+              "member",
+              "remove",
+              "--member",
+              "ana@empresa.test",
+              ...paths,
+            ]);
+            expect(JSON.parse(gone.out)).toEqual({ removed: false });
+            const trail = (await runCli(["org", "events", ...paths])).out;
+            expect(trail).toContain("team.leave");
+            expect(trail).toContain("member.remove");
           } finally {
             await srv.close();
           }
