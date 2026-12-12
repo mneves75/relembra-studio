@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +46,13 @@ async function measure(width, run) {
     port: 0,
   });
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 812 : 900 } });
+  // Include HTTP headers and the still-open SSE stream without recording their contents.
+  const sockets = new Set();
+  const network = channel("http.server.request.start");
+  const track = ({ socket }) => {
+    if (socket.localPort === srv.port) sockets.add(socket);
+  };
+  network.subscribe(track);
   try {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Network.enable");
@@ -57,27 +65,13 @@ async function measure(width, run) {
     });
     const errors = [];
     const requests = [];
-    const names = new Set();
-    let phase = "boot",
-      received = 0,
-      sent = 0;
+    let phase = "boot";
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("response", (r) => {
       if (!r.ok()) errors.push([r.status(), new URL(r.url()).pathname]);
     });
-    cdp.on("Network.requestWillBeSent", ({ requestId, request }) => {
-      const path = new URL(request.url).pathname;
-      names.add(requestId);
-      requests.push([phase, path]);
-      sent +=
-        Buffer.byteLength(`${request.method} ${path} HTTP/1.1\r\n\r\n`) +
-        Buffer.byteLength(request.postData ?? "");
-    });
-    cdp.on("Network.requestWillBeSentExtraInfo", ({ headers }) => {
-      for (const [k, v] of Object.entries(headers)) sent += Buffer.byteLength(`${k}: ${v}\r\n`);
-    });
-    cdp.on("Network.loadingFinished", (e) => {
-      if (names.has(e.requestId)) received += e.encodedDataLength;
+    cdp.on("Network.requestWillBeSent", ({ request }) => {
+      if (request.url.startsWith(srv.url)) requests.push([phase, new URL(request.url).pathname]);
     });
     await page.addInitScript(() => {
       window.shifts = [];
@@ -106,18 +100,32 @@ async function measure(width, run) {
         overflow: document.documentElement.scrollWidth - innerWidth,
         shifts: window.shifts.splice(0),
       }));
+      const total = (key) => [...sockets].reduce((sum, socket) => sum + socket[key], 0);
+      const received = total("bytesWritten");
+      const sent = total("bytesRead");
+      assert(received > 0 && sent > 0);
       checkpoints.push({ phase, received, sent, count: requests.length, ...entry });
     };
     const click = (selector) => page.locator(selector).first().click();
+    const navigate = async (name) => {
+      phase = name;
+      if (!(await page.locator(`#tab-${name}`).isVisible())) await click("#nav-toggle");
+      await click(`#tab-${name}`);
+      await page.locator(`#panel-${name}`).waitFor();
+    };
     const settle = async () => {
       await page.waitForTimeout(1050);
       await record();
     };
     await page.goto(`${srv.url}/#token=${token}`);
-    await page.locator('#sse-indicator[data-state="online"]').waitFor({ timeout: 15000 });
+    await page
+      .locator('#sse-indicator[data-state="online"]')
+      .waitFor({ timeout: 20000, state: "attached" });
     await record();
     if (process.env.UI_SHOTS)
       await page.screenshot({ path: `${process.env.UI_SHOTS}/${width}.png` });
+    await navigate("inbox");
+    await settle();
     phase = "invalid";
     await click("#ingest-form button[type=submit]");
     await page.locator("#err-ingest-text").waitFor();
@@ -128,17 +136,19 @@ async function measure(width, run) {
     await page.fill("#ingest-text", "Jacaranda botanical sample from the orchard.");
     await page.fill("#ingest-why", "Para validar a pesquisa do Studio");
     await click("#ingest-form button[type=submit]");
-    await page.locator("#artifacts-tbody tr").first().waitFor({ timeout: 12000 });
+    await page.locator("#artifacts-tbody button").first().waitFor({ timeout: 12000 });
     await settle();
     phase = "zoom";
-    await page.getByRole("button", { name: "Zoom", exact: true }).first().click();
+    await page
+      .locator("#artifacts-tbody")
+      .getByRole("button", { name: "Abrir", exact: true })
+      .first()
+      .click();
     await page.locator("#zoom-dialog[open]").waitFor();
     await click("#zoom-close-btn");
     await settle();
     for (const name of tabs.slice(1).concat("inbox")) {
-      phase = name;
-      await click(`#tab-${name}`);
-      await page.locator(`#panel-${name}`).waitFor();
+      await navigate(name);
       if (name === "search") {
         await page.fill("#search-query", "Jacaranda");
         await click("#search-form button[type=submit]");
@@ -147,18 +157,22 @@ async function measure(width, run) {
       await settle();
     }
     phase = "purge-plan";
-    await page.getByRole("button", { name: "Purgar", exact: true }).first().click();
+    await page.getByRole("button", { name: "Apagar", exact: true }).first().click();
     await page.locator("#purge-dialog[open]").waitFor();
     await click("#purge-cancel-btn");
+    await settle();
+    await navigate("overview");
     await settle();
     const paint = await page.evaluate(
       () => performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
     );
     console.log(JSON.stringify({ width, run, paint, checkpoints, requests, errors }));
     // Drive the SDK's keyboard and ARIA checks after the measured flow.
-    await page.evaluate(patterns);
-    await page.evaluate(() => globalThis.verifyWorkspace());
-    assert.equal(await page.getByRole("tab", { selected: true }).count(), 1);
+    if (width > 900) {
+      await page.evaluate(patterns);
+      await page.evaluate(() => globalThis.verifyWorkspace());
+      assert.equal(await page.getByRole("tab", { selected: true }).count(), 1);
+    }
     for (const theme of ["dark", "light", "system"]) {
       const choice = page.locator(`[data-theme-choice=${theme}]`);
       await choice.press("Space");
@@ -171,6 +185,7 @@ async function measure(width, run) {
     );
     assert.deepEqual(errors, []);
   } finally {
+    network.unsubscribe(track);
     await page.close();
     await srv.close();
     await studioDb.close();

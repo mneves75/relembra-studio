@@ -1,9 +1,12 @@
+import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
+
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
 let sessionEpoch = 0;
 let sessionAbortController = new AbortController();
 let currentPrincipal = null;
+let latest = { artifacts: [], jobs: [], facts: [], dossiers: [], stats: null };
 
 function bumpSessionEpoch() {
   sessionEpoch += 1;
@@ -17,46 +20,70 @@ function isSessionCurrent(epoch) {
 }
 
 function getToken() {
-  return sessionStorage.getItem(STORAGE_TOKEN_KEY) || "";
+  try {
+    const stored = sessionStorage.getItem(STORAGE_TOKEN_KEY) || "";
+    // Every request reads the bearer here, so a non-member token never leaves this tab off loopback.
+    return isTokenAllowedOnHost(stored, window.location.hostname) ? stored : "";
+  } catch {
+    return "";
+  }
 }
 
 function setToken(tok) {
   const normalized = typeof tok === "string" ? tok.trim() : "";
-  if (normalized) sessionStorage.setItem(STORAGE_TOKEN_KEY, normalized);
-  else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+  try {
+    if (normalized) sessionStorage.setItem(STORAGE_TOKEN_KEY, normalized);
+    else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+  } catch {
+    // Storage can be denied; the session then lasts only while the token is re-entered.
+  }
   bumpSessionEpoch();
 }
 
-// Allow local loopback launch via #token=<tok>, then strip fragment immediately from URL
+// Loopback launch hands the token in #token=<tok>; strip it from the URL immediately.
+// Off loopback the fragment is dropped without being adopted (see session-handoff.js).
 function consumeTokenFromHash() {
-  if (!window.location.hash.startsWith("#token=")) {
-    return { found: false, hasToken: Boolean(getToken()) };
+  const handoff = handoffTokenFromHash(window.location.hash, window.location.hostname);
+  if (!handoff.present) {
+    return { found: false, refused: false, hasToken: Boolean(getToken()) };
   }
-  const rawToken = window.location.hash.slice("#token=".length);
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
-  let decoded = rawToken;
-  try {
-    decoded = decodeURIComponent(rawToken);
-  } catch {
-    decoded = rawToken;
+  const cleanUrl = new URL(window.location.href);
+  cleanUrl.hash = "";
+  window.history.replaceState(null, "", cleanUrl.href);
+  if (handoff.token === null) {
+    return { found: true, refused: true, hasToken: Boolean(getToken()) };
   }
-  setToken(decoded);
-  return { found: true, hasToken: Boolean(getToken()) };
+  setToken(handoff.token);
+  return { found: true, refused: false, hasToken: Boolean(getToken()) };
 }
 
-consumeTokenFromHash();
+const initialHandoff = consumeTokenFromHash();
+
+// On the company address the form only takes member tokens; say so before anyone pastes one.
+if (!isLoopbackHost(window.location.hostname)) {
+  document
+    .getElementById("bearer-token-input")
+    ?.setAttribute("placeholder", "rsm_… (token de membro)");
+}
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
 
-function announceStatus(msg) {
-  if (liveStatus) liveStatus.textContent = msg;
+function announceStatus(msg, tone = "info") {
+  if (!liveStatus) return;
+  liveStatus.textContent = msg;
+  liveStatus.dataset.tone = tone;
 }
+
+document.addEventListener("input", () => announceStatus(""));
+document.addEventListener("pointerdown", (event) => {
+  if (event.target !== liveStatus) announceStatus("");
+});
 
 async function apiFetch(path, options = {}) {
   const token = getToken();
   if (!token) {
-    throw new Error("Token Bearer ausente. Informe o token no topo.");
+    throw new Error("Sem token. Conecte-se primeiro.");
   }
   const headers = new Headers(options.headers || {});
   headers.set("Authorization", `Bearer ${token}`);
@@ -81,25 +108,55 @@ async function apiFetch(path, options = {}) {
   return parsed;
 }
 
-// ---------------------------------------------------------------- Theme Toggle
+// ---------------------------------------------------------------- Roles
+function isOwner() {
+  return currentPrincipal?.actorKind === "human" && currentPrincipal?.trustCeiling === "owner";
+}
+
+function canWrite(scope) {
+  return Array.isArray(currentPrincipal?.writable) && currentPrincipal.writable.includes(scope);
+}
+
+function canOwn(scope) {
+  return Array.isArray(currentPrincipal?.owned) && currentPrincipal.owned.includes(scope);
+}
+
+function roleOf(me) {
+  if (!me) return "none";
+  if (me.actorKind === "human" && me.trustCeiling === "owner") return "owner";
+  if (typeof me.id === "string" && me.id.startsWith("member:")) return "member";
+  return "agent";
+}
+
+const ROLE_LABEL = { owner: "Dono do Studio", member: "Membro da empresa", agent: "Agente MCP" };
+
+// ---------------------------------------------------------------- Theme
 const themeButtons = [...document.querySelectorAll("[data-theme-choice]")];
 const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
 
+function readStoredTheme() {
+  try {
+    return localStorage.getItem(STORAGE_THEME_KEY) || "system";
+  } catch {
+    return "system";
+  }
+}
+
 function applyTheme(choice) {
   const valid = choice === "light" || choice === "dark" ? choice : "system";
-  if (valid === "system") {
-    localStorage.removeItem(STORAGE_THEME_KEY);
-    colorSchemeMeta?.setAttribute("content", "light dark");
-  } else {
-    localStorage.setItem(STORAGE_THEME_KEY, valid);
-    colorSchemeMeta?.setAttribute("content", valid);
+  try {
+    if (valid === "system") localStorage.removeItem(STORAGE_THEME_KEY);
+    else localStorage.setItem(STORAGE_THEME_KEY, valid);
+  } catch {
+    // Theme still applies for this page view.
   }
+  colorSchemeMeta?.setAttribute("content", valid === "system" ? "light dark" : valid);
   for (const btn of themeButtons) {
     btn.setAttribute("aria-pressed", btn.dataset.themeChoice === valid ? "true" : "false");
   }
 }
 
-applyTheme(localStorage.getItem(STORAGE_THEME_KEY) || "system");
+applyTheme(readStoredTheme());
 for (const btn of themeButtons) {
   btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice || "system"));
 }
@@ -107,13 +164,29 @@ window.addEventListener("storage", (ev) => {
   if (ev.key === STORAGE_THEME_KEY) applyTheme(ev.newValue || "system");
 });
 
-// ---------------------------------------------------------------- Tabs Navigation
+// ---------------------------------------------------------------- Navigation
+const sidebar = document.getElementById("sidebar");
+const navToggle = document.getElementById("nav-toggle");
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll('[role="tabpanel"]')];
 
-function activateTab(tab) {
-  if (tab.getAttribute("aria-selected") === "true") return;
+function setNavOpen(open) {
+  sidebar?.setAttribute("data-open", open ? "true" : "false");
+  navToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+navToggle?.addEventListener("click", () => {
+  setNavOpen(navToggle.getAttribute("aria-expanded") !== "true");
+});
+
+function visibleTabs() {
+  return tabs.filter((t) => !t.hidden);
+}
+
+function activateTab(tab, { keepMenu = false } = {}) {
   const targetId = tab.getAttribute("aria-controls");
+  // A status line describes the area it came from; it must not follow the person to another one.
+  if (tab.getAttribute("aria-selected") !== "true") announceStatus("");
   for (const t of tabs) {
     const selected = t === tab;
     t.setAttribute("aria-selected", selected ? "true" : "false");
@@ -123,22 +196,29 @@ function activateTab(tab) {
     if (p.id === targetId) p.removeAttribute("hidden");
     else p.setAttribute("hidden", "until-found");
   }
+  if (!keepMenu) {
+    if (navToggle.getAttribute("aria-expanded") === "true")
+      navToggle.focus({ preventScroll: true });
+    setNavOpen(false);
+  }
   void refreshVisible();
 }
 
 for (const tab of tabs) {
   tab.addEventListener("click", () => activateTab(tab));
   tab.addEventListener("keydown", (ev) => {
-    const idx = tabs.indexOf(tab);
+    const list = visibleTabs();
+    const idx = list.indexOf(tab);
     let next = -1;
-    if (ev.key === "ArrowRight") next = (idx + 1) % tabs.length;
-    else if (ev.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowRight") next = (idx + 1) % list.length;
+    else if (ev.key === "ArrowUp" || ev.key === "ArrowLeft")
+      next = (idx - 1 + list.length) % list.length;
     else if (ev.key === "Home") next = 0;
-    else if (ev.key === "End") next = tabs.length - 1;
-    if (next !== -1) {
+    else if (ev.key === "End") next = list.length - 1;
+    if (next !== -1 && list[next]) {
       ev.preventDefault();
-      tabs[next]?.focus();
-      if (tabs[next]) activateTab(tabs[next]);
+      list[next].focus();
+      activateTab(list[next], { keepMenu: true });
     }
   });
 }
@@ -150,13 +230,77 @@ for (const panel of panels) {
   });
 }
 
-// ---------------------------------------------------------------- Safe DOM Builders
-function td(label, textOrNode) {
+function goTo(tabId) {
+  const tab = document.getElementById(tabId);
+  if (tab && !tab.hidden) activateTab(tab);
+}
+
+for (const btn of document.querySelectorAll("[data-goto]")) {
+  btn.addEventListener("click", () => goTo(btn.dataset.goto || "tab-overview"));
+}
+
+function focusSearch() {
+  if (!getToken()) return;
+  goTo("tab-search");
+  document.getElementById("search-query")?.focus();
+}
+
+document.getElementById("btn-search-shortcut")?.addEventListener("click", focusSearch);
+document.getElementById("btn-capture-shortcut")?.addEventListener("click", () => {
+  goTo("tab-inbox");
+  document.getElementById("ingest-url")?.focus();
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && navToggle.getAttribute("aria-expanded") === "true") {
+    navToggle.focus();
+    setNavOpen(false);
+  }
+  if (ev.key !== "/" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const target = ev.target;
+  if (
+    target instanceof HTMLElement &&
+    target.closest("input, textarea, select, [contenteditable]")
+  ) {
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return;
+  ev.preventDefault();
+  focusSearch();
+});
+
+const todayChip = document.getElementById("today-chip");
+if (todayChip) {
+  todayChip.textContent = new Intl.DateTimeFormat("pt-BR", {
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+  }).format(new Date());
+}
+
+// ---------------------------------------------------------------- Safe DOM builders
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function td(label, textOrNode, className) {
   const cell = document.createElement("td");
   cell.setAttribute("data-label", label);
+  if (className) cell.className = className;
   if (typeof textOrNode === "string") cell.textContent = textOrNode;
   else cell.replaceChildren(textOrNode);
   return cell;
+}
+
+function emptyRow(colspan, text) {
+  const tr = document.createElement("tr");
+  const cell = el("td", "empty-cell", text);
+  cell.colSpan = colspan;
+  tr.append(cell);
+  return tr;
 }
 
 function makeButton(label, cls, onClick) {
@@ -164,8 +308,120 @@ function makeButton(label, cls, onClick) {
   btn.type = "button";
   btn.className = cls;
   btn.textContent = label;
-  btn.addEventListener("click", onClick);
+  btn.addEventListener("click", async () => {
+    if (btn.getAttribute("aria-busy") === "true") return;
+    btn.setAttribute("aria-busy", "true");
+    try {
+      await onClick();
+    } finally {
+      btn.removeAttribute("aria-busy");
+    }
+  });
   return btn;
+}
+
+const STAGE_LABEL = {
+  accepted: "Aceita",
+  extracting: "Extraindo",
+  indexed: "Indexada",
+  not_modified_304: "Sem mudança",
+  error: "Erro",
+  cancelled_by_principal: "Cancelada",
+};
+
+function stageLabel(stage) {
+  if (!stage) return "-";
+  return STAGE_LABEL[stage] ?? stage;
+}
+
+const CLEAN_ROOM_LABEL = { strict_mit: "Estrita (MIT)", standard: "Padrão" };
+
+function cleanRoomLabel(mode) {
+  return CLEAN_ROOM_LABEL[mode] ?? mode;
+}
+
+function chip(text, tone = "quiet") {
+  return el("span", `chip chip-${tone}`, text);
+}
+
+function emptyState(title, hint) {
+  const box = el("div", "empty");
+  box.append(el("p", "empty-title", title));
+  if (hint) box.append(el("p", "", hint));
+  return box;
+}
+
+function skeleton() {
+  const box = el("div", "evidence-card");
+  box.setAttribute("aria-hidden", "true");
+  box.append(el("div", "skeleton"), el("div", "skeleton"));
+  return box;
+}
+
+const MODALITY_LABEL = {
+  agent_note: "Nota",
+  web_article: "Artigo",
+  link: "Link",
+  video: "Vídeo",
+  github_repo: "GitHub",
+  local_doc: "Documento",
+  pdf_paper: "PDF",
+  refresh: "Revalidação",
+};
+
+const FRESHNESS = {
+  fresh: ["Atualizado", "ok"],
+  stale: ["Desatualizado", "warn"],
+  superseded: ["Substituído", "warn"],
+  unreachable: ["Inacessível", "alert"],
+  archived_only: ["Só arquivo", "quiet"],
+};
+
+const JOB_STATE = {
+  queued: ["Na fila", "quiet"],
+  working: ["Processando", "warn"],
+  input_required: ["Aguarda ação", "alert"],
+  completed: ["Concluída", "ok"],
+  failed: ["Falhou", "alert"],
+  cancelled: ["Cancelada", "quiet"],
+};
+
+const FACT_STATUS = {
+  proposed: ["Aguarda o dono", "warn"],
+  accepted: ["Aprovado", "ok"],
+  rejected: ["Rejeitado", "quiet"],
+};
+
+const DOSSIER_STATUS = {
+  fresh: ["Atual", "ok"],
+  stale: ["Desatualizado", "warn"],
+  rebuilding: ["Recompilando", "quiet"],
+  archived: ["Arquivado", "quiet"],
+};
+
+function labelled(map, key) {
+  const entry = map[key];
+  return entry ? chip(entry[0], entry[1]) : chip(String(key ?? "-"));
+}
+
+function modalityLabel(m) {
+  return MODALITY_LABEL[m] || String(m || "-");
+}
+
+function shortDate(ms) {
+  if (!ms) return "-";
+  return new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short" }).format(new Date(ms));
+}
+
+function isActiveJob(j) {
+  return j.state === "queued" || j.state === "working" || j.state === "input_required";
+}
+
+function setCount(id, n) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = String(n);
+  node.hidden = !(n > 0);
 }
 
 // ---------------------------------------------------------------- Dialogs
@@ -191,63 +447,55 @@ async function openZoom(query) {
     if (!isSessionCurrent(epoch)) return;
     const nodes = [];
 
-    const meta = document.createElement("p");
-    meta.className = "muted-text";
-    meta.textContent = `${zoom.artifact.canonicalKey} • escopo ${zoom.artifact.scope} • frescor ${zoom.artifact.freshnessStatus} • camada ${zoom.artifact.cleanRoomTier}`;
-    nodes.push(meta);
+    const head = el("div", "evidence-meta");
+    head.append(
+      chip(zoom.artifact.scope),
+      labelled(FRESHNESS, zoom.artifact.freshnessStatus),
+      chip(`Licença: ${zoom.artifact.cleanRoomTier}`),
+    );
+    nodes.push(head, el("p", "cite", zoom.artifact.canonicalKey));
 
     for (const sp of zoom.spans) {
-      const card = document.createElement("div");
-      card.className = "evidence-card";
-      const head = document.createElement("div");
-      head.className = "evidence-meta";
-      head.textContent = sp.citation;
-      const body = document.createElement("p");
-      body.className = "evidence-text";
-      body.textContent = sp.text;
-      card.replaceChildren(head, body);
+      const card = el("div", "evidence-card");
+      card.append(el("p", "cite", sp.citation), el("p", "evidence-text", sp.text));
       nodes.push(card);
     }
 
     if (zoom.tickets && zoom.tickets.length > 0) {
       const ticket = zoom.tickets[0];
-      const dlRow = document.createElement("div");
-      dlRow.className = "actions-row";
+      const dlRow = el("div", "actions-row");
       dlRow.append(
-        makeButton(
-          `Baixar anexo one-shot (${ticket.ticketId.slice(0, 12)}…)`,
-          "btn-secondary",
-          async () => {
-            const dlEpoch = sessionEpoch;
-            try {
-              const resp = await fetch(`/tickets/${encodeURIComponent(ticket.ticketId)}`, {
-                headers: { Authorization: `Bearer ${getToken()}` },
-                signal: sessionAbortController.signal,
-              });
-              if (!isSessionCurrent(dlEpoch)) return;
-              if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-              const blob = await resp.blob();
-              if (!isSessionCurrent(dlEpoch)) return;
-              const cd = resp.headers.get("Content-Disposition") || "";
-              const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
-              const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
-              const objectUrl = URL.createObjectURL(blob);
-              const link = document.createElement("a");
-              link.href = objectUrl;
-              link.download = filename;
-              link.rel = "noopener";
-              document.body.append(link);
-              link.click();
-              link.remove();
-              setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
-              const msg = `Anexo baixado (${blob.size} bytes). Ticket invalidado após leitura.`;
-              announceStatus(msg);
-            } catch (err) {
-              if (!isSessionCurrent(dlEpoch)) return;
-              announceStatus(`Erro ao baixar ticket: ${err.message}`);
-            }
-          },
-        ),
+        makeButton("Baixar anexo (uso único)", "btn-secondary", async () => {
+          const dlEpoch = sessionEpoch;
+          try {
+            const resp = await fetch(`/tickets/${encodeURIComponent(ticket.ticketId)}`, {
+              headers: { Authorization: `Bearer ${getToken()}` },
+              signal: sessionAbortController.signal,
+            });
+            if (!isSessionCurrent(dlEpoch)) return;
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            if (!isSessionCurrent(dlEpoch)) return;
+            const cd = resp.headers.get("Content-Disposition") || "";
+            const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
+            const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
+            const objectUrl = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = objectUrl;
+            link.download = filename;
+            link.rel = "noopener";
+            document.body.append(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
+            announceStatus(
+              `Anexo baixado (${blob.size} bytes). O link de uso único foi invalidado.`,
+            );
+          } catch (err) {
+            if (!isSessionCurrent(dlEpoch)) return;
+            announceStatus(`Não foi possível baixar o anexo: ${err.message}`, "error");
+          }
+        }),
       );
       nodes.push(dlRow);
     }
@@ -256,7 +504,7 @@ async function openZoom(query) {
     zoomDialog?.showModal();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Falha ao abrir Zoom: ${err.message}`);
+    announceStatus(`Não foi possível abrir a evidência: ${err.message}`, "error");
   }
 }
 
@@ -271,7 +519,7 @@ async function openPurgePlan(artifactId) {
     const plan = out.plan;
     pendingPurgeArtifactId = artifactId;
     if (purgeSummary) {
-      purgeSummary.textContent = `Artefato ${plan.canonicalKey} (${plan.itemsCount} itens, ${plan.spansCount} spans, ${plan.envelopesCount} envelopes criptografados). Para confirmar, digite exatamente: ${plan.confirmToken}`;
+      purgeSummary.textContent = `Vai apagar ${plan.canonicalKey}: ${plan.itemsCount} itens, ${plan.spansCount} trechos e ${plan.envelopesCount} envelopes cifrados. Não há como desfazer. Para confirmar, digite: ${plan.confirmToken}`;
     }
     if (purgeTokenInput) {
       purgeTokenInput.value = "";
@@ -284,7 +532,7 @@ async function openPurgePlan(artifactId) {
     purgeDialog?.showModal();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Falha ao planejar purga: ${err.message}`);
+    announceStatus(`Não foi possível planejar o apagamento: ${err.message}`, "error");
   }
 }
 
@@ -294,7 +542,7 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
   if (!tokenVal) {
     if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
     if (errPurgeToken) {
-      errPurgeToken.textContent = "Digite o token de confirmação exibido acima.";
+      errPurgeToken.textContent = "Digite o código de confirmação mostrado acima.";
       errPurgeToken.hidden = false;
     }
     purgeTokenInput?.focus();
@@ -309,122 +557,167 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
     if (!isSessionCurrent(epoch)) return;
     purgeDialog?.close();
     announceStatus(
-      `Purga concluída: estado=${out.receipt.stateReached}, checkpoint WAL=${JSON.stringify(out.receipt.walCheckpoint)}.`,
+      `Apagamento concluído (estado ${out.receipt.stateReached}; checkpoint do WAL ${JSON.stringify(out.receipt.walCheckpoint)}).`,
     );
     await refreshVisible();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
     if (errPurgeToken) {
-      errPurgeToken.textContent = `Token inválido ou erro: ${err.message}`;
+      errPurgeToken.textContent = `Código inválido ou erro: ${err.message}`;
       errPurgeToken.hidden = false;
     }
     purgeTokenInput?.focus();
   }
 });
 
-// ---------------------------------------------------------------- Renderers
+// ---------------------------------------------------------------- Captura
 async function loadInbox() {
   const epoch = sessionEpoch;
   const [jobsRes, artRes] = await Promise.all([apiFetch("/api/jobs"), apiFetch("/api/artifacts")]);
   if (!isSessionCurrent(epoch)) return;
+  latest.jobs = jobsRes.jobs;
+  latest.artifacts = artRes.artifacts;
 
   const jRows = jobsRes.jobs.map((j) => {
     const tr = document.createElement("tr");
+    const state = labelled(JOB_STATE, j.state);
+    if (isActiveJob(j) && j.progressPct > 0) state.textContent += ` · ${j.progressPct}%`;
     tr.append(
-      td("Tarefa", j.taskId.slice(0, 12)),
+      td("Tarefa", j.taskId.slice(0, 12), "cell-mono"),
       td("Escopo", j.scope),
-      td("Modalidade", j.modality),
-      td("Estado", `${j.state} (${j.progressPct}%)`),
-      td("Estágio", j.stage || j.errorCode || "-"),
+      td("Tipo", modalityLabel(j.modality)),
+      td("Estado", state),
+      td("Etapa", j.errorCode || stageLabel(j.stage)),
     );
     return tr;
   });
-  document.getElementById("jobs-tbody")?.replaceChildren(...jRows);
+  document
+    .getElementById("jobs-tbody")
+    ?.replaceChildren(
+      ...(jRows.length
+        ? jRows
+        : [
+            emptyRow(
+              5,
+              "Nenhuma tarefa ainda. Capturas por URL aparecem aqui enquanto são processadas.",
+            ),
+          ]),
+    );
+  setCount("nav-count-jobs", jobsRes.jobs.filter(isActiveJob).length);
 
   const aRows = artRes.artifacts.map((a) => {
     const tr = document.createElement("tr");
-    const acts = document.createElement("div");
-    acts.className = "actions-row";
-    acts.append(
-      makeButton("Zoom", "btn-secondary", () => openZoom({ artifactId: a.id })),
-      makeButton("Revalidar", "btn-secondary", async () => {
-        const btnEpoch = sessionEpoch;
-        try {
-          const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
-            method: "POST",
-          });
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Frescor: ${ref.refresh.freshnessStatus}`);
-          await refreshVisible();
-        } catch (err) {
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Erro ao revalidar: ${err.message}`);
-        }
-      }),
-      makeButton("Purgar", "btn-danger", () => openPurgePlan(a.id)),
-    );
+    const acts = el("div", "actions-row");
+    acts.append(makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id })));
+    if (canWrite(a.scope)) {
+      acts.append(
+        makeButton("Revalidar", "btn-ghost", async () => {
+          const btnEpoch = sessionEpoch;
+          try {
+            const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
+              method: "POST",
+            });
+            if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus(
+              `Revalidado: ${FRESHNESS[ref.refresh.freshnessStatus]?.[0] ?? ref.refresh.freshnessStatus}.`,
+            );
+            await refreshVisible();
+          } catch (err) {
+            if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus(`Não foi possível revalidar: ${err.message}`, "error");
+          }
+        }),
+      );
+    }
+    if (isOwner() && canOwn(a.scope)) {
+      acts.append(makeButton("Apagar", "btn-danger", () => openPurgePlan(a.id)));
+    }
     tr.append(
-      td("Chave", a.canonicalKey),
-      td("Título", a.title || "-"),
-      td("Modalidade", a.modality),
+      td("Título", a.title || "Sem título", "cell-strong"),
+      td("Chave", a.canonicalKey, "cell-mono"),
+      td("Tipo", modalityLabel(a.modality)),
       td("Licença", a.licenseSpdx || a.cleanRoomTier),
-      td("Estado", a.freshnessStatus),
+      td("Frescor", labelled(FRESHNESS, a.freshnessStatus)),
       td("Ações", acts),
     );
     return tr;
   });
-  document.getElementById("artifacts-tbody")?.replaceChildren(...aRows);
+  document
+    .getElementById("artifacts-tbody")
+    ?.replaceChildren(
+      ...(aRows.length
+        ? aRows
+        : [emptyRow(6, "O acervo está vazio. Capture a primeira referência no formulário acima.")]),
+    );
+}
+
+// ---------------------------------------------------------------- Pesquisa
+function setChipCount(id, text) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = text;
+  node.hidden = !text;
 }
 
 function renderSearchHits(res) {
   const container = document.getElementById("search-results-list");
   if (!container) return;
   if (res.abstained) {
-    const emptyCard = document.createElement("div");
-    emptyCard.className = "evidence-card";
-    const msg = document.createElement("p");
-    msg.className = "evidence-text";
-    msg.textContent = `Sistema absteve (${res.abstainReason || "sem evidência suficiente"}). Política clean-room ativa: ${res.effectiveCleanRoomMode}.`;
-    emptyCard.replaceChildren(msg);
-    container.replaceChildren(emptyCard);
+    setChipCount("search-count", "");
+    container.replaceChildren(
+      emptyState(
+        "Sem evidência suficiente para responder",
+        `Motivo: ${res.abstainReason || "nenhum trecho passou do limite de confiança"}. Política clean-room: ${res.effectiveCleanRoomMode}.`,
+      ),
+    );
+    return;
+  }
+  setChipCount("search-count", `${res.hits.length}`);
+  if (res.hits.length === 0) {
+    container.replaceChildren(
+      emptyState("Nenhum trecho encontrado", "Tente outras palavras ou o modo híbrido."),
+    );
     return;
   }
 
   const cards = res.hits.map((h) => {
-    const card = document.createElement("article");
-    card.className = "evidence-card";
-    const meta = document.createElement("div");
-    meta.className = "evidence-meta";
-    meta.textContent = `${h.citation} | score=${h.score.toFixed(3)} | frescor=${h.freshnessStatus} | trust=${h.trust}`;
-    const body = document.createElement("p");
-    body.className = "evidence-text";
-    body.textContent = h.text;
-    const acts = document.createElement("div");
-    acts.className = "actions-row";
-    acts.append(
-      makeButton("Zoom", "btn-secondary", () => openZoom({ spanId: h.spanId })),
-      makeButton("Propor fato", "btn-secondary", async () => {
-        const btnEpoch = sessionEpoch;
-        try {
-          await apiFetch("/api/facts", {
-            method: "POST",
-            body: JSON.stringify({
-              scope: h.scope,
-              itemId: h.itemId,
-              spanId: h.spanId,
-              proposedText: h.text.slice(0, 240),
-            }),
-          });
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus("Candidato a fato enviado para fila de promoção.");
-        } catch (err) {
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Erro ao propor fato: ${err.message}`);
-        }
-      }),
+    const card = el("article", "evidence-card");
+    const meta = el("div", "evidence-meta");
+    meta.append(
+      chip(h.scope),
+      labelled(FRESHNESS, h.freshnessStatus),
+      chip(`relevância ${h.score.toFixed(2)}`),
+      chip(`confiança ${h.trust}`),
     );
-    card.replaceChildren(meta, body, acts);
+    const body = el("p", "evidence-text is-clamped", h.text);
+    const acts = el("div", "actions-row");
+    acts.append(makeButton("Abrir trecho", "btn-secondary", () => openZoom({ spanId: h.spanId })));
+    if (canWrite(h.scope)) {
+      acts.append(
+        makeButton("Propor como fato", "btn-ghost", async () => {
+          const btnEpoch = sessionEpoch;
+          try {
+            await apiFetch("/api/facts", {
+              method: "POST",
+              body: JSON.stringify({
+                scope: h.scope,
+                itemId: h.itemId,
+                spanId: h.spanId,
+                proposedText: h.text.slice(0, 240),
+              }),
+            });
+            if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus("Fato proposto. Ele aparece em Memória curada até o dono decidir.");
+            await refreshResource(loadFacts, btnEpoch);
+          } catch (err) {
+            if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus(`Não foi possível propor o fato: ${err.message}`, "error");
+          }
+        }),
+      );
+    }
+    card.append(meta, body, el("p", "cite", h.citation), acts);
     return card;
   });
   container.replaceChildren(...cards);
@@ -434,99 +727,105 @@ function renderRelembraHits(memRes) {
   const container = document.getElementById("relembra-results-list");
   if (!container) return;
   const results = Array.isArray(memRes?.results) ? memRes.results : [];
+  setChipCount("memory-count", results.length ? String(results.length) : "");
   if (results.length === 0) {
-    const emptyCard = document.createElement("div");
-    emptyCard.className = "evidence-card";
-    const msg = document.createElement("p");
-    msg.className = "evidence-text";
-    msg.textContent = "Nenhuma memória Layer 3 encontrada no relembra para esta consulta.";
-    emptyCard.replaceChildren(msg);
-    container.replaceChildren(emptyCard);
+    container.replaceChildren(
+      emptyState(
+        "Nenhuma memória curada para esta consulta",
+        "Memórias entram aqui quando o dono aprova um fato.",
+      ),
+    );
     return;
   }
-
   const cards = results.map((m) => {
-    const card = document.createElement("article");
-    card.className = "evidence-card";
-    const meta = document.createElement("div");
-    meta.className = "evidence-meta";
-    const dateStr = m.notedAt ? new Date(m.notedAt).toISOString().slice(0, 10) : "-";
-    const pinStr = m.pinned ? " · fixada" : "";
-    meta.textContent = `relembra://${m.scope}/${m.id} | score=${Number(m.score ?? 0).toFixed(3)} | trust=${m.trust} | data=${dateStr}${pinStr}`;
-    const body = document.createElement("p");
-    body.className = "evidence-text";
-    body.textContent = m.text;
-    card.replaceChildren(meta, body);
+    const card = el("article", "evidence-card");
+    const meta = el("div", "evidence-meta");
+    meta.append(chip(m.scope), chip(`confiança ${m.trust}`));
+    if (m.pinned) meta.append(chip("Fixada", "ok"));
+    if (m.notedAt) meta.append(chip(shortDate(m.notedAt)));
+    card.append(
+      meta,
+      el("p", "evidence-text", m.text),
+      el("p", "cite", `relembra://${m.scope}/${m.id}`),
+    );
     return card;
   });
   container.replaceChildren(...cards);
 }
 
+// ---------------------------------------------------------------- Dossiês
 async function loadDossiersAndMatrices() {
   const epoch = sessionEpoch;
   const [dRes, mRes] = await Promise.all([apiFetch("/api/dossiers"), apiFetch("/api/matrices")]);
   if (!isSessionCurrent(epoch)) return;
+  latest.dossiers = dRes.dossiers;
 
   const dNodes = dRes.dossiers.map((d) => {
-    const card = document.createElement("div");
-    card.className = "evidence-card";
-    const meta = document.createElement("div");
-    meta.className = "evidence-meta";
-    meta.textContent = `${d.slug} | status=${d.status} | escopo=${d.scope}${d.staleReason ? ` | motivo=${d.staleReason}` : ""}`;
-    const title = document.createElement("strong");
-    title.textContent = d.title;
-    const body = document.createElement("p");
-    body.className = "evidence-text";
-    body.textContent = d.bodyMarkdown;
-    card.replaceChildren(meta, title, body);
+    const card = el("article", "evidence-card");
+    const meta = el("div", "evidence-meta");
+    meta.append(
+      chip(d.scope),
+      labelled(DOSSIER_STATUS, d.status),
+      chip(`${d.claims?.length ?? 0} afirmações`),
+    );
+    card.append(meta, el("h3", "evidence-title", d.title));
+    if (d.staleReason) card.append(el("p", "muted-text", `Motivo: ${d.staleReason}`));
+    card.append(el("p", "evidence-text is-clamped", d.bodyMarkdown), el("p", "cite", d.slug));
     return card;
   });
-  if (dNodes.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted-text";
-    p.textContent = "Nenhum dossiê compilado ainda.";
-    dNodes.push(p);
-  }
-  document.getElementById("dossiers-list")?.replaceChildren(...dNodes);
+  document
+    .getElementById("dossiers-list")
+    ?.replaceChildren(
+      ...(dNodes.length
+        ? dNodes
+        : [
+            emptyState(
+              "Nenhum dossiê compilado",
+              "Agentes compilam dossiês pela ferramenta MCP kb_dossier.",
+            ),
+          ]),
+    );
 
   const mNodes = mRes.matrices.map((m) => {
-    const card = document.createElement("div");
-    card.className = "evidence-card";
-    const meta = document.createElement("div");
-    meta.className = "evidence-meta";
-    meta.textContent = `${m.slug} | status=${m.status} | critérios=${m.criteria.join(", ")}`;
-    const title = document.createElement("strong");
-    title.textContent = m.title;
-    card.replaceChildren(meta, title);
+    const card = el("article", "evidence-card");
+    const meta = el("div", "evidence-meta");
+    meta.append(chip(m.scope ?? "-"), labelled(DOSSIER_STATUS, m.status));
+    card.append(
+      meta,
+      el("h3", "evidence-title", m.title),
+      el("p", "muted-text", `Critérios: ${m.criteria.join(", ")}`),
+    );
     return card;
   });
-  if (mNodes.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted-text";
-    p.textContent = "Nenhuma matriz comparativa registrada.";
-    mNodes.push(p);
-  }
-  document.getElementById("matrices-list")?.replaceChildren(...mNodes);
+  document
+    .getElementById("matrices-list")
+    ?.replaceChildren(
+      ...(mNodes.length
+        ? mNodes
+        : [
+            emptyState(
+              "Nenhuma matriz comparativa",
+              "Matrizes comparam opções por critério, com evidência em cada célula.",
+            ),
+          ]),
+    );
 }
 
+// ---------------------------------------------------------------- Memória curada
 async function loadFacts() {
   const epoch = sessionEpoch;
   const res = await apiFetch("/api/facts");
   if (!isSessionCurrent(epoch)) return;
+  latest.facts = res.facts;
   const nodes = res.facts.map((f) => {
-    const card = document.createElement("div");
-    card.className = "evidence-card";
-    const meta = document.createElement("div");
-    meta.className = "evidence-meta";
-    meta.textContent = `${f.status} | ${f.scope} | ${f.subjectName}`;
-    const txt = document.createElement("p");
-    txt.className = "evidence-text";
-    txt.textContent = f.objectText;
-    const acts = document.createElement("div");
-    acts.className = "actions-row";
-    if (f.status === "proposed") {
+    const card = el("article", "evidence-card");
+    const meta = el("div", "evidence-meta");
+    meta.append(labelled(FACT_STATUS, f.status), chip(f.scope));
+    if (f.subjectName) meta.append(chip(f.subjectName));
+    const acts = el("div", "actions-row");
+    if (f.status === "proposed" && isOwner()) {
       acts.append(
-        makeButton("Aprovar para relembra", "btn-primary", async () => {
+        makeButton("Aprovar e promover", "btn-primary", async () => {
           const btnEpoch = sessionEpoch;
           try {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/approve`, {
@@ -534,11 +833,11 @@ async function loadFacts() {
               body: JSON.stringify({}),
             });
             if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus("Fato aprovado pelo proprietário e promovido ao relembra.");
+            announceStatus("Fato aprovado e promovido à memória curada.");
             await refreshVisible();
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Promoção recusada: ${err.message}`);
+            announceStatus(`Promoção recusada: ${err.message}`, "error");
           }
         }),
         makeButton("Rejeitar", "btn-secondary", async () => {
@@ -549,85 +848,116 @@ async function loadFacts() {
               body: JSON.stringify({}),
             });
             if (!isSessionCurrent(btnEpoch)) return;
+            announceStatus("Fato rejeitado.");
             await refreshVisible();
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Erro ao rejeitar fato: ${err.message}`);
+            announceStatus(`Não foi possível rejeitar: ${err.message}`, "error");
           }
         }),
       );
     }
-    card.replaceChildren(meta, txt, acts);
+    card.append(meta, el("p", "evidence-text", f.objectText));
+    if (acts.childElementCount) card.append(acts);
     return card;
   });
-  if (nodes.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted-text";
-    p.textContent = "Sem fatos candidatos pendentes.";
-    nodes.push(p);
-  }
-  document.getElementById("facts-list")?.replaceChildren(...nodes);
+  document
+    .getElementById("facts-list")
+    ?.replaceChildren(
+      ...(nodes.length
+        ? nodes
+        : [
+            emptyState(
+              "Nenhum fato candidato",
+              "Na Pesquisa, use “Propor como fato” num trecho que merece virar memória.",
+            ),
+          ]),
+    );
+  setCount(
+    "nav-count-facts",
+    isOwner() ? res.facts.filter((f) => f.status === "proposed").length : 0,
+  );
 }
 
 async function loadWake() {
   const epoch = sessionEpoch;
+  const box = document.getElementById("wake-output");
   try {
     const wake = await apiFetch("/api/relembra/wake");
     if (!isSessionCurrent(epoch)) return;
-    const box = document.getElementById("wake-output");
-    if (box) box.textContent = wake.text || "(vazio)";
+    if (box)
+      box.textContent = wake.text || "Ainda não há memórias curadas para entregar aos agentes.";
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    const box = document.getElementById("wake-output");
-    if (box) box.textContent = `Erro: ${err.message}`;
+    if (box) box.textContent = `Não foi possível carregar: ${err.message}`;
   }
 }
 
+// ---------------------------------------------------------------- Governança
 async function loadGovernance() {
   const epoch = sessionEpoch;
   const [polRes, audRes] = await Promise.all([apiFetch("/api/policies"), apiFetch("/api/audit")]);
   if (!isSessionCurrent(epoch)) return;
   const pRows = polRes.policies.map((p) => {
     const tr = document.createElement("tr");
-    const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
-    const btn = makeButton(`Alternar (${nextMode})`, "btn-secondary", async () => {
-      const btnEpoch = sessionEpoch;
-      try {
-        await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
-          method: "PUT",
-          body: JSON.stringify({ cleanRoomMode: nextMode }),
-        });
-        if (!isSessionCurrent(btnEpoch)) return;
-        announceStatus(`Política de ${p.scope} alterada para ${nextMode}.`);
-        await refreshVisible();
-      } catch (err) {
-        if (!isSessionCurrent(btnEpoch)) return;
-        announceStatus(`Erro ao alterar política: ${err.message}`);
-      }
-    });
+    let action = el("span", "muted-text", isOwner() ? "-" : "Só o dono altera");
+    if (isOwner() && canOwn(p.scope)) {
+      const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
+      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", async () => {
+        const btnEpoch = sessionEpoch;
+        try {
+          await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
+            method: "PUT",
+            body: JSON.stringify({ cleanRoomMode: nextMode }),
+          });
+          if (!isSessionCurrent(btnEpoch)) return;
+          announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
+          await refreshVisible();
+        } catch (err) {
+          if (!isSessionCurrent(btnEpoch)) return;
+          announceStatus(`Não foi possível alterar a política: ${err.message}`, "error");
+        }
+      });
+    }
     tr.append(
-      td("Escopo", p.scope),
-      td("Fetch externo", p.allowExternalFetch ? "Permitido" : "Bloqueado"),
-      td("APIs externas", p.allowExternalApis ? "Permitidas" : "Desabilitadas"),
-      td("Clean-room", p.cleanRoomMode),
-      td("Ação", btn),
+      td("Escopo", p.scope, "cell-strong"),
+      td("Busca externa", p.allowExternalFetch ? chip("Permitida", "ok") : chip("Bloqueada")),
+      td("APIs externas", p.allowExternalApis ? chip("Permitidas", "ok") : chip("Desligadas")),
+      td(
+        "Licenças",
+        chip(cleanRoomLabel(p.cleanRoomMode), p.cleanRoomMode === "strict_mit" ? "ok" : "quiet"),
+      ),
+      td("Ação", action),
     );
     return tr;
   });
-  document.getElementById("policies-tbody")?.replaceChildren(...pRows);
+  document
+    .getElementById("policies-tbody")
+    ?.replaceChildren(
+      ...(pRows.length ? pRows : [emptyRow(5, "Nenhum escopo visível para esta conta.")]),
+    );
 
   const aRows = audRes.audit.map((a) => {
     const tr = document.createElement("tr");
     tr.append(
-      td("Ação", a.action),
+      td("Ação", a.action, "cell-strong"),
       td("Escopo", a.scope),
-      td("Ator", a.actor),
+      td("Quem", a.actor),
       td("Resultados", a.resultCount === null ? "-" : String(a.resultCount)),
       td("Detalhe", a.detail || "-"),
     );
     return tr;
   });
-  document.getElementById("audit-tbody")?.replaceChildren(...aRows);
+  document
+    .getElementById("audit-tbody")
+    ?.replaceChildren(
+      ...(aRows.length ? aRows : [emptyRow(5, "Nenhuma leitura registrada ainda.")]),
+    );
+}
+
+// ---------------------------------------------------------------- Avaliação e reuso
+function pct(v) {
+  return typeof v === "number" ? `${(v * 100).toFixed(1)}%` : "-";
 }
 
 function renderEvalMetrics(report) {
@@ -635,35 +965,27 @@ function renderEvalMetrics(report) {
   if (!strip || !report) return;
   const items = [
     ["Perguntas", String(report.totalQuestions)],
-    ["Acurácia Hub", `${(report.bm25Accuracy * 100).toFixed(1)}%`],
-    ["Baseline grep", `${(report.grepAccuracy * 100).toFixed(1)}%`],
-    ["Precisão citação", `${(report.citationPrecision * 100).toFixed(1)}%`],
-    ["Abstenção F1", report.abstentionF1.toFixed(3)],
-    ["Injeções CaMeL", String(report.camelInjectionsExecuted)],
+    ["Acerto do Hub", pct(report.bm25Accuracy)],
+    ["Baseline grep", pct(report.grepAccuracy)],
+    ["Precisão de citação", pct(report.citationPrecision)],
+    ["Abstenção F1", Number(report.abstentionF1).toFixed(3)],
+    ["Injeções executadas", String(report.camelInjectionsExecuted)],
     ["Vazamentos clean-room", String(report.cleanRoomLeaks)],
     ["McNemar p", String(report.mcnemarPValue)],
   ];
-  const nodes = items.map(([k, v]) => {
-    const box = document.createElement("div");
-    box.className = "metric-box";
-    const lbl = document.createElement("span");
-    lbl.className = "metric-label";
-    lbl.textContent = k;
-    const val = document.createElement("span");
-    val.className = "metric-value";
-    val.textContent = v;
-    box.replaceChildren(lbl, val);
-    return box;
-  });
-  strip.replaceChildren(...nodes);
+  strip.replaceChildren(
+    ...items.map(([k, v]) => {
+      const box = el("div", "metric-box");
+      box.append(el("span", "metric-label", k), el("span", "metric-value", v));
+      return box;
+    }),
+  );
 }
 
 async function loadEvalAndCemetery() {
   const epoch = sessionEpoch;
-  const isOwner =
-    currentPrincipal?.actorKind === "human" && currentPrincipal?.trustCeiling === "owner";
   const [evRes, cemRes] = await Promise.all([
-    isOwner ? apiFetch("/api/eval/runs") : Promise.resolve({ runs: [] }),
+    isOwner() ? apiFetch("/api/eval/runs") : Promise.resolve({ runs: [] }),
     apiFetch("/api/cemetery"),
   ]);
   if (!isSessionCurrent(epoch)) return;
@@ -674,92 +996,371 @@ async function loadEvalAndCemetery() {
     const m = r.metrics || {};
     const tr = document.createElement("tr");
     tr.append(
-      td("Execução", r.id.slice(0, 12)),
-      td("Hub BM25", m.bm25Accuracy !== undefined ? `${(m.bm25Accuracy * 100).toFixed(1)}%` : "-"),
-      td(
-        "Baseline grep",
-        m.grepAccuracy !== undefined ? `${(m.grepAccuracy * 100).toFixed(1)}%` : "-",
-      ),
-      td("Precisão citação", m.citationPrecision !== undefined ? String(m.citationPrecision) : "-"),
-      td("Abstenção F1", m.abstentionF1 !== undefined ? String(m.abstentionF1) : "-"),
+      td("Execução", r.id.slice(0, 12), "cell-mono"),
+      td("Hub BM25", pct(m.bm25Accuracy)),
+      td("Baseline grep", pct(m.grepAccuracy)),
+      td("Precisão de citação", pct(m.citationPrecision)),
+      td("Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "-"),
       td("McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "-"),
     );
     return tr;
   });
-  document.getElementById("eval-runs-tbody")?.replaceChildren(...rRows);
+  document
+    .getElementById("eval-runs-tbody")
+    ?.replaceChildren(
+      ...(rRows.length
+        ? rRows
+        : [emptyRow(6, "Nenhuma execução ainda. Use “Executar avaliação”.")]),
+    );
 
   const cRows = (cemRes.stats || []).map((c) => {
     const tr = document.createElement("tr");
     tr.append(
-      td("Escopo", c.scope),
-      td("Modalidade", c.modality),
+      td("Escopo", c.scope, "cell-strong"),
+      td("Tipo", modalityLabel(c.modality)),
       td("Total", String(c.totalArtifacts)),
       td("Reutilizados", String(c.usedArtifacts)),
-      td("Taxa de reuso", `${(c.reuseRate * 100).toFixed(1)}%`),
+      td("Taxa de reuso", pct(c.reuseRate)),
     );
     return tr;
   });
-  document.getElementById("cemetery-tbody")?.replaceChildren(...cRows);
+  document
+    .getElementById("cemetery-tbody")
+    ?.replaceChildren(...(cRows.length ? cRows : [emptyRow(5, "Sem dados de reuso ainda.")]));
 }
 
+// ---------------------------------------------------------------- Visão geral
+function greeting() {
+  const h = new Date().getHours();
+  if (h < 5) return "Boa noite";
+  if (h < 12) return "Bom dia";
+  if (h < 18) return "Boa tarde";
+  return "Boa noite";
+}
+
+function displayName(me) {
+  if (me?.displayName) return me.displayName;
+  if (roleOf(me) === "owner") return "";
+  return ROLE_LABEL[roleOf(me)] || "";
+}
+
+function setText(id, text) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = text;
+}
+
+function renderFocus() {
+  const body = document.getElementById("focus-body");
+  if (!body) return;
+  const nodes = [];
+  const proposed = latest.facts.filter((f) => f.status === "proposed");
+  const active = latest.jobs.filter(isActiveJob);
+  const failed = latest.jobs.filter((j) => j.state === "failed");
+  const actions = el("div", "actions-row");
+
+  if (isOwner() && proposed.length > 0) {
+    const f = proposed[0];
+    nodes.push(
+      el("div", "focus-figure", proposed.length),
+      el(
+        "span",
+        "focus-tag",
+        proposed.length === 1 ? "fato aguarda sua decisão" : "fatos aguardam sua decisão",
+      ),
+      el(
+        "p",
+        "focus-title",
+        f.objectText.length > 140 ? `${f.objectText.slice(0, 140)}…` : f.objectText,
+      ),
+      el("p", "focus-sub", f.scope),
+    );
+    actions.append(makeButton("Revisar fatos", "btn-primary", async () => goTo("tab-promotion")));
+  } else if (failed.length > 0) {
+    const j = failed[0];
+    nodes.push(
+      el("div", "focus-figure", failed.length),
+      el("span", "focus-tag", failed.length === 1 ? "captura falhou" : "capturas falharam"),
+      el("p", "focus-title", j.submittedUrl || modalityLabel(j.modality)),
+      el("p", "focus-sub", j.errorCode || j.errorDetail || j.scope),
+    );
+    actions.append(makeButton("Ver fila", "btn-primary", async () => goTo("tab-inbox")));
+  } else if (active.length > 0) {
+    const j = active[0];
+    nodes.push(
+      el("div", "focus-figure", active.length),
+      el(
+        "span",
+        "focus-tag",
+        active.length === 1 ? "captura em andamento" : "capturas em andamento",
+      ),
+      el("p", "focus-title", j.submittedUrl || modalityLabel(j.modality)),
+      el("p", "focus-sub", `${JOB_STATE[j.state]?.[0] ?? j.state} · ${j.progressPct}%`),
+    );
+    actions.append(makeButton("Acompanhar", "btn-primary", async () => goTo("tab-inbox")));
+  } else {
+    const tag = el("span", "focus-tag is-calm", "nada pendente");
+    nodes.push(
+      el("div", "focus-figure", 0),
+      tag,
+      el(
+        "p",
+        "focus-title",
+        (currentPrincipal?.writable ?? []).length > 0
+          ? latest.artifacts.length
+            ? "Acervo em dia. Pesquise antes de capturar de novo."
+            : "Comece capturando a primeira referência."
+          : latest.artifacts.length
+            ? "Acervo em dia. Pesquise antes de perguntar ao time."
+            : "Ainda não há nada nos escopos que você lê.",
+      ),
+    );
+    actions.append(makeButton("Pesquisar", "btn-primary", async () => focusSearch()));
+    if ((currentPrincipal?.writable ?? []).length > 0) {
+      actions.append(
+        makeButton("Capturar", "btn-secondary", async () => {
+          goTo("tab-inbox");
+          document.getElementById("ingest-url")?.focus();
+        }),
+      );
+    }
+  }
+  nodes.push(actions);
+  body.replaceChildren(...nodes);
+}
+
+function renderOverview() {
+  if (!currentPrincipal) return;
+  const name = displayName(currentPrincipal);
+  setText("overview-greeting", name ? `${greeting()}, ${name.split(" ")[0]}` : greeting());
+
+  const arts = latest.artifacts;
+  setText("stat-artifacts", arts.length >= 100 ? "100+" : String(arts.length));
+  const stale = arts.filter((a) => a.freshnessStatus !== "fresh").length;
+  const artSub = document.getElementById("stat-artifacts-sub");
+  if (artSub) {
+    artSub.textContent = stale
+      ? `${stale} precisam revalidar`
+      : arts.length
+        ? "todos atualizados"
+        : "acervo vazio";
+    artSub.classList.toggle("is-alert", stale > 0);
+  }
+
+  const active = latest.jobs.filter(isActiveJob).length;
+  const failed = latest.jobs.filter((j) => j.state === "failed").length;
+  setText("stat-jobs", String(active));
+  const jobSub = document.getElementById("stat-jobs-sub");
+  if (jobSub) {
+    jobSub.textContent = failed ? `${failed} falharam` : "em andamento";
+    jobSub.classList.toggle("is-alert", failed > 0);
+  }
+
+  const proposed = latest.facts.filter((f) => f.status === "proposed").length;
+  setText("stat-facts", String(proposed));
+  const factSub = document.getElementById("stat-facts-sub");
+  if (factSub) {
+    factSub.textContent = isOwner()
+      ? proposed
+        ? "aguardam sua decisão"
+        : "nada a decidir"
+      : "propostos nos seus escopos";
+    factSub.classList.toggle("is-alert", isOwner() && proposed > 0);
+  }
+
+  const stats = latest.stats;
+  setText("stat-memories", stats ? String(stats.liveMemories) : "–");
+  setText(
+    "stat-memories-sub",
+    stats
+      ? `em ${stats.scopesCount} ${stats.scopesCount === 1 ? "escopo" : "escopos"}`
+      : "indisponível",
+  );
+
+  const recent = document.getElementById("overview-recent");
+  if (recent) {
+    const rows = arts.slice(0, 6).map((a) => {
+      const row = el("div", "row-item");
+      const main = el("div", "row-main");
+      main.append(
+        el("span", "row-title", a.title || a.canonicalKey),
+        el("span", "row-sub", `${modalityLabel(a.modality)} · ${a.scope}`),
+      );
+      const open = makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id }));
+      row.append(el("span", "row-date", shortDate(a.firstIngestedAt)), main, open);
+      return row;
+    });
+    recent.replaceChildren(
+      ...(rows.length ? rows : [emptyState("Nada capturado ainda", "Use Capturar no topo.")]),
+    );
+  }
+
+  const scopesBox = document.getElementById("overview-scopes");
+  if (scopesBox) {
+    const counts = new Map((stats?.scopes ?? []).map((s) => [s.scope, s.count]));
+    const readable = currentPrincipal.readable ?? [];
+    const rows = readable.map((scope) => {
+      const row = el("div", "row-item");
+      const main = el("div", "row-main");
+      const n = counts.get(scope) ?? 0;
+      main.append(
+        el("span", "row-title", scope),
+        el("span", "row-sub", `${n} ${n === 1 ? "memória" : "memórias"}`),
+      );
+      row.append(
+        main,
+        chip(
+          canOwn(scope) ? "Dono" : canWrite(scope) ? "Escrita" : "Leitura",
+          canOwn(scope) ? "ok" : "quiet",
+        ),
+      );
+      return row;
+    });
+    scopesBox.replaceChildren(
+      ...(rows.length
+        ? rows
+        : [emptyState("Nenhum escopo concedido", "Peça acesso a quem administra o Studio.")]),
+    );
+  }
+
+  renderFocus();
+}
+
+// ---------------------------------------------------------------- Session
 function syncScopeOptions(me) {
   const select = document.getElementById("search-scope");
-  if (!select) return;
-  const prev = select.value;
-  const firstOpt = document.createElement("option");
-  firstOpt.value = "";
-  firstOpt.textContent = "Todos os escopos autorizados";
-  const opts = [firstOpt];
-  const readable = Array.isArray(me?.readable) ? me.readable : [];
-  for (const s of readable) {
-    const opt = document.createElement("option");
-    opt.value = s;
-    opt.textContent = s;
-    opts.push(opt);
+  if (select) {
+    const prev = select.value;
+    const firstOpt = el("option", "", "Todos os escopos");
+    firstOpt.value = "";
+    const readable = Array.isArray(me?.readable) ? me.readable : [];
+    const opts = [firstOpt];
+    for (const s of readable) {
+      const opt = el("option", "", s);
+      opt.value = s;
+      opts.push(opt);
+    }
+    select.replaceChildren(...opts);
+    if (prev && readable.includes(prev)) select.value = prev;
   }
-  select.replaceChildren(...opts);
-  if (prev && readable.includes(prev)) {
-    select.value = prev;
+
+  const writable = Array.isArray(me?.writable) ? me.writable : [];
+  const ingestScope = document.getElementById("ingest-scope");
+  if (ingestScope) {
+    const prev = ingestScope.value;
+    ingestScope.replaceChildren(
+      ...writable.map((s) => {
+        const opt = el("option", "", s);
+        opt.value = s;
+        return opt;
+      }),
+    );
+    if (prev && writable.includes(prev)) ingestScope.value = prev;
+  }
+  const canCapture = writable.length > 0;
+  const form = document.getElementById("ingest-form");
+  if (form) form.hidden = !canCapture;
+  const readonlyNote = document.getElementById("capture-readonly");
+  if (readonlyNote) readonlyNote.hidden = canCapture || !me;
+  const captureBtn = document.getElementById("btn-capture-shortcut");
+  if (captureBtn) captureBtn.hidden = !canCapture;
+}
+
+function applySession(me) {
+  delete document.documentElement.dataset.restoring;
+  const role = roleOf(me);
+  document.body.dataset.session = me ? "online" : "offline";
+  document.body.dataset.role = role;
+  const card = document.getElementById("session-card");
+  if (card) card.hidden = !me;
+  if (me) {
+    const name = me.displayName || (role === "owner" ? "Dono" : me.id);
+    setText("session-name", name);
+    setText("session-role", ROLE_LABEL[role] || "");
+    const initials = name
+      .split(/[\s@._:-]+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() ?? "")
+      .join("");
+    setText("session-avatar", initials || "?");
+    setText(
+      "brand-sub",
+      role === "owner"
+        ? "Console do dono"
+        : role === "member"
+          ? "Cérebro da empresa"
+          : "Acesso de agente",
+    );
+  } else {
+    setText("brand-sub", "Segundo cérebro local");
   }
 }
 
-const panelLoaders = new Map([
-  ["panel-inbox", loadInbox],
-  ["panel-dossiers", loadDossiersAndMatrices],
-  ["panel-promotion", () => Promise.all([loadFacts(), loadWake()])],
-  ["panel-governance", loadGovernance],
-  ["panel-eval", loadEvalAndCemetery],
-]);
+function showLoading() {
+  for (const id of ["search-results-list", "relembra-results-list"]) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  for (const id of ["dossiers-list", "matrices-list", "facts-list"]) {
+    document.getElementById(id)?.replaceChildren(skeleton(), skeleton());
+  }
+  for (const id of ["overview-recent", "overview-scopes"]) {
+    document.getElementById(id)?.replaceChildren(skeleton());
+  }
+}
+
+const overview = [loadInbox, loadFacts];
+const panelLoaders = {
+  "panel-overview": overview,
+  "panel-inbox": [loadInbox],
+  "panel-search": [],
+  "panel-dossiers": [loadDossiersAndMatrices],
+  "panel-promotion": [loadFacts, loadWake],
+  "panel-governance": [loadGovernance],
+  "panel-eval": [loadEvalAndCemetery],
+};
 
 // A write during a read needs a trailing snapshot. More events can share that snapshot.
 const refreshing = new Map();
 
-async function refreshVisible() {
-  const panel = panels.find((p) => !p.hidden);
-  const load = panelLoaders.get(panel?.id);
-  if (!currentPrincipal || !load) return;
-  const pending = refreshing.get(panel);
+async function refreshResource(load, epoch) {
+  const pending = refreshing.get(load);
   if (pending) {
     pending.dirty = true;
-    return;
+    return pending.done;
   }
-  const epoch = sessionEpoch;
   const state = { dirty: false };
-  refreshing.set(panel, state);
-  panel.setAttribute("aria-busy", "true");
-  try {
-    do {
-      state.dirty = false;
-      await load();
-    } while (state.dirty && isSessionCurrent(epoch) && !panel.hidden);
-  } catch (err) {
-    if (isSessionCurrent(epoch) && !panel.hidden)
-      announceStatus(`Erro ao atualizar: ${err.message}`);
-  } finally {
-    if (refreshing.get(panel) === state) {
-      refreshing.delete(panel);
-      panel.removeAttribute("aria-busy");
+  refreshing.set(load, state);
+  state.done = (async () => {
+    try {
+      do {
+        state.dirty = false;
+        await load();
+      } while (state.dirty && isSessionCurrent(epoch));
+    } finally {
+      if (refreshing.get(load) === state) refreshing.delete(load);
     }
+  })();
+  return state.done;
+}
+
+async function refreshVisible(updateBadges = false) {
+  if (!currentPrincipal) return;
+  const epoch = sessionEpoch;
+  const panel = panels.find((p) => !p.hidden);
+  if (!panel) return;
+  const loaders = new Set(panelLoaders[panel.id]);
+  if (updateBadges) for (const load of overview) loaders.add(load);
+  const results = await Promise.allSettled(
+    [...loaders].map((load) => refreshResource(load, epoch)),
+  );
+  if (!isSessionCurrent(epoch)) return;
+  const failed = results.filter((r) => r.status === "rejected");
+  if (!document.getElementById("panel-overview").hidden) renderOverview();
+  if (!panel.hidden && failed.length > 0) {
+    announceStatus(
+      `Parte dos dados não carregou: ${failed[0].reason?.message ?? "erro desconhecido"}`,
+      "error",
+    );
   }
 }
 
@@ -772,26 +1373,33 @@ async function connectSession() {
   ]);
   if (!isSessionCurrent(epoch)) return;
   currentPrincipal = me;
+  latest.stats = stats;
+  applySession(me);
   syncScopeOptions(me);
-  const memWord = stats?.liveMemories === 1 ? "memória" : "memórias";
-  const scopeWord = stats?.scopesCount === 1 ? "escopo" : "escopos";
-  const memSummary = stats
-    ? ` · ${stats.liveMemories} ${memWord} Layer 3 (${stats.scopesCount} ${scopeWord})`
-    : "";
-  announceStatus(`Conectado como ${me.id} (${me.actorKind} · ${me.cleanRoomMode}${memSummary}).`);
-  await refreshVisible();
+  showLoading();
+  const tokInput = document.getElementById("bearer-token-input");
+  if (tokInput) tokInput.value = "";
+  announceStatus("");
+  await refreshVisible(true);
   if (!isSessionCurrent(epoch)) return;
   void connectSse(epoch);
 }
 
-// ---------------------------------------------------------------- SSE Stream via Fetch
+// ---------------------------------------------------------------- Live updates
 let sseController = null;
+let sseRefreshTimer = 0;
+
+function scheduleRefresh() {
+  clearTimeout(sseRefreshTimer);
+  sseRefreshTimer = setTimeout(() => void refreshVisible(true), 250);
+}
 
 function clearProtectedViews() {
-  currentPrincipal = null;
-  for (const panel of refreshing.keys()) panel.removeAttribute("aria-busy");
   refreshing.clear();
+  currentPrincipal = null;
+  latest = { artifacts: [], jobs: [], facts: [], dossiers: [], stats: null };
   bumpSessionEpoch();
+  clearTimeout(sseRefreshTimer);
   if (sseController) {
     sseController.abort();
     sseController = null;
@@ -812,10 +1420,18 @@ function clearProtectedViews() {
     "audit-tbody",
     "eval-runs-tbody",
     "cemetery-tbody",
+    "overview-recent",
+    "overview-scopes",
+    "focus-body",
   ]) {
     document.getElementById(id)?.replaceChildren();
   }
-  syncScopeOptions({ readable: [] });
+  syncScopeOptions(null);
+  applySession(null);
+  setCount("nav-count-jobs", 0);
+  setCount("nav-count-facts", 0);
+  setChipCount("search-count", "");
+  setChipCount("memory-count", "");
   document.getElementById("eval-summary")?.replaceChildren();
   zoomBody?.replaceChildren();
   pendingPurgeArtifactId = "";
@@ -829,11 +1445,13 @@ function clearProtectedViews() {
     errPurgeToken.hidden = true;
   }
   const wakeBox = document.getElementById("wake-output");
-  if (wakeBox) wakeBox.textContent = "Conecte um Bearer token para visualizar memórias.";
+  if (wakeBox) wakeBox.textContent = "";
   const tokInput = document.getElementById("bearer-token-input");
   if (tokInput) tokInput.value = "";
   zoomDialog?.close();
   purgeDialog?.close();
+  const overviewTab = document.getElementById("tab-overview");
+  if (overviewTab) activateTab(overviewTab);
 }
 
 async function connectSse(expectedEpoch = sessionEpoch) {
@@ -849,7 +1467,7 @@ async function connectSse(expectedEpoch = sessionEpoch) {
     if (!isSessionCurrent(expectedEpoch)) return;
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
     if (sseIndicator) {
-      sseIndicator.textContent = "Conectado (SSE)";
+      sseIndicator.textContent = "Ao vivo";
       sseIndicator.setAttribute("data-state", "online");
     }
     const reader = res.body.getReader();
@@ -864,21 +1482,20 @@ async function connectSse(expectedEpoch = sessionEpoch) {
         buf = frames.pop() || "";
         for (const frame of frames) {
           if (!isSessionCurrent(expectedEpoch)) break;
-          if (frame.includes("event: upsert") || frame.includes("event: purge")) {
-            void refreshVisible();
-          }
+          if (frame.includes("event: upsert") || frame.includes("event: purge")) scheduleRefresh();
         }
       }
     }
   } catch {
-    if (sseIndicator && (!getToken() || expectedEpoch === sessionEpoch)) {
-      sseIndicator.textContent = "Desconectado";
-      sseIndicator.setAttribute("data-state", "offline");
-    }
+    // Network drop or server closed the stream; the indicator below says so.
+  }
+  if (sseIndicator && expectedEpoch === sessionEpoch) {
+    sseIndicator.textContent = getToken() ? "Sem atualização ao vivo" : "Desconectado";
+    sseIndicator.setAttribute("data-state", "offline");
   }
 }
 
-// ---------------------------------------------------------------- Form Validation & Submit
+// ---------------------------------------------------------------- Forms
 function validateUrlBeforeSubmit(rawUrl) {
   if (!rawUrl) return null;
   let parsed;
@@ -928,24 +1545,23 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const urlErr = validateUrlBeforeSubmit(url);
   setFieldError("ingest-url", "err-ingest-url", urlErr);
 
-  let textErr = null;
-  if (!url && !text.trim()) {
-    textErr = "Informe uma URL ou escreva a nota.";
-  }
+  const textErr = !url && !text.trim() ? "Informe uma URL ou escreva a nota." : null;
   setFieldError("ingest-text", "err-ingest-text", textErr);
 
-  const meaningfulWhy = whySaved.replace(/[\s\u00a0\u200b\ufeff]+/g, "");
+  const meaningfulWhy = whySaved.replace(/[\s ​﻿]+/g, "");
   const whyErr = meaningfulWhy.length < 12 ? "Digite 12 caracteres sem contar espaços." : null;
   setFieldError("ingest-why", "err-ingest-why", whyErr);
 
   if (urlErr || textErr || whyErr) {
-    announceStatus(urlErr || textErr || whyErr);
+    announceStatus(urlErr || textErr || whyErr, "error");
     if (urlErr) document.getElementById("ingest-url")?.focus();
     else if (textErr) document.getElementById("ingest-text")?.focus();
     else document.getElementById("ingest-why")?.focus();
     return;
   }
 
+  const submitBtn = ev.submitter instanceof HTMLButtonElement ? ev.submitter : null;
+  submitBtn?.setAttribute("aria-busy", "true");
   const epoch = sessionEpoch;
   try {
     const out = await apiFetch("/api/ingest", {
@@ -962,16 +1578,17 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     if (!isSessionCurrent(epoch)) return;
     announceStatus(
       out.artifact
-        ? `Artefato salvo: ${out.artifact.canonicalKey}`
-        : `Tarefa ${out.job.taskId} em estado ${out.job.state}`,
+        ? `Salvo no acervo: ${out.artifact.canonicalKey}`
+        : `Captura na fila (tarefa ${out.job.taskId.slice(0, 12)}). Acompanhe em Fila de tarefas.`,
     );
-    const formEl = document.getElementById("ingest-form");
-    formEl?.reset();
+    document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
     await refreshVisible();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Captura recusada: ${err.message}`);
+    announceStatus(`Captura recusada: ${err.message}`, "error");
+  } finally {
+    submitBtn?.removeAttribute("aria-busy");
   }
 });
 
@@ -979,13 +1596,15 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
   ev.preventDefault();
   const query = document.getElementById("search-query").value.trim();
   if (!query) {
-    setFieldError("search-query", "err-search-query", "Digite um termo para pesquisar.");
+    setFieldError("search-query", "err-search-query", "Digite o que procura.");
     document.getElementById("search-query")?.focus();
     return;
   }
   setFieldError("search-query", "err-search-query", null);
   const scopeVal = document.getElementById("search-scope")?.value || "";
   const epoch = sessionEpoch;
+  document.getElementById("search-results-list")?.replaceChildren(skeleton(), skeleton());
+  document.getElementById("relembra-results-list")?.replaceChildren(skeleton());
   try {
     const [res, memRes] = await Promise.all([
       apiFetch("/api/search", {
@@ -999,35 +1618,46 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
       }),
       apiFetch("/api/relembra/find", {
         method: "POST",
-        body: JSON.stringify({
-          query,
-          ...(scopeVal ? { scope: scopeVal } : {}),
-        }),
+        body: JSON.stringify({ query, ...(scopeVal ? { scope: scopeVal } : {}) }),
       }),
     ]);
     if (!isSessionCurrent(epoch)) return;
     renderSearchHits(res);
     renderRelembraHits(memRes);
-    const hubMsg = res.abstained
-      ? "Hub absteve (sem evidência suficiente no Studio)"
-      : `${res.hits.length} evidências do Hub`;
     const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
-    announceStatus(`${hubMsg} · ${memCount} memórias Layer 3 no relembra.`);
+    announceStatus(
+      `${res.abstained ? "Sem evidência suficiente no acervo" : `${res.hits.length} ${res.hits.length === 1 ? "trecho" : "trechos"} no acervo`} · ${memCount} ${memCount === 1 ? "memória curada" : "memórias curadas"}.`,
+    );
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Erro na pesquisa: ${err.message}`);
+    document.getElementById("search-results-list")?.replaceChildren();
+    document.getElementById("relembra-results-list")?.replaceChildren();
+    announceStatus(`Erro na pesquisa: ${err.message}`, "error");
   }
 });
 
 document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const tok = document.getElementById("bearer-token-input").value.trim();
-  clearProtectedViews();
-  setToken(tok);
   if (!tok) {
-    announceStatus("Sessão desconectada.");
+    setFieldError("bearer-token-input", "err-token", "Cole o token para entrar.");
+    document.getElementById("bearer-token-input")?.focus();
     return;
   }
+  // Checked before anything is sent: an owner token must never travel through the public proxy.
+  if (!isTokenAllowedOnHost(tok, window.location.hostname)) {
+    document.getElementById("bearer-token-input").value = "";
+    setFieldError(
+      "bearer-token-input",
+      "err-token",
+      "Neste endereço só entra token de membro (rsm_…). O token do dono funciona apenas na máquina do Studio.",
+    );
+    document.getElementById("bearer-token-input")?.focus();
+    return;
+  }
+  setFieldError("bearer-token-input", "err-token", null);
+  clearProtectedViews();
+  setToken(tok);
   const epoch = sessionEpoch;
   try {
     await connectSession();
@@ -1035,21 +1665,37 @@ document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
     if (epoch !== sessionEpoch) return;
     setToken("");
     clearProtectedViews();
-    announceStatus(`Falha de autenticação: ${err.message}`);
+    setFieldError(
+      "bearer-token-input",
+      "err-token",
+      `Token recusado (${err.message}). Confira se copiou inteiro e se não expirou.`,
+    );
+    document.getElementById("bearer-token-input")?.focus();
   }
+});
+
+document.getElementById("btn-sign-out")?.addEventListener("click", () => {
+  setToken("");
+  clearProtectedViews();
+  announceStatus("Sessão encerrada. O token foi apagado desta aba.");
+  document.getElementById("bearer-token-input")?.focus();
 });
 
 for (const id of [
   "btn-refresh-inbox",
+  "btn-refresh-overview",
   "btn-reload-dossiers",
   "btn-reload-facts",
   "btn-reload-wake",
 ]) {
-  document.getElementById(id)?.addEventListener("click", refreshVisible);
+  document.getElementById(id)?.addEventListener("click", () => void refreshVisible());
 }
-document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
+document.getElementById("btn-run-eval")?.addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  if (!(btn instanceof HTMLButtonElement) || btn.getAttribute("aria-busy") === "true") return;
+  btn.setAttribute("aria-busy", "true");
   const epoch = sessionEpoch;
-  announceStatus("Executando suíte de 40 perguntas × 13 categorias...");
+  announceStatus("Executando a suíte de 40 perguntas em 13 categorias…");
   try {
     const out = await apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
     if (!isSessionCurrent(epoch)) return;
@@ -1057,21 +1703,29 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async () => {
     await refreshVisible();
     if (!isSessionCurrent(epoch)) return;
     announceStatus(
-      `Avaliação concluída: Hub ${(out.report.bm25Accuracy * 100).toFixed(1)}% vs grep ${(out.report.grepAccuracy * 100).toFixed(1)}% (p=${out.report.mcnemarPValue}).`,
+      `Avaliação concluída: Hub ${pct(out.report.bm25Accuracy)} contra grep ${pct(out.report.grepAccuracy)} (p=${out.report.mcnemarPValue}).`,
     );
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Falha ao executar avaliação: ${err.message}`);
+    announceStatus(`A avaliação falhou: ${err.message}`, "error");
+  } finally {
+    btn.removeAttribute("aria-busy");
   }
 });
 
 window.addEventListener("hashchange", () => {
-  if (!window.location.hash.startsWith("#token=")) return;
-  clearProtectedViews();
   const hashState = consumeTokenFromHash();
   if (!hashState.found) return;
+  if (hashState.refused) {
+    announceStatus(
+      "Link com token ignorado: fora desta máquina, cole o token na tela de entrada.",
+      "error",
+    );
+    return;
+  }
+  clearProtectedViews();
   if (!hashState.hasToken) {
-    announceStatus("Sessão desconectada.");
+    announceStatus("Sessão encerrada.");
     return;
   }
   const epoch = sessionEpoch;
@@ -1079,16 +1733,23 @@ window.addEventListener("hashchange", () => {
     if (epoch !== sessionEpoch) return;
     setToken("");
     clearProtectedViews();
-    announceStatus(`Token inválido ou expirado: ${err.message}`);
+    announceStatus(`Token inválido ou expirado: ${err.message}`, "error");
   });
 });
 
+if (!getToken()) applySession(null);
+if (initialHandoff.refused) {
+  announceStatus(
+    "Link com token ignorado: fora desta máquina, cole o token na tela de entrada.",
+    "error",
+  );
+}
 if (getToken()) {
   const epoch = sessionEpoch;
   void connectSession().catch((err) => {
     if (epoch !== sessionEpoch) return;
     setToken("");
     clearProtectedViews();
-    announceStatus(`Token inválido ou expirado: ${err.message}`);
+    announceStatus(`Token inválido ou expirado: ${err.message}`, "error");
   });
 }

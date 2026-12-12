@@ -5,372 +5,642 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>Relembra Studio</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%230e6352' d='M2 1h12v14l-6-4-6 4z'/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="modulepreload" href="/app.js" />
     <script src="/theme-init.js"></script>
   </head>
-  <body>
+  <body data-session="offline" data-role="none">
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-overview" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4" /><path d="M12 12l5.2-5.2" /></symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3.5 13.5l2.6-7.1a1.5 1.5 0 0 1 1.4-1h9a1.5 1.5 0 0 1 1.4 1l2.6 7.1V18a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 18z" /><path d="M3.5 13.5h4.6l1.4 2.3h5l1.4-2.3h4.6" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="M20 20l-4.2-4.2" /></symbol>
+      <symbol id="i-dossier" viewBox="0 0 24 24"><path d="M7 3.5h7l4.5 4.5v11a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z" /><path d="M13.5 3.5v5h5" /><path d="M8.5 13h7M8.5 16.5h5" /></symbol>
+      <symbol id="i-promote" viewBox="0 0 24 24"><path d="M12 20V9" /><path d="M7.5 13.5L12 9l4.5 4.5" /><path d="M5 4.5h14" /></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7 2.6v5.3c0 4.3-2.9 7.7-7 9.1-4.1-1.4-7-4.8-7-9.1V6.1z" /><path d="M9 12l2.2 2.2L15.5 10" /></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4.5 19.5h15" /><path d="M7.5 16v-5M12 16V6.5M16.5 16v-3" /></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8" /><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M5.6 18.4l1.3-1.3M17.1 6.9l1.3-1.3" /></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.2A7.5 7.5 0 0 1 9.8 4.5a7.5 7.5 0 1 0 9.7 9.7z" /></symbol>
+      <symbol id="i-system" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="11.5" rx="1.8" /><path d="M9 20h6M12 16v4" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" /><path d="M19.5 4.5v4h-4" /></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 5.5A2 2 0 0 1 7 3.5h12v13H7a2 2 0 0 0-2 2z" /><path d="M5 18.5a2 2 0 0 0 2 2h12v-4" /></symbol>
+      <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4.5h4a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-4" /><path d="M10 16.5L5.5 12 10 7.5M5.5 12h10" /></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4" /><path d="M10.8 12.2l8-8M16 7l2.5 2.5M13.8 9.2l2 2" /></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9-1.9 5.1-1.9-5.1-5.1-1.9 5.1-1.9z" /></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4l8.5 4.5L12 13 3.5 8.5z" /><path d="M3.5 12.5L12 17l8.5-4.5" /><path d="M3.5 16.5L12 21l8.5-4.5" /></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></symbol>
+      <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M7 3.5h10a1 1 0 0 1 1 1v16l-6-3.8-6 3.8v-16a1 1 0 0 1 1-1z" /></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7.5 16.5l9-9M9.5 7.5h7v7" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></symbol>
+    </svg>
+
     <a class="skip-link" href="#main-content">Ir para o conteúdo principal</a>
 
-    <header class="topbar">
-      <div class="brand">
-        <h1 class="brand-name">Relembra Studio</h1>
-        <span class="conn-status" id="sse-indicator" data-state="offline">Offline</span>
-      </div>
+    <div class="app">
+      <aside class="sidebar" id="sidebar" data-open="false">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect class="brand-mark-ground" width="32" height="32" rx="9" />
+            <path class="brand-mark-loop" d="M10.5 19.5a6 6 0 1 1 8.4 1.4" />
+            <circle class="brand-mark-dot" cx="19.6" cy="21.4" r="1.9" />
+          </svg>
+          <span class="brand-text">
+            <span class="brand-name">Relembra Studio</span>
+            <span class="brand-sub" id="brand-sub">Segundo cérebro local</span>
+          </span>
+          <button
+            type="button"
+            class="icon-btn nav-toggle"
+            id="nav-toggle"
+            aria-expanded="false"
+            aria-controls="workspace-nav"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg>
+            <span class="sr-only">Abrir menu de áreas</span>
+          </button>
+        </div>
 
-      <div class="topbar-controls">
-        <form id="auth-form" class="auth-form" novalidate>
-          <label for="bearer-token-input" class="sr-only">Token Bearer</label>
-          <input
-            id="bearer-token-input"
-            data-agent-secret
-            type="password"
-            autocomplete="off"
-            placeholder="Cole o token Bearer"
-            aria-label="Token Bearer de sessão"
-          />
-          <button type="submit" class="btn-secondary">Conectar</button>
-        </form>
+        <div class="workspace-menu">
+        <nav class="workspace-nav" id="workspace-nav" aria-label="Áreas de trabalho">
+          <div role="tablist" aria-label="Áreas do Relembra Studio" aria-orientation="vertical" class="tablist">
+            <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">
+              <svg class="icon" aria-hidden="true"><use href="#i-overview" /></svg>
+              <span>Visão geral</span>
+            </button>
+            <p class="nav-label" aria-hidden="true">Acervo</p>
+            <button type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-inbox" /></svg>
+              <span>Captura</span>
+              <span class="nav-count" id="nav-count-jobs" hidden></span>
+            </button>
+            <button type="button" role="tab" id="tab-search" aria-controls="panel-search" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+              <span>Pesquisa</span>
+            </button>
+            <button type="button" role="tab" id="tab-dossiers" aria-controls="panel-dossiers" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-dossier" /></svg>
+              <span>Dossiês e matrizes</span>
+            </button>
+            <p class="nav-label" aria-hidden="true">Curadoria</p>
+            <button type="button" role="tab" id="tab-promotion" aria-controls="panel-promotion" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-promote" /></svg>
+              <span>Memória curada</span>
+              <span class="nav-count" id="nav-count-facts" hidden></span>
+            </button>
+            <p class="nav-label" aria-hidden="true">Controle</p>
+            <button type="button" role="tab" id="tab-governance" aria-controls="panel-governance" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-shield" /></svg>
+              <span>Governança</span>
+            </button>
+            <button type="button" role="tab" id="tab-eval" aria-controls="panel-eval" aria-selected="false" tabindex="-1">
+              <svg class="icon" aria-hidden="true"><use href="#i-chart" /></svg>
+              <span>Avaliação e reuso</span>
+            </button>
+          </div>
+        </nav>
 
-        <fieldset class="theme-switch" aria-label="Tema de cores">
-          <legend class="sr-only">Tema de cores</legend>
-          <button type="button" data-theme-choice="system" aria-pressed="true">Sistema</button>
-          <button type="button" data-theme-choice="light" aria-pressed="false">Claro</button>
-          <button type="button" data-theme-choice="dark" aria-pressed="false">Escuro</button>
-        </fieldset>
-      </div>
-    </header>
+        <div class="sidebar-foot">
+          <a class="nav-link" href="/manual.html" target="_blank" rel="noopener">
+            <svg class="icon" aria-hidden="true"><use href="#i-book" /></svg>
+            <span>Manual do usuário</span>
+          </a>
+          <div class="session-card" id="session-card" hidden>
+            <span class="avatar" id="session-avatar" aria-hidden="true"></span>
+            <span class="session-text">
+              <span class="session-name" id="session-name"></span>
+              <span class="session-role" id="session-role"></span>
+            </span>
+            <button type="button" class="icon-btn" id="btn-sign-out">
+              <svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>
+              <span class="sr-only">Sair desta sessão</span>
+            </button>
+          </div>
+        </div>
+        </div>
+      </aside>
 
-    <nav class="workspace-nav" aria-label="Áreas de trabalho">
-      <div role="tablist" aria-label="Workspaces do Relembra Studio" class="tablist">
-        <button type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="true" tabindex="0">
-          Caixa de entrada
-        </button>
-        <button type="button" role="tab" id="tab-search" aria-controls="panel-search" aria-selected="false" tabindex="-1">
-          Pesquisa
-        </button>
-        <button type="button" role="tab" id="tab-dossiers" aria-controls="panel-dossiers" aria-selected="false" tabindex="-1">
-          Dossiês &amp; Matrizes
-        </button>
-        <button type="button" role="tab" id="tab-promotion" aria-controls="panel-promotion" aria-selected="false" tabindex="-1">
-          Promoção relembra
-        </button>
-        <button type="button" role="tab" id="tab-governance" aria-controls="panel-governance" aria-selected="false" tabindex="-1">
-          Governança &amp; Cofre
-        </button>
-        <button type="button" role="tab" id="tab-eval" aria-controls="panel-eval" aria-selected="false" tabindex="-1">
-          Eval &amp; Cemitério
-        </button>
-      </div>
-    </nav>
+      <div class="main-column">
+        <header class="topbar">
+          <div class="topbar-start">
+            <span class="conn-status" id="sse-indicator" data-state="offline">Desconectado</span>
+            <span class="chip chip-quiet" id="today-chip"></span>
+          </div>
+          <div class="topbar-end">
+            <button type="button" class="search-trigger" id="btn-search-shortcut" aria-label="Pesquisar no acervo (atalho: barra)" aria-keyshortcuts="/">
+              <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+              <span class="search-trigger-label">Pesquisar no acervo</span>
+              <kbd>/</kbd>
+            </button>
+            <fieldset class="theme-switch">
+              <legend class="sr-only">Tema de cores</legend>
+              <button type="button" data-theme-choice="system" aria-pressed="true">
+                <svg class="icon" aria-hidden="true"><use href="#i-system" /></svg>
+                <span class="sr-only">Tema do sistema</span>
+              </button>
+              <button type="button" data-theme-choice="light" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#i-sun" /></svg>
+                <span class="sr-only">Tema claro</span>
+              </button>
+              <button type="button" data-theme-choice="dark" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#i-moon" /></svg>
+                <span class="sr-only">Tema escuro</span>
+              </button>
+            </fieldset>
+            <button type="button" class="btn-primary" id="btn-capture-shortcut" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+              <span>Capturar</span>
+            </button>
+          </div>
+        </header>
 
-    <main id="main-content" class="main-shell">
-      <div id="live-status" class="status-banner" role="status" aria-live="polite">
-        Use <code>relembra-studio serve --open</code> ou cole seu token para conectar.
-      </div>
+        <main id="main-content" class="main-shell" tabindex="-1">
+          <div id="live-status" class="status-banner" role="status" aria-live="polite"></div>
 
-      <!-- 1. Inbox & Captura -->
-      <section role="tabpanel" id="panel-inbox" aria-labelledby="tab-inbox" class="workspace-panel">
-        <div class="panel-grid">
-          <section class="card" aria-labelledby="h-capture">
-            <h2 id="h-capture">Capturar referência ou nota</h2>
-            <form id="ingest-form" class="stack-form" novalidate>
-              <div class="field-row">
-                <div class="field">
-                  <label for="ingest-scope">Escopo</label>
-                  <select id="ingest-scope" name="scope" required>
-                    <option value="research/global">research/global</option>
-                    <option value="client/private">client/private</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="ingest-modality">Modalidade</label>
-                  <select id="ingest-modality" name="modality">
-                    <option value="">Auto-detectar</option>
-                    <option value="agent_note">Nota de agente</option>
-                    <option value="web_article">Artigo Web</option>
-                    <option value="link">Link</option>
-                    <option value="video">Vídeo / YouTube</option>
-                    <option value="github_repo">Repositório GitHub</option>
-                    <option value="local_doc">Documento local</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="field">
-                <label for="ingest-url">URL pública (http/https)</label>
+          <section class="connect" id="connect-stage" aria-labelledby="h-connect">
+            <div class="connect-copy">
+              <h1 id="h-connect">Entre no Studio</h1>
+              <p>
+                Cole o token que recebeu. Na máquina do Studio, <code>relembra-studio serve --open</code> já abre esta
+                página conectada.
+              </p>
+            </div>
+            <form id="auth-form" class="connect-form" novalidate>
+              <label for="bearer-token-input">Token de acesso</label>
+              <div class="connect-row">
                 <input
-                  id="ingest-url"
-                  name="url"
-                  type="url"
-                  placeholder="https://exemplo.com/artigo"
-                  aria-describedby="err-ingest-url"
+                  id="bearer-token-input"
+                  data-agent-secret
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="rsm_… ou token do dono"
+                  aria-describedby="err-token"
                 />
-                <span id="err-ingest-url" class="field-error" hidden></span>
+                <button type="submit" class="btn-primary">
+                  <svg class="icon" aria-hidden="true"><use href="#i-key" /></svg>
+                  <span>Conectar</span>
+                </button>
               </div>
-
-              <div class="field">
-                <label for="ingest-title">Título</label>
-                <input id="ingest-title" name="title" type="text" maxlength="300" />
-              </div>
-
-              <div class="field">
-                <label for="ingest-text">Texto ou Markdown da nota</label>
-                <textarea id="ingest-text" name="text" rows="4" aria-describedby="err-ingest-text"></textarea>
-                <span id="err-ingest-text" class="field-error" hidden></span>
-              </div>
-
-              <div class="field">
-                <label for="ingest-why">Por que salvar? (mín. 12 caracteres)</label>
-                <input
-                  id="ingest-why"
-                  name="whySaved"
-                  type="text"
-                  required
-                  minlength="12"
-                  aria-describedby="err-ingest-why"
-                />
-                <span id="err-ingest-why" class="field-error" hidden></span>
-              </div>
-
-              <div class="actions-row">
-                <button type="submit" class="btn-primary">Capturar no Hub</button>
-              </div>
+              <span id="err-token" class="field-error" hidden></span>
+              <p class="connect-help">
+                Não tem token? Veja <a href="/manual.html#primeiro-acesso" target="_blank" rel="noopener">Primeiro acesso</a>
+                no manual.
+              </p>
             </form>
           </section>
 
-          <section class="card" aria-labelledby="h-jobs">
-            <div class="card-head">
-              <h2 id="h-jobs">Fila de tarefas MCP</h2>
-              <button type="button" class="btn-secondary" id="btn-refresh-inbox">Atualizar</button>
+          <!-- Visão geral -->
+          <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" class="workspace-panel">
+            <div class="page-head">
+              <h1 id="overview-greeting">Visão geral</h1>
+              <button type="button" class="icon-btn" id="btn-refresh-overview">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                <span class="sr-only">Atualizar visão geral</span>
+              </button>
             </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Tarefa</th>
-                    <th>Escopo</th>
-                    <th>Modalidade</th>
-                    <th>Estado</th>
-                    <th>Estágio</th>
-                  </tr>
-                </thead>
-                <tbody id="jobs-tbody"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
 
-        <section class="card" aria-labelledby="h-artifacts">
-          <h2 id="h-artifacts">Artefatos capturados</h2>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Chave</th>
-                  <th>Título</th>
-                  <th>Modalidade</th>
-                  <th>Licença</th>
-                  <th>Estado</th>
-                  <th>Ações</th>
-                </tr>
-              </thead>
-              <tbody id="artifacts-tbody"></tbody>
-            </table>
-          </div>
-        </section>
-      </section>
+            <section class="stage" aria-labelledby="h-stats">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg></span>
+                <h2 id="h-stats">Acervo agora</h2>
+              </div>
+              <div class="stats">
+                <article class="stat">
+                  <h3 class="stat-label">
+                    <svg class="icon" aria-hidden="true"><use href="#i-bookmark" /></svg>Artefatos
+                  </h3>
+                  <p class="stat-value" id="stat-artifacts">–</p>
+                  <p class="stat-sub" id="stat-artifacts-sub"></p>
+                </article>
+                <article class="stat">
+                  <h3 class="stat-label">
+                    <svg class="icon" aria-hidden="true"><use href="#i-clock" /></svg>Tarefas
+                  </h3>
+                  <p class="stat-value" id="stat-jobs">–</p>
+                  <p class="stat-sub" id="stat-jobs-sub"></p>
+                </article>
+                <article class="stat">
+                  <h3 class="stat-label">
+                    <svg class="icon" aria-hidden="true"><use href="#i-promote" /></svg>Fatos candidatos
+                  </h3>
+                  <p class="stat-value" id="stat-facts">–</p>
+                  <p class="stat-sub" id="stat-facts-sub"></p>
+                </article>
+                <article class="stat">
+                  <h3 class="stat-label">
+                    <svg class="icon" aria-hidden="true"><use href="#i-spark" /></svg>Memórias
+                  </h3>
+                  <p class="stat-value" id="stat-memories">–</p>
+                  <p class="stat-sub" id="stat-memories-sub"></p>
+                </article>
+              </div>
+            </section>
 
-      <!-- 2. Pesquisa -->
-      <section role="tabpanel" id="panel-search" aria-labelledby="tab-search" class="workspace-panel" hidden="until-found">
-        <section class="card" aria-labelledby="h-search">
-          <h2 id="h-search">Pesquisar nas fontes autorizadas</h2>
-          <form id="search-form" class="search-bar" novalidate>
-            <div class="field grow">
-              <label for="search-query">Consulta</label>
-              <input id="search-query" name="query" type="search" required maxlength="1000" aria-describedby="err-search-query" />
-              <span id="err-search-query" class="field-error" hidden></span>
-            </div>
-            <div class="field">
-              <label for="search-scope">Escopo</label>
-              <select id="search-scope" name="scope">
-                <option value="">Todos os escopos autorizados</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="search-mode">Modo</label>
-              <select id="search-mode" name="mode">
-                <option value="lexical">Lexical (BM25)</option>
-                <option value="hybrid">Híbrido (RRF)</option>
-                <option value="semantic">Semântico</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="search-freshness">Frescor</label>
-              <select id="search-freshness" name="freshness">
-                <option value="all">Todos</option>
-                <option value="fresh_only">Apenas atualizados</option>
-              </select>
-            </div>
-            <button type="submit" class="btn-primary">Pesquisar</button>
-          </form>
-        </section>
+            <div class="overview-grid">
+              <section class="stage" aria-labelledby="h-recent">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-inbox" /></svg></span>
+                  <h2 id="h-recent">Últimas capturas</h2>
+                  <button type="button" class="icon-btn stage-link" data-goto="tab-inbox">
+                    <svg class="icon" aria-hidden="true"><use href="#i-arrow" /></svg>
+                    <span class="sr-only">Abrir Captura</span>
+                  </button>
+                </div>
+                <div class="card list-card" id="overview-recent"></div>
+              </section>
 
-        <section class="card" aria-labelledby="h-search-results">
-          <h2 id="h-search-results">Trechos recuperados</h2>
-          <div id="search-results-list" class="evidence-list"></div>
-        </section>
+              <section class="focus" id="focus-card" aria-labelledby="h-focus">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-spark" /></svg></span>
+                  <h2 id="h-focus">Em foco</h2>
+                </div>
+                <div class="focus-body" id="focus-body"></div>
+              </section>
 
-        <section class="card" aria-labelledby="h-relembra-results">
-          <h2 id="h-relembra-results">Memórias recuperadas (relembra Layer 3)</h2>
-          <div id="relembra-results-list" class="evidence-list"></div>
-        </section>
-      </section>
-
-      <!-- 3. Dossiês & Matrizes -->
-      <section role="tabpanel" id="panel-dossiers" aria-labelledby="tab-dossiers" class="workspace-panel" hidden="until-found">
-        <div class="panel-grid">
-          <section class="card" aria-labelledby="h-dossiers-list">
-            <div class="card-head">
-              <h2 id="h-dossiers-list">Dossiês compilados</h2>
-              <button type="button" class="btn-secondary" id="btn-reload-dossiers">Atualizar</button>
-            </div>
-            <div id="dossiers-list" class="evidence-list"></div>
-          </section>
-
-          <section class="card" aria-labelledby="h-matrices-list">
-            <h2 id="h-matrices-list">Matrizes comparativas</h2>
-            <div id="matrices-list" class="evidence-list"></div>
-          </section>
-        </div>
-      </section>
-
-      <!-- 4. Promoção relembra -->
-      <section role="tabpanel" id="panel-promotion" aria-labelledby="tab-promotion" class="workspace-panel" hidden="until-found">
-        <div class="panel-grid">
-          <section class="card" aria-labelledby="h-facts-queue">
-            <div class="card-head">
-              <h2 id="h-facts-queue">Candidatos a memória curada</h2>
-              <button type="button" class="btn-secondary" id="btn-reload-facts">Atualizar</button>
-            </div>
-            <div id="facts-list" class="evidence-list"></div>
-          </section>
-
-          <section class="card" aria-labelledby="h-wake-preview">
-            <div class="card-head">
-              <h2 id="h-wake-preview">Prévia Layer 3 (wake)</h2>
-              <button type="button" class="btn-secondary" id="btn-reload-wake">Carregar wake</button>
-            </div>
-            <pre id="wake-output" class="code-box"></pre>
-          </section>
-        </div>
-      </section>
-
-      <!-- 5. Governança & Cofre -->
-      <section role="tabpanel" id="panel-governance" aria-labelledby="tab-governance" class="workspace-panel" hidden="until-found">
-        <div class="panel-grid">
-          <section class="card" aria-labelledby="h-policies">
-            <h2 id="h-policies">Políticas por escopo</h2>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Escopo</th>
-                    <th>Fetch externo</th>
-                    <th>APIs externas</th>
-                    <th>Clean-room</th>
-                    <th>Ação</th>
-                  </tr>
-                </thead>
-                <tbody id="policies-tbody"></tbody>
-              </table>
+              <section class="stage" aria-labelledby="h-scopes">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg></span>
+                  <h2 id="h-scopes">Seus escopos</h2>
+                </div>
+                <div class="card list-card" id="overview-scopes"></div>
+              </section>
             </div>
           </section>
 
-          <section class="card" aria-labelledby="h-audit">
-            <h2 id="h-audit">Auditoria recente</h2>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Ação</th>
-                    <th>Escopo</th>
-                    <th>Ator</th>
-                    <th>Resultados</th>
-                    <th>Detalhe</th>
-                  </tr>
-                </thead>
-                <tbody id="audit-tbody"></tbody>
-              </table>
+          <!-- Captura -->
+          <section role="tabpanel" id="panel-inbox" aria-labelledby="tab-inbox" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Captura</h1>
+              <button type="button" class="btn-secondary" id="btn-refresh-inbox">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            <div class="split">
+              <section class="stage" aria-labelledby="h-capture" id="capture-stage">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg></span>
+                  <h2 id="h-capture">Nova referência ou nota</h2>
+                </div>
+                <form id="ingest-form" class="card stack-form" novalidate>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="ingest-scope">Escopo</label>
+                      <select id="ingest-scope" name="scope" required></select>
+                    </div>
+                    <div class="field">
+                      <label for="ingest-modality">Tipo</label>
+                      <select id="ingest-modality" name="modality">
+                        <option value="">Detectar automaticamente</option>
+                        <option value="agent_note">Nota de agente</option>
+                        <option value="web_article">Artigo web</option>
+                        <option value="link">Link</option>
+                        <option value="video">Vídeo ou YouTube</option>
+                        <option value="github_repo">Repositório GitHub</option>
+                        <option value="local_doc">Documento local</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="ingest-url">URL pública</label>
+                    <input
+                      id="ingest-url"
+                      name="url"
+                      type="url"
+                      inputmode="url"
+                      placeholder="https://exemplo.com/artigo"
+                      aria-describedby="err-ingest-url hint-ingest-url"
+                    />
+                    <span id="hint-ingest-url" class="field-hint">Deixe vazio para salvar só uma nota.</span>
+                    <span id="err-ingest-url" class="field-error" hidden></span>
+                  </div>
+                  <div class="field">
+                    <label for="ingest-title">Título</label>
+                    <input id="ingest-title" name="title" type="text" maxlength="300" />
+                  </div>
+                  <div class="field">
+                    <label for="ingest-text">Texto ou Markdown</label>
+                    <textarea id="ingest-text" name="text" rows="5" aria-describedby="err-ingest-text"></textarea>
+                    <span id="err-ingest-text" class="field-error" hidden></span>
+                  </div>
+                  <div class="field">
+                    <label for="ingest-why">Por que salvar</label>
+                    <input
+                      id="ingest-why"
+                      name="whySaved"
+                      type="text"
+                      required
+                      minlength="12"
+                      aria-describedby="err-ingest-why hint-ingest-why"
+                    />
+                    <span id="hint-ingest-why" class="field-hint">Pelo menos 12 caracteres: o motivo volta junto em toda busca.</span>
+                    <span id="err-ingest-why" class="field-error" hidden></span>
+                  </div>
+                  <div class="actions-row">
+                    <button type="submit" class="btn-primary">Capturar</button>
+                  </div>
+                </form>
+                <p class="card empty-note" id="capture-readonly" hidden>
+                  Sua conta só tem leitura nos escopos concedidos. Para capturar, peça acesso de escrita a quem administra o
+                  Studio.
+                </p>
+              </section>
+
+              <section class="stage" aria-labelledby="h-jobs">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock" /></svg></span>
+                  <h2 id="h-jobs">Fila de tarefas</h2>
+                </div>
+                <div class="card table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Tarefa</th>
+                        <th scope="col">Escopo</th>
+                        <th scope="col">Tipo</th>
+                        <th scope="col">Estado</th>
+                        <th scope="col">Etapa</th>
+                      </tr>
+                    </thead>
+                    <tbody id="jobs-tbody"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <section class="stage" aria-labelledby="h-artifacts">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-bookmark" /></svg></span>
+                <h2 id="h-artifacts">Artefatos capturados</h2>
+              </div>
+              <div class="card table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Título</th>
+                      <th scope="col">Chave</th>
+                      <th scope="col">Tipo</th>
+                      <th scope="col">Licença</th>
+                      <th scope="col">Frescor</th>
+                      <th scope="col"><span class="sr-only">Ações</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="artifacts-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </section>
+
+          <!-- Pesquisa -->
+          <section role="tabpanel" id="panel-search" aria-labelledby="tab-search" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Pesquisa</h1>
+            </div>
+            <section class="stage" aria-labelledby="h-search">
+              <h2 id="h-search" class="sr-only">Consulta</h2>
+              <form id="search-form" class="card search-bar" novalidate>
+                <div class="field grow">
+                  <label for="search-query">Consulta</label>
+                  <input
+                    id="search-query"
+                    name="query"
+                    type="search"
+                    required
+                    maxlength="1000"
+                    placeholder="Ex.: política de reajuste anual"
+                    aria-describedby="err-search-query"
+                  />
+                  <span id="err-search-query" class="field-error" hidden></span>
+                </div>
+                <div class="field">
+                  <label for="search-scope">Escopo</label>
+                  <select id="search-scope" name="scope">
+                    <option value="">Todos os escopos</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="search-mode">Modo</label>
+                  <select id="search-mode" name="mode">
+                    <option value="lexical">Lexical (BM25)</option>
+                    <option value="hybrid">Híbrido (RRF)</option>
+                    <option value="semantic">Semântico</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="search-freshness">Frescor</label>
+                  <select id="search-freshness" name="freshness">
+                    <option value="all">Todos</option>
+                    <option value="fresh_only">Só atualizados</option>
+                  </select>
+                </div>
+                <button type="submit" class="btn-primary">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+                  <span>Pesquisar</span>
+                </button>
+              </form>
+            </section>
+
+            <div class="split">
+              <section class="stage" aria-labelledby="h-search-results">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-bookmark" /></svg></span>
+                  <h2 id="h-search-results">Trechos do acervo</h2>
+                  <span class="chip chip-quiet" id="search-count" hidden></span>
+                </div>
+                <div id="search-results-list" class="evidence-list"></div>
+              </section>
+
+              <section class="stage" aria-labelledby="h-relembra-results">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-spark" /></svg></span>
+                  <h2 id="h-relembra-results">Memórias curadas</h2>
+                  <span class="chip chip-quiet" id="memory-count" hidden></span>
+                </div>
+                <div id="relembra-results-list" class="evidence-list"></div>
+              </section>
             </div>
           </section>
-        </div>
-      </section>
 
-      <!-- 6. Eval & Cemitério -->
-      <section role="tabpanel" id="panel-eval" aria-labelledby="tab-eval" class="workspace-panel" hidden="until-found">
-        <section class="card" aria-labelledby="h-eval">
-          <div class="card-head">
-            <h2 id="h-eval">Suíte de avaliação (40 perguntas × 13 categorias)</h2>
-            <button type="button" class="btn-primary" id="btn-run-eval">Executar avaliação</button>
-          </div>
-          <div id="eval-summary" class="metrics-strip"></div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Execução</th>
-                  <th>Hub BM25</th>
-                  <th>Baseline grep</th>
-                  <th>Precisão citação</th>
-                  <th>Abstenção F1</th>
-                  <th>McNemar p</th>
-                </tr>
-              </thead>
-              <tbody id="eval-runs-tbody"></tbody>
-            </table>
-          </div>
-        </section>
+          <!-- Dossiês e matrizes -->
+          <section role="tabpanel" id="panel-dossiers" aria-labelledby="tab-dossiers" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Dossiês e matrizes</h1>
+              <button type="button" class="btn-secondary" id="btn-reload-dossiers">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                <span>Atualizar</span>
+              </button>
+            </div>
+            <div class="split">
+              <section class="stage" aria-labelledby="h-dossiers-list">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-dossier" /></svg></span>
+                  <h2 id="h-dossiers-list">Dossiês</h2>
+                </div>
+                <div id="dossiers-list" class="evidence-list"></div>
+              </section>
+              <section class="stage" aria-labelledby="h-matrices-list">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg></span>
+                  <h2 id="h-matrices-list">Matrizes comparativas</h2>
+                </div>
+                <div id="matrices-list" class="evidence-list"></div>
+              </section>
+            </div>
+          </section>
 
-        <section class="card" aria-labelledby="h-cemetery">
-          <h2 id="h-cemetery">Cemitério de links e trilha de purga</h2>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Escopo</th>
-                  <th>Modalidade</th>
-                  <th>Total</th>
-                  <th>Reutilizados</th>
-                  <th>Taxa de reuso</th>
-                </tr>
-              </thead>
-              <tbody id="cemetery-tbody"></tbody>
-            </table>
-          </div>
-        </section>
-      </section>
-    </main>
+          <!-- Memória curada -->
+          <section role="tabpanel" id="panel-promotion" aria-labelledby="tab-promotion" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Memória curada</h1>
+              <button type="button" class="btn-secondary" id="btn-reload-facts">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                <span>Atualizar</span>
+              </button>
+            </div>
+            <div class="split">
+              <section class="stage" aria-labelledby="h-facts-queue">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-promote" /></svg></span>
+                  <h2 id="h-facts-queue">Fatos candidatos</h2>
+                </div>
+                <div id="facts-list" class="evidence-list"></div>
+              </section>
+              <section class="stage" aria-labelledby="h-wake-preview">
+                <div class="stage-head">
+                  <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-spark" /></svg></span>
+                  <h2 id="h-wake-preview">O que os agentes recebem ao acordar</h2>
+                  <button type="button" class="icon-btn" id="btn-reload-wake">
+                    <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                    <span class="sr-only">Recarregar prévia do wake</span>
+                  </button>
+                </div>
+                <pre id="wake-output" class="card code-box"></pre>
+              </section>
+            </div>
+          </section>
 
-    <!-- Native modal <dialog> for Zoom Evidência -->
+          <!-- Governança -->
+          <section role="tabpanel" id="panel-governance" aria-labelledby="tab-governance" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Governança</h1>
+            </div>
+            <section class="stage" aria-labelledby="h-policies">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield" /></svg></span>
+                <h2 id="h-policies">Políticas por escopo</h2>
+              </div>
+              <div class="card table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Escopo</th>
+                      <th scope="col">Busca externa</th>
+                      <th scope="col">APIs externas</th>
+                      <th scope="col">Licenças</th>
+                      <th scope="col"><span class="sr-only">Ação</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="policies-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+            <section class="stage" aria-labelledby="h-audit">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock" /></svg></span>
+                <h2 id="h-audit">Auditoria recente</h2>
+              </div>
+              <div class="card table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Ação</th>
+                      <th scope="col">Escopo</th>
+                      <th scope="col">Quem</th>
+                      <th scope="col">Resultados</th>
+                      <th scope="col">Detalhe</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </section>
+
+          <!-- Avaliação e reuso -->
+          <section role="tabpanel" id="panel-eval" aria-labelledby="tab-eval" class="workspace-panel" hidden="until-found">
+            <div class="page-head">
+              <h1>Avaliação e reuso</h1>
+            </div>
+            <section class="stage owner-only" aria-labelledby="h-eval">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart" /></svg></span>
+                <h2 id="h-eval">Suíte de avaliação</h2>
+                <button type="button" class="btn-primary" id="btn-run-eval">Executar avaliação</button>
+              </div>
+              <div id="eval-summary" class="metrics-strip"></div>
+              <div class="card table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Execução</th>
+                      <th scope="col">Hub BM25</th>
+                      <th scope="col">Baseline grep</th>
+                      <th scope="col">Precisão de citação</th>
+                      <th scope="col">Abstenção F1</th>
+                      <th scope="col">McNemar p</th>
+                    </tr>
+                  </thead>
+                  <tbody id="eval-runs-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+            <section class="stage" aria-labelledby="h-cemetery">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg></span>
+                <h2 id="h-cemetery">Reuso do acervo</h2>
+              </div>
+              <div class="card table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Escopo</th>
+                      <th scope="col">Tipo</th>
+                      <th scope="col">Total</th>
+                      <th scope="col">Reutilizados</th>
+                      <th scope="col">Taxa de reuso</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cemetery-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </section>
+        </main>
+      </div>
+    </div>
+
     <dialog id="zoom-dialog" aria-modal="true" aria-labelledby="zoom-dialog-title">
       <div class="dialog-head">
         <h2 id="zoom-dialog-title">Evidência completa</h2>
-        <button type="button" class="btn-secondary" id="zoom-close-btn" autofocus>Fechar</button>
+        <button type="button" class="icon-btn" id="zoom-close-btn" autofocus>
+          <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+          <span class="sr-only">Fechar</span>
+        </button>
       </div>
       <div id="zoom-dialog-body" class="dialog-body"></div>
     </dialog>
 
-    <!-- Native modal <dialog> for Verifiable Purge -->
     <dialog id="purge-dialog" aria-modal="true" aria-labelledby="purge-dialog-title">
       <div class="dialog-head">
-        <h2 id="purge-dialog-title">Confirmar apagamento verificável</h2>
+        <h2 id="purge-dialog-title">Apagar de forma verificável</h2>
       </div>
-      <form id="purge-form" class="stack-form" novalidate>
+      <form id="purge-form" class="dialog-body stack-form" novalidate>
         <p id="purge-plan-summary" class="muted-text" data-agent-hidden></p>
         <div class="field">
-          <label for="purge-token-input">Token de confirmação</label>
+          <label for="purge-token-input">Código de confirmação</label>
           <input
             id="purge-token-input"
             data-agent-secret
@@ -378,6 +648,7 @@
             type="text"
             required
             autocomplete="off"
+            spellcheck="false"
             aria-describedby="err-purge-token"
           />
           <span id="err-purge-token" class="field-error" hidden></span>

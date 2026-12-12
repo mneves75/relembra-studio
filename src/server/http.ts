@@ -19,7 +19,7 @@ import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
-import type { OrgDirectory } from "../org/directory.js";
+import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
   LicenseFirewallError,
   type TokenPolicyStore,
@@ -81,6 +81,11 @@ const STATIC_MIME: Readonly<Record<string, string>> = {
   "/styles.css": "text/css; charset=utf-8",
   "/app.js": "application/javascript; charset=utf-8",
   "/theme-init.js": "application/javascript; charset=utf-8",
+  "/manual.html": "text/html; charset=utf-8",
+  "/manual.css": "text/css; charset=utf-8",
+  "/manual.js": "application/javascript; charset=utf-8",
+  "/session-handoff.js": "application/javascript; charset=utf-8",
+  "/fonts/inter-tight.woff2": "font/woff2",
 };
 
 function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
@@ -162,6 +167,11 @@ export interface StudioHttpServerOptions {
    * launch codes keep working on loopback and are refused there.
    */
   readonly publicOrigin?: string | undefined;
+  /**
+   * Also serve the web console and manual on the public origin. Off by default. The console there
+   * only works with member tokens: owner and agent tokens and launch codes stay loopback-only.
+   */
+  readonly publicUi?: boolean | undefined;
 }
 
 export interface StudioHttpServerHandle {
@@ -185,6 +195,10 @@ export async function startStudioHttpServer(
 
   const publicSite =
     options.publicOrigin === undefined ? null : parsePublicOrigin(options.publicOrigin);
+  if (options.publicUi === true && publicSite === null) {
+    throw new Error("publicUi requires publicOrigin");
+  }
+  const servePublicUi = options.publicUi === true;
   const org = options.orgDirectory;
 
   // Member access can change at any time, from this process or from the CLI in another one.
@@ -323,8 +337,8 @@ export async function startStudioHttpServer(
 
       // Serve static UI routes on /
       if (method === "GET" && (pathname === "/" || pathname in STATIC_MIME)) {
-        if (viaPublic) {
-          // The web UI is the owner's console; the public origin serves the API and MCP only.
+        if (viaPublic && !servePublicUi) {
+          // Without the opt-in the public origin serves the API and MCP only.
           sendJson(res, 404, { error: "not_found" });
           return;
         }
@@ -492,8 +506,13 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/me") {
+        // A member sees their own display name so the console can greet them; nothing else leaks.
+        const member = principal.id.startsWith(ORG_MEMBER_PRINCIPAL_PREFIX)
+          ? org?.getMember(principal.id.slice(ORG_MEMBER_PRINCIPAL_PREFIX.length))
+          : undefined;
         sendJson(res, 200, {
           id: principal.id,
+          displayName: member?.displayName ?? null,
           actorKind: principal.actorKind,
           trustCeiling: principal.trustCeiling,
           cleanRoomMode: principal.cleanRoomMode,

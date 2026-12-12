@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import type { OrgAccess, OrgDirectory, OrgMemberInput, OrgTokenKind } from "../org/directory.js";
 
 const MAX_CSV_BYTES = 8 * 1024 * 1024;
-const VALUELESS_FLAGS: ReadonlySet<string> = new Set(["--use-relembra"]);
 
 export const ORG_HELP = `  org member add --email e --name n [--teams a;b]   Cadastra uma pessoa
   org member import --csv arquivo.csv            Importa email,name,teams (times separados por ;)
@@ -86,19 +85,6 @@ function splitTeams(raw: string): string[] {
     .filter((slug) => slug !== "");
 }
 
-function positionals(argv: readonly string[], from: number): string[] {
-  const out: string[] = [];
-  for (let i = from; i < argv.length; i += 1) {
-    const arg = argv[i] as string;
-    if (!arg.startsWith("--")) {
-      out.push(arg);
-    } else if (!arg.includes("=") && !VALUELESS_FLAGS.has(arg)) {
-      i += 1;
-    }
-  }
-  return out;
-}
-
 /** Runs one `org ...` command and returns its JSON-serializable result. */
 export function runOrgCommand(
   org: OrgDirectory,
@@ -113,7 +99,7 @@ export function runOrgCommand(
     return value;
   };
   const target = (name: string): string => {
-    const value = flag(name) ?? positionals(argv, 3)[0];
+    const value = flag(name) ?? argv[3];
     if (value === undefined || value.trim() === "") {
       throw new Error(`org ${group} ${action} needs a ${name}`);
     }

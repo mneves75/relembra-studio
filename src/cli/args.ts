@@ -1,0 +1,62 @@
+// Consume each option value once, even when it looks like another option.
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--access",
+  "--agent-token",
+  "--browser",
+  "--budget",
+  "--confirm",
+  "--csv",
+  "--db",
+  "--email",
+  "--file",
+  "--idle-days",
+  "--kind",
+  "--label",
+  "--limit",
+  "--member",
+  "--modality",
+  "--name",
+  "--offset",
+  "--op-id",
+  "--port",
+  "--public-origin",
+  "--scope",
+  "--slug",
+  "--status",
+  "--team",
+  "--teams",
+  "--text",
+  "--title",
+  "--token",
+  "--ttl-days",
+  "--url",
+  "--vault",
+  "--why",
+  "--why-saved",
+]);
+
+export function parseArgs(args: readonly string[]) {
+  const argv: string[] = [];
+  const flags = new Set<string>();
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (!arg.startsWith("--")) {
+      argv.push(arg);
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    const key = eq < 0 ? arg : arg.slice(0, eq);
+    if (VALUE_FLAGS.has(key)) {
+      const value = eq < 0 ? args[++i] : arg.slice(eq + 1);
+      if (value !== undefined && !values.has(key)) values.set(key, value);
+    } else if (eq < 0) {
+      flags.add(key);
+    }
+  }
+  return {
+    argv,
+    flag: (name: string) => values.get(`--${name}`),
+    hasFlag: (name: string) => flags.has(`--${name}`),
+  };
+}

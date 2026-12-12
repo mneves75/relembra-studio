@@ -15,30 +15,17 @@ import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../secur
 import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
+import { parseArgs } from "./args.js";
 import { ORG_HELP, runOrgCommand } from "./org.js";
 
-function getFlag(argv: readonly string[], name: string): string | undefined {
-  const idx = argv.indexOf(`--${name}`);
-  if (idx !== -1 && idx + 1 < argv.length) {
-    return argv[idx + 1];
-  }
-  const eq = argv.find((a) => a.startsWith(`--${name}=`));
-  if (eq) return eq.slice(name.length + 3);
-  return undefined;
-}
-
-function hasFlag(argv: readonly string[], name: string): boolean {
-  return argv.includes(`--${name}`);
-}
-
-function resolvePaths(argv: readonly string[]): {
+function resolvePaths({ flag, hasFlag }: ReturnType<typeof parseArgs>): {
   readonly dbPath: string;
   readonly vaultDir: string;
 } {
   const studioHome = join(homedir(), ".relembra-studio");
-  const useRelembra = hasFlag(argv, "use-relembra");
+  const useRelembra = hasFlag("use-relembra");
   const relembraHome = process.env["RELEMBRA_HOME"] ?? join(homedir(), ".relembra");
-  const explicitDb = getFlag(argv, "db");
+  const explicitDb = flag("db");
   const dbPath = resolve(
     explicitDb ??
       (useRelembra
@@ -46,7 +33,7 @@ function resolvePaths(argv: readonly string[]): {
         : (process.env["RELEMBRA_STUDIO_DB"] ?? join(studioHome, "studio.db"))),
   );
   const vaultDir = resolve(
-    getFlag(argv, "vault") ??
+    flag("vault") ??
       process.env["RELEMBRA_STUDIO_VAULT"] ??
       join(useRelembra ? studioHome : dirname(dbPath), "vault"),
   );
@@ -125,7 +112,7 @@ Uso:
 Comandos:
   init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
-        [--public-origin https://brain.empresa.com]
+        [--public-origin https://brain.empresa.com [--public-ui]]
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
   mcp [--scope research/global] [--use-relembra | --db ...]
                                                Executa transporte MCP 2026-07-28 via stdio
@@ -144,20 +131,21 @@ ${ORG_HELP}
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const cmd = argv[0];
+  const cmd = process.argv[2];
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     printHelp();
     return;
   }
 
-  const { dbPath, vaultDir } = resolvePaths(argv);
-  const scope = getFlag(argv, "scope") ?? "research/global";
+  const options = parseArgs(process.argv.slice(2));
+  const { argv, flag, hasFlag } = options;
+  const { dbPath, vaultDir } = resolvePaths(options);
+  const scope = flag("scope") ?? "research/global";
   const agentScopes = [...new Set(["research/global", scope])];
 
   if (cmd === "mcp-config") {
-    const port = getFlag(argv, "port") ?? "4318";
+    const port = flag("port") ?? "4318";
     const snippet = {
       mcpServers: {
         "relembra-studio-stdio": {
@@ -184,11 +172,7 @@ async function main(): Promise<void> {
       case "init": {
         const integrity = studioDb.checkIntegrity();
         console.log(
-          JSON.stringify(
-            { ok: true, dbPath, vaultDir, integrity },
-            null,
-            hasFlag(argv, "json") ? 0 : 2,
-          ),
+          JSON.stringify({ ok: true, dbPath, vaultDir, integrity }, null, hasFlag("json") ? 0 : 2),
         );
         return;
       }
@@ -217,12 +201,12 @@ async function main(): Promise<void> {
       }
 
       case "add": {
-        const url = getFlag(argv, "url");
-        const filePath = getFlag(argv, "file");
-        const text = getFlag(argv, "text");
-        const title = getFlag(argv, "title");
-        const whySaved = getFlag(argv, "why") ?? getFlag(argv, "why-saved");
-        const modality = getFlag(argv, "modality") as Modality | undefined;
+        const url = flag("url");
+        const filePath = flag("file");
+        const text = flag("text");
+        const title = flag("title");
+        const whySaved = flag("why") ?? flag("why-saved");
+        const modality = flag("modality") as Modality | undefined;
         if (!whySaved) {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
@@ -230,13 +214,13 @@ async function main(): Promise<void> {
         const runner = new IngestJobRunner({
           hub,
           defaultRuntime: {
-            ...(hasFlag(argv, "allow-loopback") ? { allowLoopbackForTests: true } : {}),
+            ...(hasFlag("allow-loopback") ? { allowLoopbackForTests: true } : {}),
             ...(allowedImportDirs ? { allowedImportDirs } : {}),
           },
         });
         const res = await runner.submitAndWait(owner, {
           scope,
-          opId: getFlag(argv, "op-id") ?? `cli_${Date.now()}`,
+          opId: flag("op-id") ?? `cli_${Date.now()}`,
           modality,
           url,
           filePath,
@@ -249,9 +233,9 @@ async function main(): Promise<void> {
       }
 
       case "search": {
-        const query = argv.slice(1).find((a) => !a.startsWith("--"));
+        const query = argv[1];
         if (!query) throw new Error("search <query> requires query string");
-        const limit = Number.parseInt(getFlag(argv, "limit") ?? "10", 10);
+        const limit = Number.parseInt(flag("limit") ?? "10", 10);
         const res = await hub.search(owner, {
           query,
           scopes: owner.readable,
@@ -262,9 +246,9 @@ async function main(): Promise<void> {
       }
 
       case "brief": {
-        const topic = argv.slice(1).find((a) => !a.startsWith("--"));
+        const topic = argv[1];
         if (!topic) throw new Error("brief <topic> requires topic string");
-        const budget = Number.parseInt(getFlag(argv, "budget") ?? "9500", 10);
+        const budget = Number.parseInt(flag("budget") ?? "9500", 10);
         const searchRes = await hub.search(owner, {
           query: topic,
           scopes: owner.readable,
@@ -293,7 +277,7 @@ async function main(): Promise<void> {
         if (!artifactId)
           throw new Error("purge <artifactId> [--confirm TOKEN] requires artifactId");
         const plan = hub.planPurge(owner, artifactId);
-        const confirm = getFlag(argv, "confirm");
+        const confirm = flag("confirm");
         if (!confirm) {
           console.log(JSON.stringify({ mode: "dry_run_plan", plan }, null, 2));
           return;
@@ -312,7 +296,7 @@ async function main(): Promise<void> {
       case "mcp": {
         const runner = new IngestJobRunner({ hub });
         const dispatcher = new StudioMcpDispatcher({ hub, runner });
-        const principal = hasFlag(argv, "owner") ? owner : buildAgentPrincipal(agentScopes);
+        const principal = hasFlag("owner") ? owner : buildAgentPrincipal(agentScopes);
         await new Promise<void>((resolveDone) => {
           startMcpStdioTransport({
             dispatcher,
@@ -325,20 +309,18 @@ async function main(): Promise<void> {
 
       case "org": {
         const org = new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` });
-        console.log(
-          JSON.stringify(
-            runOrgCommand(org, argv, (name) => getFlag(argv, name)),
-            null,
-            2,
-          ),
-        );
+        console.log(JSON.stringify(runOrgCommand(org, argv, flag), null, 2));
         return;
       }
 
       case "serve": {
-        const port = Number.parseInt(getFlag(argv, "port") ?? "4318", 10);
-        const publicOrigin = getFlag(argv, "public-origin");
-        const rawOwner = getFlag(argv, "token") ?? process.env["RELEMBRA_STUDIO_TOKEN"];
+        const port = Number.parseInt(flag("port") ?? "4318", 10);
+        const publicOrigin = flag("public-origin");
+        const publicUi = hasFlag("public-ui");
+        if (publicUi && publicOrigin === undefined) {
+          throw new Error("--public-ui requires --public-origin");
+        }
+        const rawOwner = flag("token") ?? process.env["RELEMBRA_STUDIO_TOKEN"];
         let ownerToken: string;
         if (rawOwner !== undefined) {
           ownerToken = rawOwner.trim();
@@ -348,7 +330,7 @@ async function main(): Promise<void> {
         } else {
           ownerToken = generateCsprngToken();
         }
-        const rawAgent = getFlag(argv, "agent-token") ?? process.env["RELEMBRA_STUDIO_AGENT_TOKEN"];
+        const rawAgent = flag("agent-token") ?? process.env["RELEMBRA_STUDIO_AGENT_TOKEN"];
         let mcpAgentToken: string;
         if (rawAgent !== undefined) {
           mcpAgentToken = rawAgent.trim();
@@ -378,12 +360,13 @@ async function main(): Promise<void> {
           },
           orgDirectory: new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` }),
           publicOrigin,
+          publicUi,
         });
-        const launchedBrowser = hasFlag(argv, "open");
+        const launchedBrowser = hasFlag("open");
         if (launchedBrowser) {
           const code = handle.issueLaunchCode(ownerToken, 60_000);
           const browserUrl = `${handle.url}/auth/launch?code=${encodeURIComponent(code)}`;
-          const browserChoice = (getFlag(argv, "browser") ?? "").toLowerCase();
+          const browserChoice = (flag("browser") ?? "").toLowerCase();
           const chromeApp = "/Applications/Google Chrome.app";
           const openArgs =
             browserChoice === "chrome" && existsSync(chromeApp)
@@ -396,7 +379,7 @@ async function main(): Promise<void> {
           JSON.stringify({
             status: "listening",
             url: handle.url,
-            ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+            ...(publicOrigin !== undefined ? { publicOrigin, publicUi } : {}),
             dbPath,
             vaultDir,
             tokenHint: formatTokenHint(ownerToken),
@@ -409,7 +392,7 @@ async function main(): Promise<void> {
           }),
         );
         // Never print raw CSPRNG secret tokens in logs unless --print-token is explicitly passed by local caller!
-        if (hasFlag(argv, "print-token")) {
+        if (hasFlag("print-token")) {
           const printPayload: Record<string, unknown> = {
             bearerToken: ownerToken,
             ownerBearerToken: ownerToken,

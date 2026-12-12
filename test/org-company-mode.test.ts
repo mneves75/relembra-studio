@@ -330,6 +330,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
           readable: [SCOPE_ALL, SCOPE_POA],
           writable: [SCOPE_POA],
           owned: [],
+          displayName: "Ana Souza",
         });
         const brunoMe = await api(srv, c.brunoToken, "GET", "/api/me");
         expect((brunoMe.json as { actorKind: string }).actorKind).toBe("human");

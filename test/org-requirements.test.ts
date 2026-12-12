@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseArgs } from "../src/cli/args.js";
 import { runOrgCommand } from "../src/cli/org.js";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
 import { openStudioDatabase } from "../src/db/database.js";
@@ -565,15 +566,6 @@ describe("company mode requirements (written by an independent review)", () => {
 });
 
 describe("org CLI parsing (in-process runOrgCommand)", () => {
-  function cliFlag(argv: readonly string[]) {
-    // same semantics as src/cli/main.ts getFlag
-    return (name: string): string | undefined => {
-      const idx = argv.indexOf(`--${name}`);
-      if (idx !== -1 && idx + 1 < argv.length) return argv[idx + 1];
-      const eq = argv.find((a) => a.startsWith(`--${name}=`));
-      return eq ? eq.slice(name.length + 3) : undefined;
-    };
-  }
   async function withOrg(fn: (org: OrgDirectory, dir: string) => void) {
     const dir = mkdtempSync(join(tmpdir(), "rst-review-cli-"));
     const db = openStudioDatabase({ dbPath: join(dir, "s.db"), vaultDir: join(dir, "v") });
@@ -584,7 +576,10 @@ describe("org CLI parsing (in-process runOrgCommand)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
-  const run = (org: OrgDirectory, argv: string[]) => runOrgCommand(org, argv, cliFlag(argv));
+  const run = (org: OrgDirectory, args: string[]) => {
+    const { argv, flag } = parseArgs(args);
+    return runOrgCommand(org, argv, flag);
+  };
 
   test("R10 CSV: BOM, CRLF, quoted commas and quotes, blank lines, reimport is additive", async () => {
     await withOrg((org, dir) => {
