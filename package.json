@@ -29,17 +29,20 @@
     "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
-    "test": "bun test --timeout 20000",
+    "test": "bun test --parallel=4 --timeout 20000",
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
-    "dev": "bun run src/cli/main.ts"
+    "dev": "bun run src/cli/main.ts",
+    "measure:ui": "node scripts/measure-ui.mjs"
   },
   "dependencies": {
     "relembra": "1.0.0-beta.15"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.7",
-    "@types/bun": "1.4.4",
-    "@types/node": "^24.0.0",
+    "@biomejs/biome": "2.6.10",
+    "@types/bun": "1.4.5",
+    "@types/node": "26.6.12",
+    "@ui-sdk/core": "0.1.0-beta.25",
+    "playwright-core": "1.66.0",
     "typescript": "7.0.2"
   }
 }
