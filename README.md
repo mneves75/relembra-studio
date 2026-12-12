@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.3.3`)
+# Relembra Studio (`v0.4.0`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
 
@@ -75,13 +75,30 @@ relembra-studio serve --port 4318 --public-origin https://brain.empresa.com
 sqlite3 ~/.relembra/relembra.db ".backup '~/.relembra-studio/backups/relembra-pre-studio.db'" && chmod 0600 ~/.relembra-studio/backups/relembra-pre-studio.db
 ```
 
+## Desempenho e recuperação
+
+O console carrega os dados da aba visível e dos contadores compartilhados. Usa
+`/api/events?view=signals` para receber avisos de mudança. A rota sem esse parâmetro
+continua enviando eventos completos. O servidor mantém uma cópia dos arquivos estáticos
+em memória. Reinicie o servidor após editar a interface e rode o build novamente se
+estiver usando `dist`.
+
+Uma decisão concorrente ou já concluída devolve HTTP 409. Se uma promoção foi
+interrompida, pare os demais processos que escrevem no banco antes de seguir o
+[procedimento de recuperação](docs/formal/README.md#recover-an-interrupted-fact-review).
+O endpoint de retomada também retoma apagamentos pendentes.
+
 ## Verificações
 
 ```sh
 env -u NODE_OPTIONS bun run build
 env -u NODE_OPTIONS bun run typecheck
 env -u NODE_OPTIONS bun run lint
-env -u NODE_OPTIONS bun test
+env -u NODE_OPTIONS bun run test
 env -u NODE_OPTIONS bun run test:node
-gitleaks git .
+env -u NODE_OPTIONS bun run measure:ui 3
+gitleaks git --redact .
 ```
+
+O teste de interface requer Google Chrome instalado. Usa dados sintéticos em um banco
+temporário. Consulte as [medições de rede e estabilidade visual](docs/performance.md).

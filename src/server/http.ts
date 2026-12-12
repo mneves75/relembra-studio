@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ import {
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
+import { createAssetSender } from "./assets.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -285,6 +286,8 @@ export async function startStudioHttpServer(
     return { hosts, origins };
   };
 
+  const uiDir = resolveUiDir();
+  const sendAsset = uiDir && createAssetSender(uiDir);
   const server = createServer(async (req, res) => {
     try {
       const rawHost = req.headers["host"];
@@ -340,25 +343,17 @@ export async function startStudioHttpServer(
           return;
         }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
-        const uiDir = resolveUiDir();
         applySecurityHeaders(res, true);
-        if (!uiDir) {
+        if (!sendAsset) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
           res.end(
             "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Relembra Studio</title></head><body><h1>Relembra Studio</h1></body></html>",
           );
           return;
         }
-        const diskFile = join(uiDir, assetPath.slice(1));
-        if (!existsSync(diskFile)) {
+        if (!sendAsset(req, res, assetPath, STATIC_MIME[assetPath] ?? "application/octet-stream")) {
           sendJson(res, 404, { error: "not_found" });
-          return;
         }
-        res.writeHead(200, {
-          "Content-Type": STATIC_MIME[assetPath] ?? "application/octet-stream",
-          "Cache-Control": "no-store",
-        });
-        res.end(readFileSync(diskFile));
         return;
       }
 
@@ -487,6 +482,7 @@ export async function startStudioHttpServer(
           staticPrincipal
             ? undefined
             : () => org?.authenticate(authorization, { touchLastUsed: false }),
+          urlObj.searchParams.get("view") === "signals" ? "signals" : "full",
         );
         return;
       }

@@ -322,6 +322,10 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             headers: { Authorization: `Bearer ${token}` },
             signal: ownerSseAc.signal,
           });
+          const signals = await fetch(`${srv.url}/api/events?view=signals`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: ownerSseAc.signal,
+          });
           const readStreamFor = async (resp: Response, durationMs: number): Promise<string> => {
             const rdr = resp.body?.getReader();
             if (!rdr) return "";
@@ -377,9 +381,10 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(agentIngestResp.status).toBe(201);
           const agentIngestBody = (await agentIngestResp.json()) as { job: { taskId: string } };
 
-          const [agentSseData, ownerSseData] = await Promise.all([
+          const [agentSseData, ownerSseData, signalData] = await Promise.all([
             readStreamFor(agentSse, 300),
             readStreamFor(ownerSse, 300),
+            readStreamFor(signals, 300),
           ]);
           agentSseAc.abort();
           ownerSseAc.abort();
@@ -387,6 +392,12 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(ownerSseData).toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).not.toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).toContain(agentIngestBody.job.taskId);
+          expect(signalData).toStartWith("event: snapshot\ndata: null\n\n");
+          expect(signalData).toContain("event: upsert\ndata: null\n\n");
+          expect(signalData.match(/^event:/gm)?.length).toBe(
+            ownerSseData.match(/^event:/gm)?.length,
+          );
+          expect(signalData.length).toBeLessThan(ownerSseData.length / 2);
 
           // 11. SEC-18: Owner security audit trail records denied/launch/policy events without leaking tokens
           const polUpdate = await fetch(`${srv.url}/api/policies/research%2Fglobal`, {

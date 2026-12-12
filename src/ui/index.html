@@ -4,10 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <script src="/theme-init.js"></script>
     <title>Relembra Studio</title>
-    <link rel="preload" href="/fonts/inter-tight.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="modulepreload" href="/app.js" />
+    <script src="/theme-init.js"></script>
   </head>
   <body data-session="offline" data-role="none">
     <svg class="icon-sprite" aria-hidden="true" focusable="false">
@@ -61,6 +62,7 @@
           </button>
         </div>
 
+        <div class="workspace-menu">
         <nav class="workspace-nav" id="workspace-nav" aria-label="Áreas de trabalho">
           <div role="tablist" aria-label="Áreas do Relembra Studio" aria-orientation="vertical" class="tablist">
             <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">
@@ -116,6 +118,7 @@
             </button>
           </div>
         </div>
+        </div>
       </aside>
 
       <div class="main-column">
@@ -168,6 +171,7 @@
               <div class="connect-row">
                 <input
                   id="bearer-token-input"
+                  data-agent-secret
                   type="password"
                   autocomplete="off"
                   spellcheck="false"
@@ -618,7 +622,7 @@
       </div>
     </div>
 
-    <dialog id="zoom-dialog" aria-labelledby="zoom-dialog-title">
+    <dialog id="zoom-dialog" aria-modal="true" aria-labelledby="zoom-dialog-title">
       <div class="dialog-head">
         <h2 id="zoom-dialog-title">Evidência completa</h2>
         <button type="button" class="icon-btn" id="zoom-close-btn" autofocus>
@@ -629,16 +633,17 @@
       <div id="zoom-dialog-body" class="dialog-body"></div>
     </dialog>
 
-    <dialog id="purge-dialog" aria-labelledby="purge-dialog-title">
+    <dialog id="purge-dialog" aria-modal="true" aria-labelledby="purge-dialog-title">
       <div class="dialog-head">
         <h2 id="purge-dialog-title">Apagar de forma verificável</h2>
       </div>
       <form id="purge-form" class="dialog-body stack-form" novalidate>
-        <p id="purge-plan-summary" class="muted-text"></p>
+        <p id="purge-plan-summary" class="muted-text" data-agent-hidden></p>
         <div class="field">
           <label for="purge-token-input">Código de confirmação</label>
           <input
             id="purge-token-input"
+            data-agent-secret
             name="confirmToken"
             type="text"
             required
@@ -650,7 +655,7 @@
         </div>
         <div class="actions-row">
           <button type="button" class="btn-secondary" id="purge-cancel-btn" autofocus>Cancelar</button>
-          <button type="submit" class="btn-danger">Apagar definitivamente</button>
+          <button type="submit" class="btn-danger" data-agent-confirm="Apaga o artefato e seus dados derivados.">Apagar definitivamente</button>
         </div>
       </form>
     </dialog>

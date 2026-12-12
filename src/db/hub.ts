@@ -228,6 +228,29 @@ const DENIAL_WINDOW_MS = 60_000;
 const MAX_DENIAL_PER_WINDOW = 10;
 const MAX_DENIAL_ROWS = 500;
 
+// Every hub in this process must recognize active promotion UUIDs during recovery.
+const inProcessPromotions = new Set<string>();
+
+class FactReviewConflict extends OpConflictError {
+  constructor(promoting: boolean) {
+    super();
+    this.message = promoting
+      ? "This fact is being promoted. Wait for completion. After a crash, stop other writers before using POST /api/purge/resume as owner. This also resumes unfinished purges."
+      : "This fact has already been decided.";
+  }
+}
+
+// Resolve duplicate slugs only among readable scopes, with exact IDs taking precedence.
+function scopedSelection(scopes: string[], key?: string) {
+  const filter = `WHERE scope IN (${scopes.map(() => "?").join(", ")})`;
+  return key === undefined
+    ? { where: `${filter} ORDER BY updated_at DESC`, params: scopes }
+    : {
+        where: `${filter} AND (id = ? OR slug = ?) ORDER BY (id = ?) DESC, scope ASC LIMIT 1`,
+        params: [...scopes, key, key, key],
+      };
+}
+
 export class StudioHub {
   readonly db: StudioDatabase["db"];
   readonly relembra: Relembra<StudioPrincipal>;
@@ -235,7 +258,6 @@ export class StudioHub {
   private readonly clock: Clock;
   private readonly embedder: Embedder | undefined;
   private readonly defaultEgress: EgressFilter;
-  private readonly inProcessPromotions = new Set<string>();
   private readonly inProcessPurges = new Set<string>();
   private readonly denialWindow = new Map<string, { windowStart: number; count: number }>();
 
@@ -302,9 +324,22 @@ export class StudioHub {
   }
 
   private resolveScopePolicyRow(scope: string): ScopePolicy {
-    const row = this.db.prepare("SELECT * FROM scope_policy WHERE scope = ?").get(scope) as
-      | Record<string, unknown>
-      | undefined;
+    return this.mapScopePolicy(
+      scope,
+      this.db.prepare("SELECT * FROM scope_policy WHERE scope = ?").get(scope),
+    );
+  }
+
+  private readScopePolicies(scopes: string[]): ScopePolicy[] {
+    if (scopes.length <= 1) return scopes.map((s) => this.resolveScopePolicyRow(s));
+    const rows = this.db
+      .prepare("SELECT * FROM scope_policy WHERE scope IN (SELECT value FROM json_each(?))")
+      .all(JSON.stringify(scopes));
+    const policies = new Map(rows.map((row) => [row["scope"], row]));
+    return scopes.map((scope) => this.mapScopePolicy(scope, policies.get(scope)));
+  }
+
+  private mapScopePolicy(scope: string, row: Record<string, unknown> | undefined): ScopePolicy {
     if (!row) {
       const isClient = scope.startsWith("client/");
       return {
@@ -337,14 +372,7 @@ export class StudioHub {
 
   listScopePolicies(principal: StudioPrincipal): ScopePolicy[] {
     const allowed = new Set([...principal.readable, ...principal.owned]);
-    const rows = this.db.prepare("SELECT scope FROM scope_policy ORDER BY scope ASC").all() as {
-      scope: string;
-    }[];
-    const scopes = new Set<string>([
-      ...allowed,
-      ...rows.map((r) => r.scope).filter((s) => allowed.has(s)),
-    ]);
-    return [...scopes].sort().map((s) => this.resolveScopePolicyRow(s));
+    return this.readScopePolicies([...allowed].sort());
   }
 
   setScopePolicy(principal: StudioPrincipal, input: SetScopePolicyInput): ScopePolicy {
@@ -1167,7 +1195,7 @@ export class StudioHub {
 
   async search(principal: StudioPrincipal, input: SearchQueryInput): Promise<SearchResult> {
     const scopes = this.requireReadableScopes(principal, input.scopes);
-    const scopeModes = scopes.map((s) => this.resolveScopePolicyRow(s).cleanRoomMode);
+    const scopeModes = this.readScopePolicies(scopes).map((p) => p.cleanRoomMode);
     const effectiveMode = strictestCleanRoomMode([
       principal.cleanRoomMode,
       ...scopeModes,
@@ -1931,69 +1959,57 @@ export class StudioHub {
     idOrSlug: string,
     scope?: string,
   ): DossierRecord | undefined {
-    // Resolved only inside what the caller can read: an unreadable row answers exactly like a
-    // missing one, and a same-named slug in a foreign scope cannot shadow the caller's own.
     const scopes = this.requireReadableScopes(principal, scope === undefined ? undefined : [scope]);
-    if (scopes.length === 0) return undefined;
-    const row = this.db
-      .prepare(
-        `SELECT * FROM dossier
-         WHERE (id = ? OR slug = ?) AND scope IN (${scopes.map(() => "?").join(", ")})
-         ORDER BY (id = ?) DESC, scope ASC LIMIT 1`,
-      )
-      .get(idOrSlug, idOrSlug, ...scopes, idOrSlug) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const dScope = row["scope"] as string;
-
-    const claimRows = this.db
-      .prepare("SELECT * FROM dossier_claim WHERE dossier_id = ? ORDER BY ordinal ASC")
-      .all(row["id"] as string) as Record<string, unknown>[];
-
-    const claims = claimRows.map((c) => {
-      const sources = (
-        this.db
-          .prepare(
-            "SELECT item_id, span_id, source_revision FROM dossier_claim_source WHERE claim_id = ?",
-          )
-          .all(c["id"] as string) as { item_id: string; span_id: string; source_revision: number }[]
-      ).map((s) => ({
-        itemId: s.item_id,
-        spanId: s.span_id,
-        sourceRevision: s.source_revision,
-      }));
-      return {
-        id: c["id"] as string,
-        ordinal: c["ordinal"] as number,
-        claimText: c["claim_text"] as string,
-        claimStatus: c["claim_status"] as DossierRecord["claims"][number]["claimStatus"],
-        confidence: c["confidence"] as number,
-        sources,
-      };
-    });
-
-    return {
-      id: row["id"] as string,
-      scope: dScope,
-      slug: row["slug"] as string,
-      title: row["title"] as string,
-      topicKind: row["topic_kind"] as DossierRecord["topicKind"],
-      status: row["status"] as DossierRecord["status"],
-      staleReason: (row["stale_reason"] as string | null) ?? null,
-      bodyMarkdown: row["body_markdown"] as string,
-      compiledAt: row["compiled_at"] as number,
-      updatedAt: row["updated_at"] as number,
-      claims,
-    };
+    return this.readDossiers(scopes, idOrSlug)[0];
   }
 
   listDossiers(principal: StudioPrincipal, scopes?: readonly string[]): DossierRecord[] {
-    const allowed = this.requireReadableScopes(principal, scopes);
-    if (allowed.length === 0) return [];
-    const ph = allowed.map(() => "?").join(", ");
+    return this.readDossiers(this.requireReadableScopes(principal, scopes));
+  }
+
+  private readDossiers(scopes: string[], key?: string): DossierRecord[] {
+    if (!scopes.length) return [];
+    const { where, params } = scopedSelection(scopes, key);
+    const dossiers = this.db
+      .prepare(
+        `SELECT id, scope, slug, title, topic_kind AS topicKind, status, stale_reason AS staleReason,
+              body_markdown AS bodyMarkdown, compiled_at AS compiledAt, updated_at AS updatedAt
+       FROM dossier ${where}`,
+      )
+      .all(...params) as Omit<DossierRecord, "claims">[];
+    if (!dossiers.length) return [];
+
+    // Bind only selected IDs. Keep confidence as a SQLite REAL (JSON numbers would round it).
+    type Claim = DossierRecord["claims"][number];
     const rows = this.db
-      .prepare(`SELECT id FROM dossier WHERE scope IN (${ph}) ORDER BY updated_at DESC`)
-      .all(...allowed) as { id: string }[];
-    return rows.map((r) => this.getDossierById(principal, r.id) as DossierRecord);
+      .prepare(
+        `SELECT c.dossier_id AS dossierId, c.id, c.ordinal, c.claim_text AS claimText,
+              c.claim_status AS claimStatus, c.confidence,
+              (SELECT json_group_array(json_object(
+                 'itemId', item_id, 'spanId', span_id, 'sourceRevision', source_revision))
+               FROM dossier_claim_source WHERE claim_id = c.id) AS sources
+       FROM dossier_claim c
+       WHERE c.dossier_id IN (SELECT value FROM json_each(?))
+       ORDER BY c.dossier_id, c.ordinal`,
+      )
+      .all(JSON.stringify(dossiers.map((d) => d.id))) as (Omit<Claim, "sources"> & {
+      dossierId: string;
+      sources: string;
+    })[];
+    const grouped = Map.groupBy(rows, (row) => row.dossierId);
+    return dossiers.map((d) => ({
+      ...d,
+      claims: (grouped.get(d.id) ?? []).map(
+        ({ id, ordinal, claimText, claimStatus, confidence, sources }) => ({
+          id,
+          ordinal,
+          claimText,
+          claimStatus,
+          confidence,
+          sources: JSON.parse(sources),
+        }),
+      ),
+    }));
   }
 
   upsertComparisonMatrix(
@@ -2113,58 +2129,39 @@ export class StudioHub {
     principal: StudioPrincipal,
     idOrSlug: string,
   ): ComparisonMatrixRecord | undefined {
-    // Same rule as dossiers: lookups never see rows outside the caller's readable scopes.
-    const scopes = this.requireReadableScopes(principal);
-    if (scopes.length === 0) return undefined;
-    const row = this.db
-      .prepare(
-        `SELECT * FROM comparison_matrix
-         WHERE (id = ? OR slug = ?) AND scope IN (${scopes.map(() => "?").join(", ")})
-         ORDER BY (id = ?) DESC, scope ASC LIMIT 1`,
-      )
-      .get(idOrSlug, idOrSlug, ...scopes, idOrSlug) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const mScope = row["scope"] as string;
-
-    const cellRows = this.db
-      .prepare("SELECT * FROM comparison_cell WHERE matrix_id = ?")
-      .all(row["id"] as string) as Record<string, unknown>[];
-
-    return {
-      id: row["id"] as string,
-      scope: mScope,
-      slug: row["slug"] as string,
-      title: row["title"] as string,
-      status: row["status"] as ComparisonMatrixRecord["status"],
-      staleReason: (row["stale_reason"] as string | null) ?? null,
-      criteria: JSON.parse(row["criteria_json"] as string) as string[],
-      createdAt: row["created_at"] as number,
-      updatedAt: row["updated_at"] as number,
-      cells: cellRows.map((c) => ({
-        id: c["id"] as string,
-        artifactId: c["artifact_id"] as string,
-        criterionKey: c["criterion_key"] as string,
-        valueText: c["value_text"] as string,
-        verdictStatus: c[
-          "verdict_status"
-        ] as ComparisonMatrixRecord["cells"][number]["verdictStatus"],
-        itemId: (c["item_id"] as string | null) ?? null,
-        spanId: (c["span_id"] as string | null) ?? null,
-      })),
-    };
+    return this.readMatrices(this.requireReadableScopes(principal), idOrSlug)[0];
   }
 
   listComparisonMatrices(
     principal: StudioPrincipal,
     scopes?: readonly string[],
   ): ComparisonMatrixRecord[] {
-    const allowed = this.requireReadableScopes(principal, scopes);
-    if (allowed.length === 0) return [];
-    const ph = allowed.map(() => "?").join(", ");
+    return this.readMatrices(this.requireReadableScopes(principal, scopes));
+  }
+
+  private readMatrices(scopes: string[], key?: string): ComparisonMatrixRecord[] {
+    if (!scopes.length) return [];
+    const { where, params } = scopedSelection(scopes, key);
     const rows = this.db
-      .prepare(`SELECT id FROM comparison_matrix WHERE scope IN (${ph}) ORDER BY updated_at DESC`)
-      .all(...allowed) as { id: string }[];
-    return rows.map((r) => this.getComparisonMatrix(principal, r.id) as ComparisonMatrixRecord);
+      .prepare(
+        `SELECT m.id, scope, slug, title, status, stale_reason AS staleReason,
+              criteria_json AS criteria, created_at AS createdAt, updated_at AS updatedAt,
+              (SELECT json_group_array(json_object(
+                'id', id, 'artifactId', artifact_id, 'criterionKey', criterion_key,
+                'valueText', value_text, 'verdictStatus', verdict_status,
+                'itemId', item_id, 'spanId', span_id))
+               FROM comparison_cell WHERE matrix_id = m.id) AS cells
+       FROM comparison_matrix m ${where}`,
+      )
+      .all(...params) as (Omit<ComparisonMatrixRecord, "criteria" | "cells"> & {
+      criteria: string;
+      cells: string;
+    })[];
+    return rows.map((row) => ({
+      ...row,
+      criteria: JSON.parse(row.criteria),
+      cells: JSON.parse(row.cells),
+    }));
   }
 
   /**
@@ -2282,14 +2279,7 @@ export class StudioHub {
     }));
   }
 
-  /**
-   * Layer 3 human gate: only a human principal owning the scope (trustCeiling='owner') can
-   * approve a proposed fact into curated `relembra` memory (`trust='owner'`).
-   */
-  async approveFactToRelembra(
-    principal: StudioPrincipal,
-    input: { readonly factId: string; readonly editedText?: string | undefined },
-  ): Promise<{ readonly memoryId: string; readonly bridgeId: string; readonly scope: string }> {
+  private ownedFact(principal: StudioPrincipal, factId: string) {
     if (
       principal.actorKind !== "human" ||
       principal.trustCeiling !== "owner" ||
@@ -2297,16 +2287,40 @@ export class StudioHub {
     ) {
       throw new ScopeDeniedError("own");
     }
-    const fact = this.db.prepare("SELECT * FROM fact WHERE id = ?").get(input.factId) as
-      | Record<string, unknown>
+    const fact = this.db
+      .prepare(
+        "SELECT scope, object_text AS text, source_item_id AS itemId, source_span_id AS spanId FROM fact WHERE id = ?",
+      )
+      .get(factId) as
+      | { scope: string; text: string | null; itemId: string | null; spanId: string | null }
       | undefined;
-    if (!fact) throw new MemoryNotFoundError();
-    const fScope = fact["scope"] as string;
-    if (!principal.owned.includes(fScope)) throw new MemoryNotFoundError();
+    if (!fact || !principal.owned.includes(fact.scope)) throw new MemoryNotFoundError();
+    return fact;
+  }
 
-    const textToPromote = (input.editedText ?? (fact["object_text"] as string)).trim();
-    const itemId = fact["source_item_id"] as string | null;
-    const spanId = fact["source_span_id"] as string | null;
+  // Called under BEGIN IMMEDIATE. The running ledger row reserves a proposal across await.
+  private requireOpenReview(factId: string, scope: string): void {
+    const row = this.db
+      .prepare(
+        `SELECT status, EXISTS (
+         SELECT 1 FROM deletion_ledger
+         WHERE scope = ? AND reason = 'pending_fact_promotion' AND status = 'running'
+           AND json_valid(proof_json) AND json_extract(proof_json, '$.factId') = ?
+       ) AS promoting FROM fact WHERE id = ? AND scope = ?`,
+      )
+      .get(scope, factId, factId, scope);
+    if (!row) throw new MemoryNotFoundError();
+    if (row["status"] !== "proposed" || row["promoting"]) {
+      throw new FactReviewConflict(Boolean(row["promoting"]));
+    }
+  }
+
+  async approveFactToRelembra(
+    principal: StudioPrincipal,
+    input: { readonly factId: string; readonly editedText?: string | undefined },
+  ): Promise<{ readonly memoryId: string; readonly bridgeId: string; readonly scope: string }> {
+    const { scope: fScope, text, itemId, spanId } = this.ownedFact(principal, input.factId);
+    const textToPromote = (input.editedText ?? text ?? "").trim();
     if (!itemId) throw new RangeError("fact must cite an immutable source item");
 
     const sourceAliveQuery = `SELECT i.id, i.artifact_id FROM item i
@@ -2333,9 +2347,11 @@ export class StudioHub {
     };
 
     const promLedgerId = `prom_${randomUUID()}`;
-    const opId = `promote_${input.factId}`;
+    // A recovered attempt may have left an irrevocably redacted Layer 3 operation.
+    const opId = promLedgerId;
     const startAt = this.clock.now();
     const { artifactId } = this.runImmediate(() => {
+      this.requireOpenReview(input.factId, fScope);
       const srcRow = this.db.prepare(sourceAliveQuery).get(itemId) as
         | { id: string; artifact_id: string | null }
         | undefined;
@@ -2361,7 +2377,7 @@ export class StudioHub {
       return { artifactId: srcRow.artifact_id };
     });
 
-    this.inProcessPromotions.add(promLedgerId);
+    inProcessPromotions.add(promLedgerId);
     try {
       const noted = await this.relembra
         .note(principal, {
@@ -2375,9 +2391,16 @@ export class StudioHub {
           },
         })
         .catch((err) => {
+          // An acknowledgement can fail after commit. Keep that reservation until
+          // recovery redacts the orphan, even if checking the operation itself fails.
           this.db
-            .prepare("UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ?")
-            .run(this.clock.now(), promLedgerId);
+            .prepare(
+              `UPDATE deletion_ledger SET status = 'failed', completed_at = ?
+               WHERE id = ? AND NOT EXISTS (
+                 SELECT 1 FROM ops WHERE principal_id = ? AND op_id = ? AND memory_id IS NOT NULL
+               )`,
+            )
+            .run(this.clock.now(), promLedgerId, principal.id, opId);
           throw err;
         });
 
@@ -2460,25 +2483,16 @@ export class StudioHub {
 
       return { memoryId: noted.id, bridgeId, scope: fScope };
     } finally {
-      this.inProcessPromotions.delete(promLedgerId);
+      inProcessPromotions.delete(promLedgerId);
     }
   }
 
   rejectFactCandidate(principal: StudioPrincipal, factId: string): void {
-    if (
-      principal.actorKind !== "human" ||
-      principal.trustCeiling !== "owner" ||
-      principal.owned.length === 0
-    ) {
-      throw new ScopeDeniedError("own");
-    }
-    const fact = this.db.prepare("SELECT scope FROM fact WHERE id = ?").get(factId) as
-      | { scope: string }
-      | undefined;
-    if (!fact || !principal.owned.includes(fact.scope)) {
-      throw new MemoryNotFoundError();
-    }
-    this.db.prepare("UPDATE fact SET status = 'rejected' WHERE id = ?").run(factId);
+    const { scope } = this.ownedFact(principal, factId);
+    this.runImmediate(() => {
+      this.requireOpenReview(factId, scope);
+      this.db.prepare("UPDATE fact SET status = 'rejected' WHERE id = ?").run(factId);
+    });
   }
 
   private hashPurgeNonce(nonce: string, principalId: string, artifactId: string): string {
@@ -2660,18 +2674,20 @@ export class StudioHub {
 
       const bridgeRows = this.db
         .prepare(
-          `SELECT DISTINCT relembra_memory_id, fact_id, promoted_by FROM memory_citation_bridge
-           WHERE item_id IN (${ph}) AND redacted_at IS NULL`,
+          `SELECT DISTINCT b.relembra_memory_id, b.promoted_by, o.op_id
+           FROM memory_citation_bridge b
+           LEFT JOIN ops o ON o.memory_id = b.relembra_memory_id AND o.principal_id = b.promoted_by
+           WHERE b.item_id IN (${ph}) AND b.redacted_at IS NULL`,
         )
         .all(...itemIds) as {
         relembra_memory_id: string;
-        fact_id: string;
+        op_id: string | null;
         promoted_by: string;
       }[];
       bridgedMemoryIds = [...new Set(bridgeRows.map((r) => r.relembra_memory_id))];
       for (const b of bridgeRows) {
-        if (b.promoted_by && b.fact_id) {
-          bridgedOpRefs.push({ principalId: b.promoted_by, opId: `promote_${b.fact_id}` });
+        if (b.promoted_by && b.op_id) {
+          bridgedOpRefs.push({ principalId: b.promoted_by, opId: b.op_id });
         }
       }
 
@@ -2749,7 +2765,7 @@ export class StudioHub {
           meta.principalId && opId ? { principalId: meta.principalId, opId } : undefined;
         const recoveredMemoryId =
           meta.orphanMemoryId ??
-          (opRef && !this.inProcessPromotions.has(row.id)
+          (opRef && !inProcessPromotions.has(row.id)
             ? (this.lookupCommittedOpMemoryId(opRef.principalId, opRef.opId) ?? undefined)
             : undefined);
         if (recoveredMemoryId) {
@@ -2790,7 +2806,7 @@ export class StudioHub {
     let failed = 0;
     for (const r of rows) {
       if (!r.proof_json) continue;
-      if (r.status === "running" && this.inProcessPromotions.has(r.id)) {
+      if (r.status === "running" && inProcessPromotions.has(r.id)) {
         continue;
       }
       let meta: {
@@ -3389,10 +3405,7 @@ export class StudioHub {
             const pRow = this.db
               .prepare("SELECT status, proof_json FROM deletion_ledger WHERE id = ?")
               .get(ft.target_id) as { status: string; proof_json: string | null } | undefined;
-            if (
-              !pRow ||
-              (pRow.status === "running" && this.inProcessPromotions.has(ft.target_id))
-            ) {
+            if (!pRow || (pRow.status === "running" && inProcessPromotions.has(ft.target_id))) {
               continue;
             }
             let pMeta: {

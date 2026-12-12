@@ -1,6 +1,6 @@
 # Security, Privacy & Local Operations Policy (`relembra-studio`)
 
-Relembra Studio (`v0.3.3`) is a **local-first, single-owner workstation service** bound strictly to loopback (`127.0.0.1`), with optional single-origin reverse-proxy Company Mode (`--public-origin https://host`) admitting strictly scoped member tokens (`rsm_...`). It does not expose a multi-tenant public SaaS registration surface, accept third-party payments, or run telemetry/analytics SDKs.
+Relembra Studio (`v0.4.0`) is a **local-first, single-owner workstation service** bound strictly to loopback (`127.0.0.1`), with optional single-origin reverse-proxy Company Mode (`--public-origin https://host`) admitting strictly scoped member tokens (`rsm_...`). It does not expose a multi-tenant public SaaS registration surface, accept third-party payments, or run telemetry/analytics SDKs.
 
 ## 1. Threat Model & Authentication Boundaries
 

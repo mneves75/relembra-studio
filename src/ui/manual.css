@@ -23,6 +23,7 @@
   border-radius: 10px;
   color: var(--ink);
   font-size: 0.875rem;
+  font-weight: 500;
   text-decoration: none;
   transition: background-color 160ms var(--ease-out);
 }
@@ -34,7 +35,7 @@
 .toc a[aria-current="true"] {
   background: var(--surface);
   box-shadow: var(--shadow-card);
-  font-weight: 560;
+  color: var(--accent);
 }
 
 .doc {
@@ -107,6 +108,7 @@
 
 .doc-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: clamp(18px, 3vw, 32px);
   border: 1px solid var(--stage-line);
@@ -312,9 +314,22 @@
   }
 
   .manual-rail[data-open="true"] .toc {
+    position: absolute;
+    inset: calc(100% + 6px) 0 auto;
     display: flex;
-    max-height: calc(100dvh - 140px);
-    margin-top: 8px;
+    max-height: calc(100dvh - 100px);
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--sidebar);
+    box-shadow: var(--shadow-float);
+    overscroll-behavior: contain;
+  }
+
+  .doc,
+  .doc-section,
+  .doc-section h3 {
+    scroll-margin-top: 84px;
   }
 
   .def-list > div,

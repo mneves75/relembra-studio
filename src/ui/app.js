@@ -75,6 +75,11 @@ function announceStatus(msg, tone = "info") {
   liveStatus.dataset.tone = tone;
 }
 
+document.addEventListener("input", () => announceStatus(""));
+document.addEventListener("pointerdown", (event) => {
+  if (event.target !== liveStatus) announceStatus("");
+});
+
 async function apiFetch(path, options = {}) {
   const token = getToken();
   if (!token) {
@@ -178,7 +183,7 @@ function visibleTabs() {
   return tabs.filter((t) => !t.hidden);
 }
 
-function activateTab(tab, { focusPanel = false } = {}) {
+function activateTab(tab, { keepMenu = false } = {}) {
   const targetId = tab.getAttribute("aria-controls");
   // A status line describes the area it came from; it must not follow the person to another one.
   if (tab.getAttribute("aria-selected") !== "true") announceStatus("");
@@ -191,8 +196,12 @@ function activateTab(tab, { focusPanel = false } = {}) {
     if (p.id === targetId) p.removeAttribute("hidden");
     else p.setAttribute("hidden", "until-found");
   }
-  setNavOpen(false);
-  if (focusPanel) document.getElementById("main-content")?.focus({ preventScroll: true });
+  if (!keepMenu) {
+    if (navToggle.getAttribute("aria-expanded") === "true")
+      navToggle.focus({ preventScroll: true });
+    setNavOpen(false);
+  }
+  void refreshVisible();
 }
 
 for (const tab of tabs) {
@@ -209,7 +218,7 @@ for (const tab of tabs) {
     if (next !== -1 && list[next]) {
       ev.preventDefault();
       list[next].focus();
-      activateTab(list[next]);
+      activateTab(list[next], { keepMenu: true });
     }
   });
 }
@@ -243,6 +252,10 @@ document.getElementById("btn-capture-shortcut")?.addEventListener("click", () =>
 });
 
 document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && navToggle.getAttribute("aria-expanded") === "true") {
+    navToggle.focus();
+    setNavOpen(false);
+  }
   if (ev.key !== "/" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
   const target = ev.target;
   if (
@@ -546,7 +559,7 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
     announceStatus(
       `Apagamento concluído (estado ${out.receipt.stateReached}; checkpoint do WAL ${JSON.stringify(out.receipt.walCheckpoint)}).`,
     );
-    await refreshAll();
+    await refreshVisible();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
@@ -609,7 +622,7 @@ async function loadInbox() {
             announceStatus(
               `Revalidado: ${FRESHNESS[ref.refresh.freshnessStatus]?.[0] ?? ref.refresh.freshnessStatus}.`,
             );
-            await refreshAll();
+            await refreshVisible();
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus(`Não foi possível revalidar: ${err.message}`, "error");
@@ -696,7 +709,7 @@ function renderSearchHits(res) {
             });
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato proposto. Ele aparece em Memória curada até o dono decidir.");
-            await loadFacts();
+            await refreshResource(loadFacts, btnEpoch);
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus(`Não foi possível propor o fato: ${err.message}`, "error");
@@ -821,8 +834,7 @@ async function loadFacts() {
             });
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato aprovado e promovido à memória curada.");
-            await Promise.all([loadFacts(), loadWake()]);
-            renderOverview();
+            await refreshVisible();
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus(`Promoção recusada: ${err.message}`, "error");
@@ -837,8 +849,7 @@ async function loadFacts() {
             });
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato rejeitado.");
-            await loadFacts();
-            renderOverview();
+            await refreshVisible();
           } catch (err) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus(`Não foi possível rejeitar: ${err.message}`, "error");
@@ -901,7 +912,7 @@ async function loadGovernance() {
           });
           if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
-          await loadGovernance();
+          await refreshVisible();
         } catch (err) {
           if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Não foi possível alterar a política: ${err.message}`, "error");
@@ -1255,6 +1266,7 @@ function syncScopeOptions(me) {
 }
 
 function applySession(me) {
+  delete document.documentElement.dataset.restoring;
   const role = roleOf(me);
   document.body.dataset.session = me ? "online" : "offline";
   document.body.dataset.role = role;
@@ -1296,22 +1308,66 @@ function showLoading() {
   }
 }
 
-async function refreshAll() {
+async function loadStats() {
   const epoch = sessionEpoch;
-  if (!getToken()) return;
-  const loaders = [
-    loadInbox,
-    loadDossiersAndMatrices,
-    loadFacts,
-    loadWake,
-    loadGovernance,
-    loadEvalAndCemetery,
-  ];
-  const results = await Promise.allSettled(loaders.map((load) => load()));
+  const stats = await apiFetch("/api/relembra/stats").catch(() => null);
+  if (isSessionCurrent(epoch)) latest.stats = stats;
+}
+
+const badges = [loadInbox, loadFacts];
+const panelLoaders = {
+  "panel-overview": [...badges, loadStats],
+  "panel-inbox": [loadInbox],
+  "panel-search": [],
+  "panel-dossiers": [loadDossiersAndMatrices],
+  "panel-promotion": [loadFacts, loadWake],
+  "panel-governance": [loadGovernance],
+  "panel-eval": [loadEvalAndCemetery],
+};
+
+// A write during a read needs a trailing snapshot. More events can share that snapshot.
+const refreshing = new Map();
+
+async function refreshResource(load, epoch) {
+  const pending = refreshing.get(load);
+  if (pending) {
+    pending.dirty = true;
+    return pending.done;
+  }
+  const state = { dirty: false };
+  refreshing.set(load, state);
+  state.done = (async () => {
+    try {
+      do {
+        state.dirty = false;
+        try {
+          await load();
+        } catch (err) {
+          // A queued refresh supersedes this failed snapshot.
+          if (!state.dirty) throw err;
+        }
+      } while (state.dirty && isSessionCurrent(epoch));
+    } finally {
+      if (refreshing.get(load) === state) refreshing.delete(load);
+    }
+  })();
+  return state.done;
+}
+
+async function refreshVisible(updateBadges = false) {
+  if (!currentPrincipal) return;
+  const epoch = sessionEpoch;
+  const panel = panels.find((p) => !p.hidden);
+  if (!panel) return;
+  const loaders = new Set(panelLoaders[panel.id]);
+  if (updateBadges) for (const load of badges) loaders.add(load);
+  const results = await Promise.allSettled(
+    [...loaders].map((load) => refreshResource(load, epoch)),
+  );
   if (!isSessionCurrent(epoch)) return;
   const failed = results.filter((r) => r.status === "rejected");
-  renderOverview();
-  if (failed.length > 0) {
+  if (!document.getElementById("panel-overview").hidden) renderOverview();
+  if (!panel.hidden && failed.length > 0) {
     announceStatus(
       `Parte dos dados não carregou: ${failed[0].reason?.message ?? "erro desconhecido"}`,
       "error",
@@ -1322,20 +1378,16 @@ async function refreshAll() {
 async function connectSession() {
   const epoch = sessionEpoch;
   if (!getToken()) return;
-  const [me, stats] = await Promise.all([
-    apiFetch("/api/me"),
-    apiFetch("/api/relembra/stats").catch(() => null),
-  ]);
+  const me = await apiFetch("/api/me");
   if (!isSessionCurrent(epoch)) return;
   currentPrincipal = me;
-  latest.stats = stats;
   applySession(me);
   syncScopeOptions(me);
   showLoading();
   const tokInput = document.getElementById("bearer-token-input");
   if (tokInput) tokInput.value = "";
   announceStatus("");
-  await refreshAll();
+  await refreshVisible(true);
   if (!isSessionCurrent(epoch)) return;
   void connectSse(epoch);
 }
@@ -1346,10 +1398,11 @@ let sseRefreshTimer = 0;
 
 function scheduleRefresh() {
   clearTimeout(sseRefreshTimer);
-  sseRefreshTimer = setTimeout(() => void refreshAll(), 250);
+  sseRefreshTimer = setTimeout(() => void refreshVisible(true), 250);
 }
 
 function clearProtectedViews() {
+  refreshing.clear();
   currentPrincipal = null;
   latest = { artifacts: [], jobs: [], facts: [], dossiers: [], stats: null };
   bumpSessionEpoch();
@@ -1414,7 +1467,7 @@ async function connectSse(expectedEpoch = sessionEpoch) {
   if (!token || expectedEpoch !== sessionEpoch) return;
   sseController = new AbortController();
   try {
-    const res = await fetch("/api/events", {
+    const res = await fetch("/api/events?view=signals", {
       headers: { Authorization: `Bearer ${token}` },
       signal: sseController.signal,
     });
@@ -1456,14 +1509,14 @@ function validateUrlBeforeSubmit(rawUrl) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return "URL inválida. Informe o endereço completo, começando com http:// ou https://.";
+    return "Informe a URL completa com http ou https.";
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return `Protocolo não permitido (${parsed.protocol}). Use http ou https.`;
+    return "Use apenas http ou https.";
   }
   const host = parsed.hostname.toLowerCase();
   if (host.startsWith("100.64.") || host === "169.254.169.254" || host.endsWith(".ts.net")) {
-    return `Endereço privado bloqueado (${host}). O Studio só busca páginas públicas.`;
+    return "Use um endereço público.";
   }
   return null;
 }
@@ -1499,14 +1552,11 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const urlErr = validateUrlBeforeSubmit(url);
   setFieldError("ingest-url", "err-ingest-url", urlErr);
 
-  const textErr = !url && !text.trim() ? "Informe uma URL pública ou escreva a nota." : null;
+  const textErr = !url && !text.trim() ? "Informe uma URL ou escreva a nota." : null;
   setFieldError("ingest-text", "err-ingest-text", textErr);
 
   const meaningfulWhy = whySaved.replace(/[\s ​﻿]+/g, "");
-  const whyErr =
-    meaningfulWhy.length < 12
-      ? "Explique o motivo com pelo menos 12 caracteres (sem contar espaços)."
-      : null;
+  const whyErr = meaningfulWhy.length < 12 ? "Digite 12 caracteres sem contar espaços." : null;
   setFieldError("ingest-why", "err-ingest-why", whyErr);
 
   if (urlErr || textErr || whyErr) {
@@ -1540,7 +1590,7 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
-    await refreshAll();
+    await refreshVisible();
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`, "error");
@@ -1638,21 +1688,15 @@ document.getElementById("btn-sign-out")?.addEventListener("click", () => {
   document.getElementById("bearer-token-input")?.focus();
 });
 
-document.getElementById("btn-refresh-inbox")?.addEventListener("click", () => void refreshAll());
-document.getElementById("btn-refresh-overview")?.addEventListener("click", () => void refreshAll());
-document
-  .getElementById("btn-reload-dossiers")
-  ?.addEventListener(
-    "click",
-    () => void loadDossiersAndMatrices().catch((err) => announceStatus(err.message, "error")),
-  );
-document
-  .getElementById("btn-reload-facts")
-  ?.addEventListener(
-    "click",
-    () => void loadFacts().catch((err) => announceStatus(err.message, "error")),
-  );
-document.getElementById("btn-reload-wake")?.addEventListener("click", () => void loadWake());
+for (const id of [
+  "btn-refresh-inbox",
+  "btn-refresh-overview",
+  "btn-reload-dossiers",
+  "btn-reload-facts",
+  "btn-reload-wake",
+]) {
+  document.getElementById(id)?.addEventListener("click", () => void refreshVisible());
+}
 document.getElementById("btn-run-eval")?.addEventListener("click", async (ev) => {
   const btn = ev.currentTarget;
   if (!(btn instanceof HTMLButtonElement) || btn.getAttribute("aria-busy") === "true") return;
@@ -1663,7 +1707,7 @@ document.getElementById("btn-run-eval")?.addEventListener("click", async (ev) =>
     const out = await apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
     if (!isSessionCurrent(epoch)) return;
     renderEvalMetrics(out.report);
-    await loadEvalAndCemetery();
+    await refreshVisible();
     if (!isSessionCurrent(epoch)) return;
     announceStatus(
       `Avaliação concluída: Hub ${pct(out.report.bm25Accuracy)} contra grep ${pct(out.report.grepAccuracy)} (p=${out.report.mcnemarPValue}).`,
@@ -1700,7 +1744,7 @@ window.addEventListener("hashchange", () => {
   });
 });
 
-applySession(null);
+if (!getToken()) applySession(null);
 if (initialHandoff.refused) {
   announceStatus(
     "Link com token ignorado: fora desta máquina, cole o token na tela de entrada.",

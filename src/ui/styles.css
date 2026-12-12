@@ -1,18 +1,13 @@
-@font-face {
-  font-family: "Inter Tight";
-  src: url("/fonts/inter-tight.woff2") format("woff2");
-  font-weight: 100 900;
-  font-display: swap;
-}
+@layer ui-sdk;
 
 :root {
   color-scheme: light dark;
-  --ground: light-dark(#f5f5f3, #0b0d12);
-  --stage: light-dark(#ecece8, #11141c);
+  --ground: light-dark(#f5f6f8, #0b0d12);
+  --stage: light-dark(#eceff3, #11141c);
   --stage-line: light-dark(rgb(21 24 30 / 0.045), rgb(255 255 255 / 0.05));
   --surface: light-dark(#ffffff, #171b24);
-  --surface-soft: light-dark(#f6f6f3, #1e2330);
-  --sidebar: light-dark(#fafaf8, #10131a);
+  --surface-soft: light-dark(#f6f7f9, #1e2330);
+  --sidebar: light-dark(#fafbfc, #10131a);
   --ink: light-dark(#15181e, #f1f0ec);
   --ink-soft: light-dark(#5b616c, #a3aab7);
   --ink-faint: light-dark(#646a75, #8a92a1);
@@ -43,7 +38,7 @@
   --r-md: 14px;
   --r-lg: 18px;
   --r-xl: 26px;
-  --font-sans: "Inter Tight", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
@@ -176,6 +171,8 @@ p {
 /* ------------------------------------------------------------ Shell */
 .app {
   display: grid;
+  align-content: start;
+  font-variant-numeric: tabular-nums;
   grid-template-columns: 264px minmax(0, 1fr);
   gap: 20px;
   min-height: 100dvh;
@@ -246,6 +243,10 @@ p {
 .sidebar .nav-toggle {
   display: none;
   margin-left: auto;
+}
+
+.workspace-menu {
+  display: contents;
 }
 
 .workspace-nav {
@@ -454,7 +455,7 @@ p {
   min-height: 40px;
   padding: 0 18px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 10px;
   font: inherit;
   font-size: 0.9063rem;
   font-weight: 520;
@@ -465,12 +466,6 @@ p {
     border-color 160ms var(--ease-out),
     color 160ms var(--ease-out),
     transform 120ms var(--ease-out);
-}
-
-.btn-primary:active,
-.btn-secondary:active,
-.btn-danger:active {
-  transform: translateY(1px);
 }
 
 .btn-primary {
@@ -501,6 +496,12 @@ p {
 
 .btn-danger:hover {
   background: var(--accent-soft);
+}
+
+.btn-primary:active,
+.btn-secondary:active,
+.btn-danger:active {
+  transform: translateY(1px);
 }
 
 .btn-ghost {
@@ -625,6 +626,10 @@ kbd {
 
 .chip[hidden] {
   display: none;
+}
+
+.app .conn-status {
+  min-inline-size: 9rem;
 }
 
 .chip-quiet {
@@ -752,6 +757,14 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .field-error[hidden] {
+  display: none;
+}
+
+.field:has(.field-error) {
+  grid-template-rows: auto auto minmax(1.3rem, auto);
+}
+
+.field:has(.field-error:not([hidden])) .field-hint {
   display: none;
 }
 
@@ -888,7 +901,7 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .stat-sub {
-  min-height: 1.4em;
+  min-height: 1lh;
   font-size: 0.8125rem;
   color: var(--ink-soft);
 }
@@ -1183,8 +1196,16 @@ input[type="search"]::-webkit-search-cancel-button {
   overflow-x: auto;
 }
 
+.stage[aria-labelledby="h-jobs"] .table-wrap,
+.stage[aria-labelledby="h-policies"] .table-wrap,
+.stage[aria-labelledby="h-eval"] .table-wrap {
+  block-size: clamp(15rem, 35svh, 26rem);
+  overflow: auto;
+}
+
 .data-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
   font-size: 0.875rem;
@@ -1236,10 +1257,15 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .data-table td .actions-row {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 @container (width < 620px) {
+  .data-table,
+  .data-table tbody {
+    display: block;
+  }
+
   .data-table thead {
     position: absolute;
     width: 1px;
@@ -1351,6 +1377,14 @@ input[type="search"]::-webkit-search-cancel-button {
 
 /* ------------------------------------------------------------ Status and connect */
 .status-banner {
+  position: fixed;
+  z-index: 25;
+  inset: auto 16px 16px auto;
+  inline-size: min(34rem, calc(100% - 32px));
+  block-size: calc(2lh + 24px);
+  max-block-size: 25dvh;
+  overflow: auto;
+  box-shadow: var(--shadow-float);
   padding: 11px 16px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -1417,14 +1451,39 @@ input[type="search"]::-webkit-search-cancel-button {
   color: var(--ink-soft);
 }
 
-body[data-session="online"] .connect {
+body[data-session="online"] .connect,
+html[data-restoring] .connect {
   display: none;
 }
 
-body[data-session="offline"] .workspace-panel,
-body[data-session="offline"] .tablist,
-body[data-session="offline"] #btn-search-shortcut {
+html:not([data-restoring])
+  body[data-session="offline"]
+  :is(.workspace-panel, .tablist, #btn-search-shortcut) {
   display: none;
+}
+
+html[data-restoring] .session-card[hidden],
+html[data-restoring] #btn-capture-shortcut[hidden] {
+  display: flex;
+  visibility: hidden;
+}
+
+html[data-restoring] .workspace-panel,
+html[data-restoring] .tablist {
+  pointer-events: none;
+}
+
+#overview-recent,
+#overview-scopes {
+  min-block-size: 9rem;
+}
+
+#search-results-list,
+#dossiers-list,
+#facts-list {
+  block-size: clamp(16rem, 42svh, 32rem);
+  overflow: auto;
+  align-content: start;
 }
 
 body:not([data-role="owner"]) .owner-only {
@@ -1514,6 +1573,23 @@ dialog[open] {
     display: inline-grid;
   }
 
+  #sidebar .workspace-menu {
+    display: none;
+  }
+
+  #sidebar[data-open="true"] .workspace-menu {
+    display: block;
+    position: absolute;
+    inset: calc(100% + 4px) 0 auto;
+    padding: 8px;
+    background: var(--sidebar);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-float);
+    max-height: calc(100dvh - 96px);
+    overflow: auto;
+  }
+
   .workspace-nav,
   .sidebar-foot {
     display: none;
@@ -1552,6 +1628,31 @@ dialog[open] {
 @media (max-width: 560px) {
   .topbar {
     gap: 8px;
+    flex-wrap: nowrap;
+  }
+
+  .topbar-end {
+    flex-wrap: nowrap;
+  }
+
+  .app .conn-status {
+    min-inline-size: 0;
+    max-width: 7.6rem;
+    overflow: hidden;
+  }
+
+  .app #btn-capture-shortcut span {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .app #btn-capture-shortcut {
+    width: 40px;
+    padding: 0;
+  }
+
+  .field:has(#ingest-why) {
+    grid-template-rows: auto auto minmax(2.6rem, auto);
   }
 
   #today-chip {
