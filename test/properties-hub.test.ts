@@ -1,0 +1,288 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MemoryNotFoundError, OpConflictError } from "relembra";
+import { chunkStructuredMarkdown } from "../src/db/chunker.js";
+import { openStudioDatabase } from "../src/db/database.js";
+import { StudioHub } from "../src/db/hub.js";
+import { OrgDirectory } from "../src/org/directory.js";
+import { resolveSpdxAndTier } from "../src/security/policy.js";
+import type { StudioPrincipal } from "../src/types.js";
+
+function samples(seed: number) {
+  return (bound: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * bound);
+  };
+}
+
+const scopes = ["research/global", "project/alpha"];
+const owner: StudioPrincipal = {
+  id: "owner",
+  readable: scopes,
+  writable: scopes,
+  owned: scopes,
+  promotable: scopes,
+  pinnable: scopes,
+  actorKind: "human",
+  trustCeiling: "owner",
+  cleanRoomMode: "strict_mit",
+  provenance: { agent: "test", harness: "test", model: "test", host: "local" },
+};
+
+async function withHub(run: (hub: StudioHub, other: StudioHub) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "studio-property-"));
+  try {
+    const studioDb = openStudioDatabase({
+      dbPath: join(root, "db", "store.db"),
+      vaultDir: join(root, "vault"),
+    });
+    try {
+      await run(new StudioHub({ studioDb }), new StudioHub({ studioDb }));
+    } finally {
+      await studioDb.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function seedArticle(hub: StudioHub, scope: string) {
+  const text = "A synthetic source for the decision test.";
+  const { artifact } = hub.ingestExtractedArtifact(owner, {
+    scope,
+    opId: scope,
+    modality: "web_article",
+    canonicalKey: "url:https://example.org/source",
+    rawSubmittedRef: "https://example.org/source",
+    whySaved: "Measure synthetic source transitions",
+    title: "Source",
+    extractorUsed: "synthetic",
+    ssrfPolicyOk: true,
+    items: [
+      { itemKind: "web_article", text, spans: chunkStructuredMarkdown({ title: "Source", text }) },
+    ],
+  });
+  const span = hub.zoomArtifactOrSpan(owner, { artifactId: artifact.id }).spans[0];
+  if (!span) throw new Error("expected indexed source");
+  return { artifactId: artifact.id, itemId: span.itemId, spanId: span.spanId };
+}
+
+test("policy lists agree with independent reads, including implicit and owner-only scopes", () =>
+  withHub(async (hub) => {
+    const next = samples(0x5011);
+    hub.setScopePolicy(owner, {
+      scope: "project/alpha",
+      cleanRoomMode: "unrestricted",
+      retentionDays: 8,
+    });
+    for (let i = 0; i < 12; i++) {
+      const choices = [...scopes, "client/default", "project/default"];
+      const readable = choices.filter(() => next(2));
+      const owned = choices.filter(() => next(2));
+      const actor = { ...owner, readable, owned };
+      const expected = [...new Set([...readable, ...owned])]
+        .sort()
+        .map((s) => hub.getScopePolicy(actor, s));
+      expect(hub.listScopePolicies(actor)).toEqual(expected);
+    }
+  }));
+
+test("a fact has one decision, even before note resolves", () =>
+  withHub(async (hub, other) => {
+    const next = samples(0xface);
+    const scope = "research/global";
+    const source = seedArticle(hub, scope);
+    const note = hub.relembra.note.bind(hub.relembra);
+    let gate: Promise<void> = Promise.resolve();
+    (hub.relembra as { note: typeof note }).note = async (principal, input) => {
+      await gate;
+      return note(principal, input);
+    };
+    for (let i = 0; i < 12; i++) {
+      const { id } = hub.proposeFactCandidate(owner, {
+        scope,
+        ...source,
+        proposedText: `A synthetic observation number ${i}`,
+      });
+      const approve = () => hub.approveFactToRelembra(owner, { factId: id });
+      const reject = () => other.rejectFactCandidate(owner, id);
+      const accepted = next(2) === 1;
+      if (accepted) {
+        const deferred = Promise.withResolvers<void>();
+        gate = deferred.promise;
+        const pending = approve();
+        try {
+          await other.reconcilePendingPromotions(owner);
+          expect(reject).toThrow(OpConflictError);
+          await expect(other.approveFactToRelembra(owner, { factId: id })).rejects.toThrow(
+            OpConflictError,
+          );
+        } finally {
+          deferred.resolve();
+          await pending;
+        }
+      } else {
+        reject();
+      }
+      await expect(approve()).rejects.toThrow(OpConflictError);
+      expect(reject).toThrow(OpConflictError);
+      expect(hub.db.prepare("SELECT status FROM fact WHERE id = ?").get(id)?.["status"]).toBe(
+        accepted ? "accepted" : "rejected",
+      );
+      expect(
+        hub.db
+          .prepare("SELECT count(*) AS n FROM memory_citation_bridge WHERE fact_id = ?")
+          .get(id)?.["n"],
+      ).toBe(Number(accepted));
+    }
+  }));
+
+test("lists preserve scoped results, claim order, empty cells and unrounded confidence", () =>
+  withHub(async (hub) => {
+    const next = samples(0x13);
+    for (const scope of scopes) {
+      const source = seedArticle(hub, scope);
+      for (let i = 0; i < 5; i++) {
+        const common = { scope, slug: `shared-${i}`, title: `Record ${scope} ${i}` };
+        const claims = Array.from({ length: next(5) + 1 }, (_, j) => ({
+          claimText: `Claim ${j}`,
+          status: "supported" as const,
+          confidence: 1 / (j + 3),
+          sources: [source],
+        }));
+        const dossier = hub.compileDossier(owner, {
+          ...common,
+          bodyMarkdown: "Body",
+          topicKind: "topic",
+          claims,
+        });
+        expect(dossier.claims.map((c) => c.confidence)).toEqual(claims.map((c) => c.confidence));
+        const criteria = Array.from({ length: i }, (_, j) => `criterion-${j}`);
+        hub.upsertComparisonMatrix(owner, {
+          ...common,
+          criteria,
+          cells: criteria.map((criterionKey, j) =>
+            j
+              ? { ...source, criterionKey, valueText: "Value", verdictStatus: "verified" }
+              : {
+                  artifactId: source.artifactId,
+                  criterionKey,
+                  valueText: "",
+                  verdictStatus: "missing",
+                },
+          ),
+        });
+      }
+    }
+    expect(hub.listDossiers(owner, scopes)).toHaveLength(10);
+    expect(hub.listComparisonMatrices(owner, scopes)).toHaveLength(10);
+    for (const scope of scopes) {
+      const dossiers = hub.listDossiers(owner, [scope, scope]);
+      const matrices = hub.listComparisonMatrices(owner, [scope, scope]);
+      expect(dossiers).toHaveLength(5);
+      expect(matrices).toHaveLength(5);
+      for (const d of dossiers) {
+        expect(d.scope).toBe(scope);
+        expect(hub.getDossierById(owner, d.slug, scope)).toEqual(d);
+        expect(d.claims.map((c) => c.ordinal)).toEqual(d.claims.map((_, j) => j));
+      }
+      for (const m of matrices) {
+        expect(m.scope).toBe(scope);
+        expect(hub.getComparisonMatrix(owner, m.id)).toEqual(m);
+        expect(hub.getComparisonMatrix({ ...owner, readable: [scope] }, m.slug)).toEqual(m);
+        expect(m.cells).toHaveLength(m.criteria.length);
+        if (m.criteria.length) {
+          expect(m.cells.find((c) => c.verdictStatus === "missing")).toMatchObject({
+            itemId: null,
+            spanId: null,
+          });
+        }
+      }
+    }
+  }));
+
+test("HN-01/02/03: foreign and missing references yield the same result", () =>
+  withHub(async (hub) => {
+    const next = samples(0x203);
+    const source = seedArticle(hub, "research/global");
+    const scope = "project/alpha";
+    const local = seedArticle(hub, scope);
+    const localOwner = { ...owner, owned: [scope] };
+    for (let i = 0; i < 8; i++) {
+      const { id } = hub.proposeFactCandidate(owner, {
+        scope: "research/global",
+        ...source,
+        proposedText: `Source ${i}`,
+      });
+      for (const factId of [id, `missing-${next(1e6)}`]) {
+        expect(() => hub.rejectFactCandidate(localOwner, factId)).toThrow(MemoryNotFoundError);
+        await expect(hub.approveFactToRelembra(localOwner, { factId })).rejects.toThrow(
+          MemoryNotFoundError,
+        );
+      }
+      const foreign = next(2) === 0 ? source : { ...local, spanId: source.spanId };
+      for (const invalid of [foreign, { ...foreign, spanId: `missing-${next(1e6)}` }]) {
+        expect(() =>
+          hub.proposeFactCandidate(owner, {
+            scope,
+            ...invalid,
+            proposedText: "Synthetic candidate",
+          }),
+        ).toThrow(MemoryNotFoundError);
+        expect(() =>
+          hub.compileDossier(owner, {
+            scope,
+            title: "Title",
+            slug: "slug",
+            bodyMarkdown: "Body",
+            topicKind: "topic",
+            claims: [{ claimText: "Claim", status: "supported", sources: [invalid] }],
+          }),
+        ).toThrow(MemoryNotFoundError);
+        expect(() =>
+          hub.upsertComparisonMatrix(owner, {
+            scope,
+            title: "Title",
+            slug: "slug",
+            criteria: ["size"],
+            cells: [
+              { ...invalid, criterionKey: "size", valueText: "Small", verdictStatus: "verified" },
+            ],
+          }),
+        ).toThrow(MemoryNotFoundError);
+      }
+    }
+  }));
+
+test("SEC-03: passive checks never extend either expiry deadline", () =>
+  withHub(async (hub) => {
+    let now = 0;
+    const next = samples(0x03);
+    const directory = new OrgDirectory(hub.db, { clock: { now: () => now } });
+    const member = directory.addMember({ email: "example@example.org", displayName: "Member" });
+    for (let i = 0; i < 12; i++) {
+      const ttlMs = 10000 + next(5000);
+      const idleTtlMs = ttlMs - next(4000);
+      const start = now;
+      const { token } = directory.issueToken(member.id, { ttlMs, idleTtlMs });
+      const check = (touchLastUsed = false) =>
+        Boolean(directory.authenticate(`Bearer ${token}`, { touchLastUsed }));
+      now = start + idleTtlMs - 1;
+      const active = i % 2 === 0;
+      expect(check(active)).toBe(true);
+      now = start + (active ? ttlMs : idleTtlMs);
+      expect(check()).toBe(false);
+    }
+  }));
+
+test("F-01: oversized SPDX expressions never imply a license", () => {
+  const next = samples(0xf01);
+  for (let i = 0; i < 64; i++) {
+    const n = next(1024) + 257;
+    expect(resolveSpdxAndTier(`${" ".repeat(n)}MIT`).cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier(`${"(".repeat(n)}MIT${")".repeat(n)}`).cleanRoomTier).toBe("unknown");
+    expect(resolveSpdxAndTier(`${" ".repeat(next(20))}MIT`).cleanRoomTier).toBe("permissive");
+  }
+});
