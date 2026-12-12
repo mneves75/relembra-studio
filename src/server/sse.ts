@@ -18,6 +18,7 @@ export type SsePrincipalResolver = () => StudioPrincipal | undefined;
 
 interface SseClient {
   readonly id: string;
+  readonly view: "full" | "signals";
   readonly res: ServerResponse;
   principal: StudioPrincipal;
   readonly resolve: SsePrincipalResolver | undefined;
@@ -56,6 +57,7 @@ export class SseBroker {
     principal: StudioPrincipal,
     hub: StudioHub,
     resolve?: SsePrincipalResolver,
+    view: SseClient["view"] = "full",
   ): void {
     const id = `sse_${randomUUID()}`;
     res.writeHead(200, {
@@ -65,17 +67,20 @@ export class SseBroker {
       "X-Accel-Buffering": "no",
     });
 
-    const client: SseClient = { id, res, principal, resolve };
+    const client: SseClient = { id, res, principal, resolve, view };
     this.clients.set(id, client);
 
-    const snapshot = {
-      artifacts: hub.listArtifacts(principal, { limit: 100 }),
-      jobs: hub.listJobs(principal, 100),
-      dossiers: hub.listDossiers(principal),
-      matrices: hub.listComparisonMatrices(principal),
-      facts: hub.listProposedFacts(principal),
-      policies: hub.listScopePolicies(principal),
-    };
+    const snapshot =
+      view === "signals"
+        ? null
+        : {
+            artifacts: hub.listArtifacts(principal, { limit: 100 }),
+            jobs: hub.listJobs(principal, 100),
+            dossiers: hub.listDossiers(principal),
+            matrices: hub.listComparisonMatrices(principal),
+            facts: hub.listProposedFacts(principal),
+            policies: hub.listScopePolicies(principal),
+          };
     this.sendRaw(client, "snapshot", snapshot);
 
     res.on("close", () => {
@@ -124,11 +129,17 @@ export class SseBroker {
           client.principal.owned.includes(msg.scope);
       }
       if (allowed) {
-        this.sendRaw(client, msg.event, {
-          scope: msg.scope,
-          entityKind: msg.entityKind,
-          data: msg.data,
-        });
+        this.sendRaw(
+          client,
+          msg.event,
+          client.view === "signals"
+            ? null
+            : {
+                scope: msg.scope,
+                entityKind: msg.entityKind,
+                data: msg.data,
+              },
+        );
       }
     }
   }

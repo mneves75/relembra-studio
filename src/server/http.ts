@@ -468,6 +468,7 @@ export async function startStudioHttpServer(
           staticPrincipal
             ? undefined
             : () => org?.authenticate(authorization, { touchLastUsed: false }),
+          urlObj.searchParams.get("view") === "signals" ? "signals" : "full",
         );
         return;
       }

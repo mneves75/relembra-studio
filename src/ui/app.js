@@ -842,7 +842,7 @@ async function connectSse(expectedEpoch = sessionEpoch) {
   if (!token || expectedEpoch !== sessionEpoch) return;
   sseController = new AbortController();
   try {
-    const res = await fetch("/api/events", {
+    const res = await fetch("/api/events?view=signals", {
       headers: { Authorization: `Bearer ${token}` },
       signal: sseController.signal,
     });
@@ -885,14 +885,14 @@ function validateUrlBeforeSubmit(rawUrl) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return "URL inválida. Informe endereço completo http:// ou https://.";
+    return "Informe a URL completa com http ou https.";
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return `Protocolo proibido (${parsed.protocol}). Apenas http/https é permitido.`;
+    return "Use apenas http ou https.";
   }
   const host = parsed.hostname.toLowerCase();
   if (host.startsWith("100.64.") || host === "169.254.169.254" || host.endsWith(".ts.net")) {
-    return `Endereço privado/SSRF bloqueado (${host}).`;
+    return "Use um endereço público.";
   }
   return null;
 }
@@ -930,15 +930,12 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
 
   let textErr = null;
   if (!url && !text.trim()) {
-    textErr = "Informe uma URL pública ou um texto/nota para capturar.";
+    textErr = "Informe uma URL ou escreva a nota.";
   }
   setFieldError("ingest-text", "err-ingest-text", textErr);
 
   const meaningfulWhy = whySaved.replace(/[\s\u00a0\u200b\ufeff]+/g, "");
-  const whyErr =
-    meaningfulWhy.length < 12
-      ? "Descreva o motivo com pelo menos 12 caracteres válidos (regra anti-firehose)."
-      : null;
+  const whyErr = meaningfulWhy.length < 12 ? "Digite 12 caracteres sem contar espaços." : null;
   setFieldError("ingest-why", "err-ingest-why", whyErr);
 
   if (urlErr || textErr || whyErr) {

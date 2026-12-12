@@ -4,16 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <script src="/theme-init.js"></script>
     <title>Relembra Studio</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%230e6352' d='M2 1h12v14l-6-4-6 4z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="modulepreload" href="/app.js" />
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Ir para o conteúdo principal</a>
 
     <header class="topbar">
       <div class="brand">
-        <span class="brand-name">Relembra Studio</span>
+        <h1 class="brand-name">Relembra Studio</h1>
         <span class="conn-status" id="sse-indicator" data-state="offline">Offline</span>
       </div>
 
@@ -22,6 +24,7 @@
           <label for="bearer-token-input" class="sr-only">Token Bearer</label>
           <input
             id="bearer-token-input"
+            data-agent-secret
             type="password"
             autocomplete="off"
             placeholder="Cole o token Bearer"
@@ -42,7 +45,7 @@
     <nav class="workspace-nav" aria-label="Áreas de trabalho">
       <div role="tablist" aria-label="Workspaces do Relembra Studio" class="tablist">
         <button type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="true" tabindex="0">
-          Inbox &amp; Captura
+          Caixa de entrada
         </button>
         <button type="button" role="tab" id="tab-search" aria-controls="panel-search" aria-selected="false" tabindex="-1">
           Pesquisa
@@ -64,7 +67,7 @@
 
     <main id="main-content" class="main-shell">
       <div id="live-status" class="status-banner" role="status" aria-live="polite">
-        Abra via <code>relembra-studio serve --open</code> (código descartável <code>/auth/launch</code>) ou cole seu token Bearer no topo.
+        Use <code>relembra-studio serve --open</code> ou cole seu token para conectar.
       </div>
 
       <!-- 1. Inbox & Captura -->
@@ -101,7 +104,7 @@
                   id="ingest-url"
                   name="url"
                   type="url"
-                  placeholder="https://exemplo.com/artigo ou deixe vazio para nota"
+                  placeholder="https://exemplo.com/artigo"
                   aria-describedby="err-ingest-url"
                 />
                 <span id="err-ingest-url" class="field-error" hidden></span>
@@ -113,13 +116,13 @@
               </div>
 
               <div class="field">
-                <label for="ingest-text">Texto / Markdown (opcional para URL, obrigatório para nota)</label>
+                <label for="ingest-text">Texto ou Markdown da nota</label>
                 <textarea id="ingest-text" name="text" rows="4" aria-describedby="err-ingest-text"></textarea>
                 <span id="err-ingest-text" class="field-error" hidden></span>
               </div>
 
               <div class="field">
-                <label for="ingest-why">Por que salvar (mínimo 12 caracteres sem espaços)</label>
+                <label for="ingest-why">Por que salvar? (mín. 12 caracteres)</label>
                 <input
                   id="ingest-why"
                   name="whySaved"
@@ -182,7 +185,7 @@
       <!-- 2. Pesquisa -->
       <section role="tabpanel" id="panel-search" aria-labelledby="tab-search" class="workspace-panel" hidden="until-found">
         <section class="card" aria-labelledby="h-search">
-          <h2 id="h-search">Busca com isolamento de escopo e clean-room</h2>
+          <h2 id="h-search">Pesquisar nas fontes autorizadas</h2>
           <form id="search-form" class="search-bar" novalidate>
             <div class="field grow">
               <label for="search-query">Consulta</label>
@@ -351,7 +354,7 @@
     </main>
 
     <!-- Native modal <dialog> for Zoom Evidência -->
-    <dialog id="zoom-dialog" aria-labelledby="zoom-dialog-title">
+    <dialog id="zoom-dialog" aria-modal="true" aria-labelledby="zoom-dialog-title">
       <div class="dialog-head">
         <h2 id="zoom-dialog-title">Evidência completa</h2>
         <button type="button" class="btn-secondary" id="zoom-close-btn" autofocus>Fechar</button>
@@ -360,16 +363,17 @@
     </dialog>
 
     <!-- Native modal <dialog> for Verifiable Purge -->
-    <dialog id="purge-dialog" aria-labelledby="purge-dialog-title">
+    <dialog id="purge-dialog" aria-modal="true" aria-labelledby="purge-dialog-title">
       <div class="dialog-head">
         <h2 id="purge-dialog-title">Confirmar apagamento verificável</h2>
       </div>
       <form id="purge-form" class="stack-form" novalidate>
-        <p id="purge-plan-summary" class="muted-text"></p>
+        <p id="purge-plan-summary" class="muted-text" data-agent-hidden></p>
         <div class="field">
           <label for="purge-token-input">Token de confirmação</label>
           <input
             id="purge-token-input"
+            data-agent-secret
             name="confirmToken"
             type="text"
             required
@@ -380,7 +384,7 @@
         </div>
         <div class="actions-row">
           <button type="button" class="btn-secondary" id="purge-cancel-btn" autofocus>Cancelar</button>
-          <button type="submit" class="btn-danger">Executar purga 4-estados</button>
+          <button type="submit" class="btn-danger" data-agent-confirm="Apaga o artefato e seus dados derivados.">Apagar definitivamente</button>
         </div>
       </form>
     </dialog>
