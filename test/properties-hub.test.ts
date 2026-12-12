@@ -7,7 +7,12 @@ import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
-import { resolveSpdxAndTier } from "../src/security/policy.js";
+import {
+  generateCsprngToken,
+  resolveSpdxAndTier,
+  TokenPolicyStore,
+} from "../src/security/policy.js";
+import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
 
 function samples(seed: number) {
@@ -136,6 +141,88 @@ test("a fact has one decision, even before note resolves", () =>
           .prepare("SELECT count(*) AS n FROM memory_citation_bridge WHERE fact_id = ?")
           .get(id)?.["n"],
       ).toBe(Number(accepted));
+    }
+  }));
+
+test("an owner can explicitly recover interrupted reviews before or after note commit", () =>
+  withHub(async (hub) => {
+    const scope = "research/global";
+    const source = seedArticle(hub, scope);
+    const token = generateCsprngToken();
+    const tokenStore = new TokenPolicyStore();
+    tokenStore.register(token, owner);
+    const server = await startStudioHttpServer({ hub, tokenStore, host: "127.0.0.1", port: 0 });
+    const post = (path: string) =>
+      fetch(`${server.url}/api/${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: "{}",
+      });
+    try {
+      const operations: string[] = [];
+      for (const committed of [true, false]) {
+        const text = `Synthetic review interrupted after note commit: ${committed}`;
+        const { id: factId } = hub.proposeFactCandidate(owner, {
+          scope,
+          ...source,
+          proposedText: text,
+        });
+        const opId = `promote_${factId}`;
+        hub.db
+          .prepare(`INSERT INTO deletion_ledger(id,scope,requested_at,reason,status,proof_json)
+          VALUES (?,?,?,'pending_fact_promotion','running',?)`)
+          .run(
+            `crash_${factId}`,
+            scope,
+            Date.now(),
+            JSON.stringify({ factId, ...source, opId, principalId: owner.id }),
+          );
+        const orphan = committed
+          ? await hub.relembra.note(owner, {
+              scope,
+              text,
+              opId,
+              provenance: {
+                ...owner.provenance,
+                trust: "owner",
+                source: `studio:${source.itemId}:${source.spanId}`,
+              },
+            })
+          : undefined;
+        const blocked = await post(`facts/${factId}/approve`);
+        const live = hub.db.prepare("SELECT 1 FROM memories WHERE id = ? AND status <> 'redacted'");
+        if (orphan) expect(live.get(orphan.id)).toBeDefined();
+        expect(blocked.status).toBe(409);
+        expect(() => hub.rejectFactCandidate(owner, factId)).toThrow(OpConflictError);
+        expect((await post("purge/resume")).status).toBe(200);
+        if (orphan) expect(live.get(orphan.id)).toBeUndefined();
+        const retry = await post(`facts/${factId}/approve`);
+        expect(retry.status).toBe(200);
+        const { promoted } = (await retry.json()) as { promoted: { memoryId: string } };
+        expect(promoted.memoryId).not.toBe(orphan?.id);
+        expect(live.get(promoted.memoryId)).toBeDefined();
+        const op = hub.db
+          .prepare("SELECT op_id FROM ops WHERE memory_id = ?")
+          .get(promoted.memoryId);
+        if (typeof op?.["op_id"] !== "string") throw new Error("Missing promotion operation");
+        operations.push(op["op_id"]);
+        const decided = await post(`facts/${factId}/reject`);
+        expect(decided.status).toBe(409);
+        expect(await blocked.json()).toMatchObject({
+          message: expect.stringContaining("being promoted"),
+        });
+        expect(await decided.json()).toMatchObject({
+          message: expect.stringContaining("already been decided"),
+        });
+      }
+      const plan = hub.planPurge(owner, source.artifactId);
+      const receipt = await hub.executePurge(owner, source.artifactId, plan.confirmToken);
+      const tombstone = hub
+        .exportErasureTombstones(owner)
+        .find((t) => t.ledgerId === receipt.ledgerId);
+      expect(tombstone?.opRefs.map((ref) => ref.opId).sort()).toEqual(operations.sort());
+    } finally {
+      await server.close();
     }
   }));
 

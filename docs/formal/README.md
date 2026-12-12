@@ -26,6 +26,24 @@ conformance, or correctness during process crashes, recovery, database corruptio
 The panel model covers successful responses. The fact model ends before physical deletion.
 The other flows below have implementation checks or tests only.
 
+## Recover an interrupted fact review
+
+A decision returns HTTP 409 while another reviewer is promoting the fact or after the fact
+has been decided. Refresh an already decided fact. For an active promotion, wait for it to
+finish. A server restart alone cannot tell a crashed reviewer from a second live writer.
+
+After a confirmed crash, stop other writers to this database and use a single Studio instance.
+An owner can call `StudioHub.reconcilePendingPromotions(owner)` for promotions alone.
+The owner HTTP endpoint `POST /api/purge/resume` also resumes unfinished purges across the
+owner's scopes. Use it only when that broader recovery is intended. Its counters cover purges.
+
+If no note committed, recovery releases the reservation. If the note committed without a
+bridge, recovery redacts the orphan. Refresh the candidate and retry the decision if it is
+still proposed. Each approval reservation has its own operation ID because an operation whose
+note was redacted cannot be used again. Purge and backup replay retain the actual operation
+references for both earlier and newer bridges. The HTTP regression in
+`test/properties-hub.test.ts` checks both crash boundaries and the next purge.
+
 ## Where state changes
 
 | Flow | Transitions | Invariant and implementation |

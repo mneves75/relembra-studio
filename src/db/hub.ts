@@ -231,6 +231,15 @@ const MAX_DENIAL_ROWS = 500;
 // Every hub in this process must recognize active promotion UUIDs during recovery.
 const inProcessPromotions = new Set<string>();
 
+class FactReviewConflict extends OpConflictError {
+  constructor(promoting: boolean) {
+    super();
+    this.message = promoting
+      ? "This fact is being promoted. Wait for completion. After a crash, stop other writers before using POST /api/purge/resume as owner. This also resumes unfinished purges."
+      : "This fact has already been decided.";
+  }
+}
+
 // Resolve duplicate slugs only among readable scopes, with exact IDs taking precedence.
 function scopedSelection(scopes: string[], key?: string) {
   const filter = `WHERE scope IN (${scopes.map(() => "?").join(", ")})`;
@@ -2301,7 +2310,9 @@ export class StudioHub {
       )
       .get(scope, factId, factId, scope);
     if (!row) throw new MemoryNotFoundError();
-    if (row["status"] !== "proposed" || row["promoting"]) throw new OpConflictError();
+    if (row["status"] !== "proposed" || row["promoting"]) {
+      throw new FactReviewConflict(Boolean(row["promoting"]));
+    }
   }
 
   async approveFactToRelembra(
@@ -2336,7 +2347,8 @@ export class StudioHub {
     };
 
     const promLedgerId = `prom_${randomUUID()}`;
-    const opId = `promote_${input.factId}`;
+    // A recovered attempt may have left an irrevocably redacted Layer 3 operation.
+    const opId = promLedgerId;
     const startAt = this.clock.now();
     const { artifactId } = this.runImmediate(() => {
       this.requireOpenReview(input.factId, fScope);
@@ -2655,18 +2667,20 @@ export class StudioHub {
 
       const bridgeRows = this.db
         .prepare(
-          `SELECT DISTINCT relembra_memory_id, fact_id, promoted_by FROM memory_citation_bridge
-           WHERE item_id IN (${ph}) AND redacted_at IS NULL`,
+          `SELECT DISTINCT b.relembra_memory_id, b.promoted_by, o.op_id
+           FROM memory_citation_bridge b
+           LEFT JOIN ops o ON o.memory_id = b.relembra_memory_id AND o.principal_id = b.promoted_by
+           WHERE b.item_id IN (${ph}) AND b.redacted_at IS NULL`,
         )
         .all(...itemIds) as {
         relembra_memory_id: string;
-        fact_id: string;
+        op_id: string | null;
         promoted_by: string;
       }[];
       bridgedMemoryIds = [...new Set(bridgeRows.map((r) => r.relembra_memory_id))];
       for (const b of bridgeRows) {
-        if (b.promoted_by && b.fact_id) {
-          bridgedOpRefs.push({ principalId: b.promoted_by, opId: `promote_${b.fact_id}` });
+        if (b.promoted_by && b.op_id) {
+          bridgedOpRefs.push({ principalId: b.promoted_by, opId: b.op_id });
         }
       }
 
