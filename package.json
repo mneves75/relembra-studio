@@ -1,6 +1,6 @@
 {
   "name": "relembra-studio",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
   "license": "MIT",
   "author": "mneves75",
@@ -26,7 +26,7 @@
     }
   },
   "scripts": {
-    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs && bun build --minify --target browser src/ui/app.js src/ui/theme-init.js src/ui/styles.css src/ui/manual.js src/ui/manual.css --outdir dist/ui",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
     "test": "bun test --parallel=4 --timeout 20000",
