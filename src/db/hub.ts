@@ -2391,9 +2391,16 @@ export class StudioHub {
           },
         })
         .catch((err) => {
+          // An acknowledgement can fail after commit. Keep that reservation until
+          // recovery redacts the orphan, even if checking the operation itself fails.
           this.db
-            .prepare("UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ?")
-            .run(this.clock.now(), promLedgerId);
+            .prepare(
+              `UPDATE deletion_ledger SET status = 'failed', completed_at = ?
+               WHERE id = ? AND NOT EXISTS (
+                 SELECT 1 FROM ops WHERE principal_id = ? AND op_id = ? AND memory_id IS NOT NULL
+               )`,
+            )
+            .run(this.clock.now(), promLedgerId, principal.id, opId);
           throw err;
         });
 

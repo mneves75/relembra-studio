@@ -144,6 +144,37 @@ test("a fact has one decision, even before note resolves", () =>
     }
   }));
 
+test("a lost note acknowledgement cannot leave two live memories after retry", () =>
+  withHub(async (hub, other) => {
+    const scope = "research/global";
+    const source = seedArticle(hub, scope);
+    const note = hub.relembra.note.bind(hub.relembra);
+    for (const committed of [false, true]) {
+      const { id: factId } = hub.proposeFactCandidate(owner, {
+        scope,
+        ...source,
+        proposedText: `Lost acknowledgement after note commit: ${committed}`,
+      });
+      (hub.relembra as { note: typeof note }).note = async (principal, input) => {
+        if (committed) await note(principal, input);
+        throw new Error("lost acknowledgement");
+      };
+      await expect(hub.approveFactToRelembra(owner, { factId })).rejects.toThrow(
+        "lost acknowledgement",
+      );
+      const retry = () => other.approveFactToRelembra(owner, { factId });
+      if (committed) {
+        await expect(retry()).rejects.toThrow(OpConflictError);
+        expect(() => other.rejectFactCandidate(owner, factId)).toThrow(OpConflictError);
+        expect((await other.reconcilePendingPromotions(owner)).redacted).toBe(1);
+      }
+      await retry();
+    }
+    expect(
+      hub.db.prepare("SELECT count(*) AS n FROM memories WHERE status <> 'redacted'").get()?.["n"],
+    ).toBe(2);
+  }));
+
 test("an owner can explicitly recover interrupted reviews before or after note commit", () =>
   withHub(async (hub) => {
     const scope = "research/global";

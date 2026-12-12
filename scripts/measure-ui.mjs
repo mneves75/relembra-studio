@@ -18,6 +18,32 @@ const patterns = execFileSync("bun", ["build", "scripts/ui-patterns.js", "--form
 const browser = await chromium.launch({ channel: "chrome" });
 const tabs = ["inbox", "search", "dossiers", "promotion", "governance", "eval"];
 
+async function checkTrailingRefresh(page) {
+  const started = page.waitForRequest("**/api/jobs", { timeout: 5000 });
+  const release = Promise.withResolvers();
+  let calls = 0;
+  const route = async (req) => {
+    if (++calls > 1) return req.continue();
+    await release.promise;
+    await req.abort();
+  };
+  await page.route("**/api/jobs", route);
+  const button = page.locator("#btn-refresh-overview");
+  try {
+    await button.click();
+    await started;
+    await button.click();
+    await button.click();
+    const response = page.waitForResponse("**/api/jobs", { timeout: 5000 });
+    release.resolve();
+    assert((await response).ok());
+    assert.equal(calls, 2);
+  } finally {
+    release.resolve();
+    await page.unroute("**/api/jobs", route);
+  }
+}
+
 async function measure(width, run) {
   const dir = mkdtempSync(join(tmpdir(), "studio-ui-"));
   const studioDb = openStudioDatabase({
@@ -94,15 +120,17 @@ async function measure(width, run) {
       }).observe({ type: "layout-shift", buffered: true });
     });
     const checkpoints = [];
+    const total = (key) => [...sockets].reduce((sum, socket) => sum + socket[key], 0);
+    let previousSent = 0;
+    let previousReceived = 0;
     const record = async () => {
       const entry = await page.evaluate(() => ({
         ms: Math.round(performance.now()),
         overflow: document.documentElement.scrollWidth - innerWidth,
         shifts: window.shifts.splice(0),
       }));
-      const total = (key) => [...sockets].reduce((sum, socket) => sum + socket[key], 0);
-      const received = total("bytesWritten");
-      const sent = total("bytesRead");
+      const received = total("bytesWritten") - previousReceived;
+      const sent = total("bytesRead") - previousSent;
       assert(received > 0 && sent > 0);
       checkpoints.push({ phase, received, sent, count: requests.length, ...entry });
     };
@@ -167,12 +195,21 @@ async function measure(width, run) {
       () => performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
     );
     console.log(JSON.stringify({ width, run, paint, checkpoints, requests, errors }));
-    // Drive the SDK's keyboard and ARIA checks after the measured flow.
-    if (width > 900) {
-      await page.evaluate(patterns);
-      await page.evaluate(() => globalThis.verifyWorkspace());
-      assert.equal(await page.getByRole("tab", { selected: true }).count(), 1);
+    const boot = checkpoints[0];
+    const end = checkpoints.at(-1);
+    assert(boot.count <= 11 && boot.sent + boot.received < 50000);
+    assert(requests.some(([step, path]) => step === "overview" && path === "/api/relembra/stats"));
+    assert(end.sent + end.received < 111141, "console transfer budget exceeded");
+    for (const entry of checkpoints) {
+      assert.equal(entry.overflow, 0, entry.phase);
+      assert.equal(entry.shifts.length, 0, entry.phase);
     }
+    if (run === 0) await checkTrailingRefresh(page);
+    // Drive the SDK's keyboard and ARIA checks after the measured flow.
+    if (width < 900) await click("#nav-toggle");
+    await page.evaluate(patterns);
+    await page.evaluate(() => globalThis.verifyWorkspace());
+    assert.equal(await page.getByRole("tab", { selected: true }).count(), 1);
     for (const theme of ["dark", "light", "system"]) {
       const choice = page.locator(`[data-theme-choice=${theme}]`);
       await choice.press("Space");
@@ -184,6 +221,41 @@ async function measure(width, run) {
         (await page.getByRole("tab", { name: /\S/ }).count()),
     );
     assert.deepEqual(errors, []);
+    await page.goto("about:blank");
+    // HTTP keep-alive sockets can also serve the next document.
+    previousSent = total("bytesRead");
+    previousReceived = total("bytesWritten");
+    requests.length = 0;
+    checkpoints.length = 0;
+    phase = "manual";
+    await page.goto(`${srv.url}/manual.html`);
+    await page.evaluate(() => document.fonts.ready);
+    await settle();
+    if (run === 0) {
+      phase = "contents";
+      if (width < 900) {
+        await click("#toc-toggle");
+        await page.keyboard.press("Escape");
+        assert.equal(await page.getAttribute("#toc-toggle", "aria-expanded"), "false");
+      }
+      for (const href of await page
+        .locator(".toc a")
+        .evaluateAll((links) => links.map((a) => a.hash))) {
+        if (width < 900) await click("#toc-toggle");
+        await click(`.toc a[href="${href}"]`);
+        await page.waitForFunction((hash) => location.hash === hash, href);
+        const top = await page.locator(href).evaluate((el) => el.getBoundingClientRect().top);
+        assert(top >= (width < 900 ? 70 : 0), href);
+      }
+      await settle();
+    }
+    console.log(JSON.stringify({ width, run, manual: checkpoints, requests, errors }));
+    assert(checkpoints[0].received + checkpoints[0].sent < 40000);
+    assert.deepEqual(errors, []);
+    for (const entry of checkpoints) {
+      assert.equal(entry.overflow, 0, entry.phase);
+      assert.equal(entry.shifts.length, 0, entry.phase);
+    }
   } finally {
     network.unsubscribe(track);
     await page.close();

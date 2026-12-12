@@ -18,12 +18,13 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 
 | TLA+ model | Bound | Generated / distinct | Depth | Counterexample with guard removed |
 | --- | --- | ---: | ---: | --- |
-| FactReview | One proposed fact, two reviewers, successful or failed notes, source may be hidden | 19 / 12 | 4 | Start A → start B leaves both promotions running |
-| PanelRefresh | One panel, two successive sessions, at most one late request from the first session | 103 / 36 | 8 | Refresh → replace session → finish old request displays old data |
+| FactReview | One fact, two reviewers, unacknowledged commit, recovery, source hiding | 27 / 16 | 5 | Start A → start B leaves both promotions running |
+| PanelRefresh | One resource, two successive sessions, one late request, success or failure | 127 / 36 | 8 | Refresh → replace session → finish old request displays old data |
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
-The panel model covers successful responses. The fact model ends before physical deletion.
+The panel model counts shared navigation badges as visible. The fact model abstracts orphan
+redaction as one atomic recovery step and ends before physical deletion.
 The other flows below have implementation checks or tests only.
 
 ## Recover an interrupted fact review
@@ -37,7 +38,9 @@ An owner can call `StudioHub.reconcilePendingPromotions(owner)` for promotions a
 The owner HTTP endpoint `POST /api/purge/resume` also resumes unfinished purges across the
 owner's scopes. Use it only when that broader recovery is intended. Its counters cover purges.
 
-If no note committed, recovery releases the reservation. If the note committed without a
+An error before commit allows immediate retry. A lost acknowledgement after commit keeps
+the reservation. If no note committed before a crash, recovery releases the reservation.
+If the note committed without a
 bridge, recovery redacts the orphan. Refresh the candidate and retry the decision if it is
 still proposed. Each approval reservation has its own operation ID because an operation whose
 note was redacted cannot be used again. Purge and backup replay retain the actual operation
@@ -62,7 +65,7 @@ references for both earlier and newer bridges. The HTTP regression in
 | Temporary grants | Issued → consumed or expired | Launch codes in `src/server/http.ts` and attachment tickets in `StudioHub` are one-use, with separate deadlines. |
 | Stream | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. |
 | MCP input | Accumulating → dispatch or discard until newline → resume, EOF → drain | `src/mcp/stdio.ts` bounds frames and tracks outstanding requests. Notifications have no response. |
-| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Tab activation selects one panel. Each panel goes idle → loading → dirty when another refresh arrives. Completion runs one trailing read if still visible and current. |
+| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. Hidden panels share the inbox and fact counters. |
 | Evaluation | Started → results → finished | `src/eval/suite.ts`, `eval_run` and `eval_result` keep the corpus and per-question records tied to a run. |
 
 ## Read performance

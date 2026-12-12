@@ -4,7 +4,8 @@ CONSTANT CheckEpoch
 VARIABLES epoch, loading, dirty, stale, displayed, visible
 vars == <<epoch, loading, dirty, stale, displayed, visible>>
 
-\* A single panel, two successive sessions, at most one old request.
+\* One resource, two successive sessions, at most one old request.
+\* visible means needed by the active panel or a shared navigation badge.
 Init ==
   /\ epoch = 1 /\ displayed = 0 /\ visible = TRUE
   /\ loading = FALSE /\ dirty = FALSE /\ stale = FALSE
@@ -14,10 +15,10 @@ Refresh ==
   /\ loading' = TRUE /\ dirty' = loading
   /\ UNCHANGED <<epoch, stale, displayed, visible>>
 
-Finish ==
+Finish(success) ==
   /\ loading
-  /\ displayed' = epoch
-  /\ loading' = (dirty /\ visible)
+  /\ displayed' = IF success THEN epoch ELSE displayed
+  /\ loading' = dirty
   /\ dirty' = FALSE
   /\ UNCHANGED <<epoch, stale, visible>>
 
@@ -41,7 +42,7 @@ FinishOld ==
   /\ displayed' = IF CheckEpoch THEN displayed ELSE 1
   /\ UNCHANGED <<epoch, loading, dirty, visible>>
 
-Next == Refresh \/ Finish \/ Hide \/ Show \/ ReplaceSession \/ FinishOld
+Next == Refresh \/ (\E ok \in BOOLEAN : Finish(ok)) \/ Hide \/ Show \/ ReplaceSession \/ FinishOld
 Spec == Init /\ [][Next]_vars
 NoOldResult == displayed = 0 \/ displayed = epoch
 DirtyOnlyWhileLoading == dirty => loading

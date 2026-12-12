@@ -1308,9 +1308,15 @@ function showLoading() {
   }
 }
 
-const overview = [loadInbox, loadFacts];
+async function loadStats() {
+  const epoch = sessionEpoch;
+  const stats = await apiFetch("/api/relembra/stats").catch(() => null);
+  if (isSessionCurrent(epoch)) latest.stats = stats;
+}
+
+const badges = [loadInbox, loadFacts];
 const panelLoaders = {
-  "panel-overview": overview,
+  "panel-overview": [...badges, loadStats],
   "panel-inbox": [loadInbox],
   "panel-search": [],
   "panel-dossiers": [loadDossiersAndMatrices],
@@ -1334,7 +1340,12 @@ async function refreshResource(load, epoch) {
     try {
       do {
         state.dirty = false;
-        await load();
+        try {
+          await load();
+        } catch (err) {
+          // A queued refresh supersedes this failed snapshot.
+          if (!state.dirty) throw err;
+        }
       } while (state.dirty && isSessionCurrent(epoch));
     } finally {
       if (refreshing.get(load) === state) refreshing.delete(load);
@@ -1349,7 +1360,7 @@ async function refreshVisible(updateBadges = false) {
   const panel = panels.find((p) => !p.hidden);
   if (!panel) return;
   const loaders = new Set(panelLoaders[panel.id]);
-  if (updateBadges) for (const load of overview) loaders.add(load);
+  if (updateBadges) for (const load of badges) loaders.add(load);
   const results = await Promise.allSettled(
     [...loaders].map((load) => refreshResource(load, epoch)),
   );
@@ -1367,13 +1378,9 @@ async function refreshVisible(updateBadges = false) {
 async function connectSession() {
   const epoch = sessionEpoch;
   if (!getToken()) return;
-  const [me, stats] = await Promise.all([
-    apiFetch("/api/me"),
-    apiFetch("/api/relembra/stats").catch(() => null),
-  ]);
+  const me = await apiFetch("/api/me");
   if (!isSessionCurrent(epoch)) return;
   currentPrincipal = me;
-  latest.stats = stats;
   applySession(me);
   syncScopeOptions(me);
   showLoading();
