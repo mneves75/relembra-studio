@@ -100,6 +100,68 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
+function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
+  if (principal.readable.length === 0) {
+    return { liveMemories: 0, scopesCount: 0, scopes: [] };
+  }
+  const placeholders = principal.readable.map(() => "?").join(", ");
+  const scopeRows = hub.db
+    .prepare(
+      `SELECT scope, COUNT(*) AS count
+             FROM memories
+             WHERE status = 'live' AND scope IN (${placeholders})
+             GROUP BY scope
+             ORDER BY count DESC, scope ASC`,
+    )
+    .all(...principal.readable) as { scope: string; count: number }[];
+  const liveMemories = scopeRows.reduce((acc, row) => acc + Number(row.count), 0);
+  return {
+    liveMemories,
+    scopesCount: scopeRows.length,
+    scopes: scopeRows.map((row) => ({ scope: row.scope, count: Number(row.count) })),
+  };
+}
+
+function overview(hub: StudioHub, principal: StudioPrincipal) {
+  const artifacts = hub.listArtifacts(principal);
+  const jobs = hub.listJobs(principal);
+  const active = jobs.filter(
+    (j) => j.state === "queued" || j.state === "working" || j.state === "input_required",
+  );
+  const failed = jobs.filter((j) => j.state === "failed");
+  const proposed = hub.listProposedFacts(principal).filter((f) => f.status === "proposed");
+  const fact =
+    principal.actorKind === "human" && principal.trustCeiling === "owner" ? proposed[0] : undefined;
+  const job = fact ? undefined : (failed[0] ?? active[0]);
+  return {
+    stats: memoryStats(hub, principal),
+    total: artifacts.length,
+    stale: artifacts.filter((a) => a.freshnessStatus !== "fresh").length,
+    recent: artifacts
+      .slice(0, 6)
+      .map(({ id, title, canonicalKey, modality, scope, firstIngestedAt }) => ({
+        id,
+        title: title || canonicalKey,
+        modality,
+        scope,
+        firstIngestedAt,
+      })),
+    active: active.length,
+    failed: failed.length,
+    proposed: proposed.length,
+    job: job && {
+      scope: job.scope,
+      submittedUrl: job.submittedUrl,
+      modality: job.modality,
+      state: job.state,
+      progressPct: job.progressPct,
+      errorCode: job.errorCode,
+      errorDetail: job.errorDetail,
+    },
+    fact: fact && { scope: fact.scope, objectText: fact.objectText.slice(0, 141) },
+  };
+}
+
 function sendJson(
   res: ServerResponse,
   status: number,
@@ -523,6 +585,35 @@ export async function startStudioHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/overview") {
+        sendJson(res, 200, overview(options.hub, principal));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/inbox") {
+        sendJson(res, 200, {
+          jobs: options.hub.listJobs(principal).map((job) => ({
+            taskId: job.taskId,
+            scope: job.scope,
+            modality: job.modality,
+            state: job.state,
+            progressPct: job.progressPct,
+            errorCode: job.errorCode,
+            stage: job.stage,
+          })),
+          artifacts: options.hub.listArtifacts(principal).map((item) => ({
+            id: item.id,
+            scope: item.scope,
+            title: item.title,
+            canonicalKey: item.canonicalKey,
+            modality: item.modality,
+            license: item.licenseSpdx || item.cleanRoomTier,
+            freshnessStatus: item.freshnessStatus,
+          })),
+        });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/artifacts") {
         const scope = urlObj.searchParams.get("scope");
         const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
@@ -845,26 +936,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/relembra/stats") {
-        if (principal.readable.length === 0) {
-          sendJson(res, 200, { liveMemories: 0, scopesCount: 0, scopes: [] });
-          return;
-        }
-        const placeholders = principal.readable.map(() => "?").join(", ");
-        const scopeRows = options.hub.db
-          .prepare(
-            `SELECT scope, COUNT(*) AS count
-             FROM memories
-             WHERE status = 'live' AND scope IN (${placeholders})
-             GROUP BY scope
-             ORDER BY count DESC, scope ASC`,
-          )
-          .all(...principal.readable) as { scope: string; count: number }[];
-        const liveMemories = scopeRows.reduce((acc, row) => acc + Number(row.count), 0);
-        sendJson(res, 200, {
-          liveMemories,
-          scopesCount: scopeRows.length,
-          scopes: scopeRows.map((row) => ({ scope: row.scope, count: Number(row.count) })),
-        });
+        sendJson(res, 200, memoryStats(options.hub, principal));
         return;
       }
 

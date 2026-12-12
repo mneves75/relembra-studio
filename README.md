@@ -1,6 +1,8 @@
-# Relembra Studio (`v0.4.0`)
+# Relembra Studio (`v0.5.0`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
+
+A visão geral mostra as seis capturas mais recentes e os totais da janela de até 100 registros. Os detalhes continuam disponíveis na aba Captura. Veja as [medições em rede lenta](docs/performance.md) e os [modelos de revisão e atualização](docs/formal/README.md).
 
 ## Arquitetura em 3 camadas
 

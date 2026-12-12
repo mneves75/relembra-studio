@@ -48,6 +48,7 @@ function ownerPrincipal(): StudioPrincipal {
 }
 
 interface Fixture {
+  readonly hub: StudioHub;
   readonly srv: StudioHttpServerHandle;
   readonly ownerToken: string;
   readonly memberToken: string;
@@ -77,7 +78,7 @@ async function withServer(
       ...options,
     });
     try {
-      await fn({ srv, ownerToken, memberToken });
+      await fn({ hub, srv, ownerToken, memberToken });
     } finally {
       await srv.close();
     }
@@ -474,5 +475,57 @@ describe("token handoff through the URL fragment", () => {
     expect(app).toContain('from "./session-handoff.js"');
     expect(app).not.toContain('hash.slice("#token=".length)');
     expect(app).toContain("handoffTokenFromHash(window.location.hash, window.location.hostname)");
+  });
+});
+
+test("console snapshots count the same visible rows and only send display fields", async () => {
+  await withServer({}, async ({ srv, hub, ownerToken, memberToken }) => {
+    for (let i = 0; i < 12; i++) {
+      const url = `https://example.org/${i}`;
+      hub.ingestExtractedArtifact(ownerPrincipal(), {
+        scope: i % 3 === 0 ? "empresa/geral" : "research/global",
+        opId: `capture-${i}`,
+        modality: "web_article",
+        canonicalKey: `url:${url}`,
+        rawSubmittedRef: url,
+        whySaved: "Measure the console",
+        title: `Source ${i}`,
+        extractorUsed: "fixture",
+        ssrfPolicyOk: true,
+        items: [{ itemKind: "web_article", text: `Source ${i}`, spans: [] }],
+      });
+    }
+    for (const [token, count] of [
+      [memberToken, 4],
+      [ownerToken, 12],
+    ] as const) {
+      const get = async (path: string) => {
+        const res = await rawGet(srv.port, `/api/${path}`, { Authorization: `Bearer ${token}` });
+        expect(res.status).toBe(200);
+        return JSON.parse(res.body);
+      };
+      const { artifacts } = await get("artifacts");
+      expect(artifacts.length).toBe(count);
+      const overview = await get("overview");
+      expect(overview.total).toBe(count);
+      expect(overview.stale).toBe(0);
+      expect(overview.stats).toEqual(await get("relembra/stats"));
+      expect(overview.recent).toEqual(
+        artifacts
+          .slice(0, 6)
+          .map(({ id, title, modality, scope, firstIngestedAt }: Record<string, unknown>) => ({
+            id,
+            title,
+            modality,
+            scope,
+            firstIngestedAt,
+          })),
+      );
+      const inbox = await get("inbox");
+      expect(inbox.artifacts.map((a: { id: string }) => a.id)).toEqual(
+        artifacts.map((a: { id: string }) => a.id),
+      );
+      expect(JSON.stringify(inbox).length).toBeLessThan(JSON.stringify(artifacts).length / 2);
+    }
   });
 });

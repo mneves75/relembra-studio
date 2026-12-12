@@ -10,6 +10,8 @@ import { StudioHub } from "../dist/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../dist/security/policy.js";
 import { startStudioHttpServer } from "../dist/server/http.js";
 
+const seedCount = Number(process.env.UI_SEED_COUNT ?? 0);
+assert(Number.isInteger(seedCount) && seedCount >= 0 && seedCount <= 100);
 const samples = Number(process.argv[2] ?? 3);
 assert(Number.isInteger(samples) && samples > 0);
 const patterns = execFileSync("bun", ["build", "scripts/ui-patterns.js", "--format=iife"], {
@@ -19,7 +21,7 @@ const browser = await chromium.launch({ channel: "chrome" });
 const tabs = ["inbox", "search", "dossiers", "promotion", "governance", "eval"];
 
 async function checkTrailingRefresh(page) {
-  const started = page.waitForRequest("**/api/jobs", { timeout: 5000 });
+  const started = page.waitForRequest("**/api/overview", { timeout: 5000 });
   const release = Promise.withResolvers();
   let calls = 0;
   const route = async (req) => {
@@ -27,20 +29,20 @@ async function checkTrailingRefresh(page) {
     await release.promise;
     await req.abort();
   };
-  await page.route("**/api/jobs", route);
+  await page.route("**/api/overview", route);
   const button = page.locator("#btn-refresh-overview");
   try {
     await button.click();
     await started;
     await button.click();
     await button.click();
-    const response = page.waitForResponse("**/api/jobs", { timeout: 5000 });
+    const response = page.waitForResponse("**/api/overview", { timeout: 5000 });
     release.resolve();
     assert((await response).ok());
     assert.equal(calls, 2);
   } finally {
     release.resolve();
-    await page.unroute("**/api/jobs", route);
+    await page.unroute("**/api/overview", route);
   }
 }
 
@@ -53,7 +55,7 @@ async function measure(width, run) {
   const tokenStore = new TokenPolicyStore();
   const token = generateCsprngToken();
   const scopes = ["research/global"];
-  tokenStore.register(token, {
+  const owner = {
     id: "fixture",
     readable: scopes,
     writable: scopes,
@@ -64,9 +66,26 @@ async function measure(width, run) {
     cleanRoomMode: "standard",
     actorKind: "human",
     provenance: { agent: "fixture", harness: "browser", model: "fixture", host: "local" },
-  });
+  };
+  tokenStore.register(token, owner);
+  const hub = new StudioHub({ studioDb });
+  for (let i = 0; i < seedCount; i++) {
+    const url = `https://example.org/source/${i}`;
+    hub.ingestExtractedArtifact(owner, {
+      scope: scopes[0],
+      opId: `seed-${i}`,
+      modality: "web_article",
+      canonicalKey: `url:${url}`,
+      rawSubmittedRef: url,
+      whySaved: "Initial collection",
+      title: `Archive ${i}`,
+      extractorUsed: "fixture",
+      ssrfPolicyOk: true,
+      items: [{ itemKind: "web_article", text: `Synthetic source ${i}`, spans: [] }],
+    });
+  }
   const srv = await startStudioHttpServer({
-    hub: new StudioHub({ studioDb }),
+    hub,
     tokenStore,
     host: "127.0.0.1",
     port: 0,
@@ -149,6 +168,11 @@ async function measure(width, run) {
     await page
       .locator('#sse-indicator[data-state="online"]')
       .waitFor({ timeout: 20000, state: "attached" });
+    await page.locator("#stat-artifacts").filter({ hasText: /[0-9]/ }).waitFor();
+    assert.equal(
+      await page.textContent("#stat-artifacts"),
+      seedCount === 100 ? "100+" : String(seedCount),
+    );
     await record();
     if (process.env.UI_SHOTS)
       await page.screenshot({ path: `${process.env.UI_SHOTS}/${width}.png` });
@@ -164,7 +188,11 @@ async function measure(width, run) {
     await page.fill("#ingest-text", "Jacaranda botanical sample from the orchard.");
     await page.fill("#ingest-why", "Para validar a pesquisa do Studio");
     await click("#ingest-form button[type=submit]");
-    await page.locator("#artifacts-tbody button").first().waitFor({ timeout: 12000 });
+    await page
+      .locator("#artifacts-tbody")
+      .getByText("Test note", { exact: true })
+      .first()
+      .waitFor({ timeout: 12000 });
     await settle();
     phase = "zoom";
     await page
@@ -173,7 +201,10 @@ async function measure(width, run) {
       .first()
       .click();
     await page.locator("#zoom-dialog[open]").waitFor();
-    await click("#zoom-close-btn");
+    // Native modal dismissal requires a trusted browser key, not a synthetic DOM event.
+    await page.getByRole("dialog", { name: "Evidência completa" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator("#zoom-dialog").waitFor({ state: "hidden" });
     await settle();
     for (const name of tabs.slice(1).concat("inbox")) {
       await navigate(name);
@@ -187,6 +218,7 @@ async function measure(width, run) {
     phase = "purge-plan";
     await page.getByRole("button", { name: "Apagar", exact: true }).first().click();
     await page.locator("#purge-dialog[open]").waitFor();
+    await page.getByRole("dialog", { name: "Apagar de forma verificável" }).waitFor();
     await click("#purge-cancel-btn");
     await settle();
     await navigate("overview");
@@ -194,20 +226,27 @@ async function measure(width, run) {
     const paint = await page.evaluate(
       () => performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
     );
-    console.log(JSON.stringify({ width, run, paint, checkpoints, requests, errors }));
+    console.log(JSON.stringify({ width, run, seedCount, paint, checkpoints, requests, errors }));
     const boot = checkpoints[0];
     const end = checkpoints.at(-1);
-    assert(boot.count <= 11 && boot.sent + boot.received < 50000);
-    assert(requests.some(([step, path]) => step === "overview" && path === "/api/relembra/stats"));
-    assert(end.sent + end.received < 111141, "console transfer budget exceeded");
+    assert(boot.count <= 7 && boot.sent + boot.received < 35000);
+    assert(requests.some(([step, path]) => step === "overview" && path === "/api/overview"));
+    assert(
+      end.sent + end.received < (seedCount ? 200000 : 65000),
+      "console transfer budget exceeded",
+    );
     for (const entry of checkpoints) {
       assert.equal(entry.overflow, 0, entry.phase);
       assert.equal(entry.shifts.length, 0, entry.phase);
     }
+    phase = "keyboard";
     if (run === 0) await checkTrailingRefresh(page);
-    // Drive the SDK's keyboard and ARIA checks after the measured flow.
-    if (width < 900) await click("#nav-toggle");
     await page.evaluate(patterns);
+    // Drive the SDK's keyboard and ARIA checks after the measured flow.
+    if (width < 900) {
+      await page.evaluate(() => globalThis.verifyMenu());
+      if (!(await page.locator("#tab-overview").isVisible())) await click("#nav-toggle");
+    }
     await page.evaluate(() => globalThis.verifyWorkspace());
     assert.equal(await page.getByRole("tab", { selected: true }).count(), 1);
     for (const theme of ["dark", "light", "system"]) {
@@ -220,6 +259,11 @@ async function measure(width, run) {
       (await page.getByRole("button", { name: /\S/ }).count()) +
         (await page.getByRole("tab", { name: /\S/ }).count()),
     );
+    await settle();
+    const keyboard = checkpoints.at(-1);
+    console.log(JSON.stringify({ width, run, keyboard }));
+    assert.equal(keyboard.shifts.length, 0);
+    assert.equal(keyboard.overflow, 0);
     assert.deepEqual(errors, []);
     await page.goto("about:blank");
     // HTTP keep-alive sockets can also serve the next document.

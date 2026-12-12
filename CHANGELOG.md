@@ -4,6 +4,13 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+- Add scoped console reads for the overview and inbox. Send six recent references and totals for the overview, and just the displayed columns for the inbox. Keep the existing detail endpoints. Start the event stream alongside the initial summary.
+- Allocate revisions above drafts and hidden rows, keep the final primary item canonical when a capture repeats a kind, and exclude drafts from historical search. Add seeded properties and a bounded [revision model](docs/formal/README.md) with three counterexamples. Existing records are unchanged.
+- Keep the mobile toolbar stable as the connection changes. Increase touch targets, use 16px form controls on mobile, align stat labels and size scope badges to content.
+- Exercise the mobile menu with UI SDK, check native dialog dismissal, and measure [populated and empty workspaces](docs/performance.md). Run the Studio suite, Node smoke and populated browser check concurrently after build in CI.
+
 ## [0.4.0] - 2026-12-12
 
 - Batch read-only policy, matrix and dossier queries while retaining scope filters, ordering and confidence precision.

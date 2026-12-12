@@ -925,6 +925,10 @@ input[type="search"]::-webkit-search-cancel-button {
   padding: 12px 0;
 }
 
+:where(#overview-scopes) .row-item {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
 .row-item + .row-item {
   border-top: 1px solid var(--line);
 }
@@ -1569,6 +1573,12 @@ dialog[open] {
     padding: 2px 4px;
   }
 
+  .icon-btn,
+  .theme-switch button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
   .sidebar .nav-toggle {
     display: inline-grid;
   }
@@ -1611,8 +1621,17 @@ dialog[open] {
     padding: 0 2px 32px;
   }
 
+  input,
+  textarea,
+  select {
+    font-size: 1rem;
+  }
+
   .search-trigger {
-    min-width: 0;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    justify-content: center;
   }
 
   .search-trigger-label,
@@ -1627,8 +1646,9 @@ dialog[open] {
 
 @media (max-width: 560px) {
   .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px;
-    flex-wrap: nowrap;
   }
 
   .topbar-end {
@@ -1637,8 +1657,7 @@ dialog[open] {
 
   .app .conn-status {
     min-inline-size: 0;
-    max-width: 7.6rem;
-    overflow: hidden;
+    padding-inline: 6px;
   }
 
   .app #btn-capture-shortcut span {
@@ -1647,7 +1666,7 @@ dialog[open] {
   }
 
   .app #btn-capture-shortcut {
-    width: 40px;
+    width: 44px;
     padding: 0;
   }
 
@@ -1680,6 +1699,11 @@ dialog[open] {
     padding: 14px;
   }
 
+  .stat-label {
+    min-block-size: 2lh;
+    align-items: start;
+  }
+
   .stat-value {
     font-size: 2rem;
   }
@@ -1690,6 +1714,16 @@ dialog[open] {
 
   .row-item .row-date {
     display: none;
+  }
+}
+
+@media (max-width: 359px) {
+  .topbar {
+    grid-template-columns: 1fr;
+  }
+
+  .topbar-end {
+    justify-content: space-between;
   }
 }
 
