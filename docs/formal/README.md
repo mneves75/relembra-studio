@@ -6,12 +6,14 @@ Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.9 from the reposi
 Each normal config must exit 0. Each negative control disables one guard and must exit 12.
 
 ```sh
-for model in FactReview PanelRefresh; do
+for model in FactReview PanelRefresh ItemRevision; do
   file="docs/formal/$model"
   everystate -workers 1 -config "$file.cfg" "$file.tla" || exit 1
-  result=0
-  everystate -workers 1 -config "$file-unguarded.cfg" "$file.tla" || result=$?
-  test "$result" = 12 || exit 1
+  for control in "$file"-*.cfg; do
+    result=0
+    everystate -workers 1 -config "$control" "$file.tla" || result=$?
+    test "$result" = 12 || exit 1
+  done
 done
 env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 ```
@@ -20,12 +22,35 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | --- | --- | ---: | ---: | --- |
 | FactReview | One fact, two reviewers, unacknowledged commit, recovery, source hiding | 27 / 16 | 5 | Start A → start B leaves both promotions running |
 | PanelRefresh | One resource, two successive sessions, one late request, success or failure | 127 / 36 | 8 | Refresh → replace session → finish old request displays old data |
+| ItemRevision | One logical item, five revisions, one or two occurrences per capture | 775 / 543 | 11 | Reserve draft → capture reuses its number. Two occurrences leave the primary on the first. A historical query returns a draft. |
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
 The panel model counts shared navigation badges as visible. The fact model abstracts orphan
 redaction as one atomic recovery step and ends before physical deletion.
 The other flows below have implementation checks or tests only.
+
+## Capture and historical search
+
+The latest allocated revision and the current published head can differ. A draft or a
+soft-deleted row still occupies its revision number. Within the immediate transaction,
+`ingestExtractedArtifact` reads both values, supersedes the live canonical row if present,
+and inserts the next revision. The first kind in a capture is primary. When that kind
+occurs again, the primary pointer follows its last occurrence.
+
+| Event | State after the event | Safety condition |
+| --- | --- | --- |
+| Capture a kind | New canonical head, previous live head superseded | Allocate above every retained revision. Only a live head becomes the predecessor. |
+| Add a draft | Number reserved, current head unchanged | A draft cannot appear in a historical result. |
+| Withdraw a head | Head hidden or moved to draft | The next capture can proceed even without a live predecessor. |
+| Read at a cutoff | No change | Choose the highest eligible published revision at or before the cutoff. |
+
+The model treats cutoffs as revision prefixes and withdrawals as changes to stored rows.
+It excludes clock skew, physical deletion, scope checks and scoring. The three seeded
+regressions in `test/properties-hub.test.ts` reproduced the failures in SQLite before the
+fix. They exercise withdrawal through SQL, capture through two hubs, and reads through
+zoom and historical search. The controls `-unguarded`, `-first` and `-draft` violate
+`FreshNumber`, `PrimaryIsLive` and `PublishedOnly`, respectively.
 
 ## Recover an interrupted fact review
 
@@ -55,17 +80,20 @@ references for both earlier and newer bridges. The HTTP regression in
 | Promotion recovery | Running → done, pending compensation → done or failed | `reconcilePendingPromotions` identifies orphan notes by operation ID and retries redaction. Hubs in the same JS runtime share active promotion UUIDs. Recovery assumes absent UUIDs are interrupted operations. Do not run recovery in a second process while a writer is active. |
 | Erasure | Plan → claimed and hidden → unindexed → envelope shredded → WAL purged, or partial / failed → resume | `planPurge`, `executePurge`, `resumePartialPurges` in `src/db/hub.ts` check the owner, artifact and five-minute deadline, consume the plan once and verify the final checkpoint after writing the proof. |
 | Ingestion | Queued → working → completed, input required, failed or cancelled | `src/connectors/runner.ts` coordinates slots and aborts. A repeated operation must agree with the original. A deferred write refreshes the member before commit. |
+| Ingest capacity | Available → reserved → executing → released, or reserved → cancelled and released | `releaseJobSlot` removes the reservation before decrementing counters. Cancelling a running extraction holds its slot until cleanup. |
 | Evidence | Draft → canonical → superseded, or soft-hidden → removed | `ingestExtractedArtifact` and `sql/schema.sql` retain revision identity. Search filters scope, revision, time, freshness and license before scoring. |
 | Source freshness | Fresh → stale, superseded, unreachable or archived-only. Recheck or recapture can restore freshness | `src/connectors/github.ts` and `artifact` store freshness separately from revision status. |
 | Dossiers | Rebuilding → fresh → stale or archived. Recompile starts rebuilding | Schema triggers require a supported claim with sources before publication. Source loss or supersession marks dependents stale. `readDossiers` preserves claim order and native floating-point confidence. |
+| Claims | Draft → linked to spans → supported, contradicted, stale or retracted | `dossier_claim_guards_update` requires a source before support. The source guard requires live, same-scope evidence and excludes compiled dossiers. |
 | Matrices | Fresh → stale or archived. Replacement rebuilds cells | `comparison_cell` checks the source of verified cells. Missing values may lack both references. Lookup prefers exact IDs, then readable slugs. |
 | Scope policies | Implicit defaults → explicit policy → updated policy | `readScopePolicies` resolves each requested scope in order, including unstored defaults. List results are the sorted union of readable and owned scopes. |
-| Directory | Active → disabled, grants added, replaced or removed | `src/org/directory.ts` records a generation and event per mutation. Derived members own no scopes. |
+| Directory | Active ↔ disabled, grants added, replaced or removed | `src/org/directory.ts` records a generation and event per mutation. Derived members own no scopes. |
 | Member lifetime | Issued → active → idle-expired, absolute-expired or revoked | At either deadline the member token is inactive. Passive stream checks never renew the idle deadline. |
 | Temporary grants | Issued → consumed or expired | Launch codes in `src/server/http.ts` and attachment tickets in `StudioHub` are one-use, with separate deadlines. |
+| Capture envelopes | Sealed → committed or discarded on rollback → shredded on purge | `ingestExtractedArtifact` tracks newly created envelope IDs so rollback only shreds files from that failed transaction. |
 | Stream | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. |
 | MCP input | Accumulating → dispatch or discard until newline → resume, EOF → drain | `src/mcp/stdio.ts` bounds frames and tracks outstanding requests. Notifications have no response. |
-| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. Hidden panels share the inbox and fact counters. |
+| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. The overview supplies hidden-panel counters. The visible panel owns its badge during refresh. |
 | Evaluation | Started → results → finished | `src/eval/suite.ts`, `eval_run` and `eval_result` keep the corpus and per-question records tied to a run. |
 
 ## Read performance

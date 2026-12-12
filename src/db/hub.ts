@@ -833,27 +833,31 @@ export class StudioHub {
         let totalSpans = 0;
         let primaryItemId: string | null = null;
 
+        // ItemRevision.tla: drafts and hidden rows reserve numbers, but only a live
+        // canonical head can be superseded. Both lookups use unique indexes.
+        const advanceRevision = this.db.prepare(
+          `SELECT COALESCE(MAX(revision), 0) + 1 AS nextRevision,
+                  (SELECT id FROM item WHERE logical_id = ?
+                   AND branch_status = 'canonical' AND deleted_at IS NULL) AS supersedesId
+           FROM item WHERE logical_id = ?`,
+        );
+        const primaryKind = cleanedItems[0]?.itemKind;
         for (const subItem of cleanedItems) {
           const logicalId = `${input.scope}::${input.canonicalKey}::${subItem.itemKind}`;
-          const prevItem = this.db
-            .prepare(
-              `SELECT id, revision FROM item
-             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL
-             ORDER BY revision DESC LIMIT 1`,
-            )
-            .get(logicalId) as { id: string; revision: number } | undefined;
+          const { nextRevision, supersedesId } = advanceRevision.get(logicalId, logicalId) as {
+            nextRevision: number;
+            supersedesId: string | null;
+          };
+          maxRevision = Math.max(maxRevision, nextRevision);
 
-          const nextRevision = prevItem ? prevItem.revision + 1 : 1;
-          if (nextRevision > maxRevision) maxRevision = nextRevision;
-
-          if (prevItem) {
+          if (supersedesId !== null) {
             this.db
               .prepare("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?")
-              .run(prevItem.id);
+              .run(supersedesId);
           }
 
           const itemId = `itm_${randomUUID()}`;
-          if (primaryItemId === null) primaryItemId = itemId;
+          if (subItem.itemKind === primaryKind) primaryItemId = itemId;
           const itemTextHash = sha256Hex(subItem.text);
           this.db
             .prepare(
@@ -871,7 +875,7 @@ export class StudioHub {
               artifactId,
               logicalId,
               nextRevision,
-              prevItem ? prevItem.id : null,
+              supersedesId,
               input.modality,
               this.studioDb.defaultAccountId,
               envelopeId,
@@ -1236,6 +1240,7 @@ export class StudioHub {
           SELECT MAX(i2.revision)
           FROM item i2
           WHERE i2.logical_id = i.logical_id
+            AND i2.branch_status <> 'draft'
             AND i2.deleted_at IS NULL
             AND i2.ingested_at <= ?
         )`;

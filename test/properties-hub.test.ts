@@ -53,11 +53,10 @@ async function withHub(run: (hub: StudioHub, other: StudioHub) => Promise<void>)
   }
 }
 
-function seedArticle(hub: StudioHub, scope: string) {
-  const text = "A synthetic source for the decision test.";
-  const { artifact } = hub.ingestExtractedArtifact(owner, {
+function captureRevision(hub: StudioHub, index: number, copies = 1, scope = "research/global") {
+  return hub.ingestExtractedArtifact(owner, {
     scope,
-    opId: scope,
+    opId: `${scope}-capture-${index}`,
     modality: "web_article",
     canonicalKey: "url:https://example.org/source",
     rawSubmittedRef: "https://example.org/source",
@@ -65,10 +64,19 @@ function seedArticle(hub: StudioHub, scope: string) {
     title: "Source",
     extractorUsed: "synthetic",
     ssrfPolicyOk: true,
-    items: [
-      { itemKind: "web_article", text, spans: chunkStructuredMarkdown({ title: "Source", text }) },
-    ],
+    items: Array.from({ length: copies }, (_, copy) => {
+      const text = `A synthetic source for the decision test. Version ${index} copy ${copy}.`;
+      return {
+        itemKind: "web_article" as const,
+        text,
+        spans: chunkStructuredMarkdown({ title: "Source", text }),
+      };
+    }),
   });
+}
+
+function seedArticle(hub: StudioHub, scope: string) {
+  const { artifact } = captureRevision(hub, 1, 1, scope);
   const span = hub.zoomArtifactOrSpan(owner, { artifactId: artifact.id }).spans[0];
   if (!span) throw new Error("expected indexed source");
   return { artifactId: artifact.id, itemId: span.itemId, spanId: span.spanId };
@@ -404,3 +412,53 @@ test("F-01: oversized SPDX expressions never imply a license", () => {
     expect(resolveSpdxAndTier(`${" ".repeat(next(20))}MIT`).cleanRoomTier).toBe("permissive");
   }
 });
+
+test("capture advances beyond every reserved revision but supersedes only a live head", () =>
+  withHub(async (hub, other) => {
+    const next = samples(0xf01d);
+    let head = captureRevision(hub, 1).artifact.currentItemId;
+    for (let revision = 2; revision <= 15; revision++) {
+      const transition = next(3);
+      if (transition === 1)
+        hub.db.prepare("UPDATE item SET branch_status = 'draft' WHERE id = ?").run(head);
+      if (transition === 2) hub.db.prepare("UPDATE item SET deleted_at = 1 WHERE id = ?").run(head);
+      const result = captureRevision(other, revision);
+      expect(result.revision).toBe(revision);
+      const row = hub.db
+        .prepare("SELECT supersedes_id FROM item WHERE id = ?")
+        .get(result.artifact.currentItemId);
+      expect(row?.["supersedes_id"]).toBe(transition === 0 ? head : null);
+      head = result.artifact.currentItemId;
+      expect(captureRevision(hub, revision).deduped).toBe(true);
+    }
+  }));
+
+test("the primary item stays canonical across repeated kinds in one capture", () =>
+  withHub(async (hub) => {
+    const next = samples(0xd011);
+    for (let i = 0; i < 6; i++) {
+      const { artifact } = captureRevision(hub, i, 1 + next(4));
+      const { spans } = hub.zoomArtifactOrSpan(owner, { artifactId: artifact.id });
+      expect(spans).toHaveLength(1);
+      expect(artifact.currentItemId).toBe(spans[0]?.itemId ?? null);
+    }
+  }));
+
+test("as-of search skips drafts and retains the last published revision", () =>
+  withHub(async (hub) => {
+    const next = samples(0xa50f);
+    let published: string | null = null;
+    for (let i = 0; i < 8; i++) {
+      const { artifact } = captureRevision(hub, i);
+      if (i > 0 && next(2) === 1) {
+        hub.db
+          .prepare("UPDATE item SET branch_status = 'draft' WHERE id = ?")
+          .run(artifact.currentItemId);
+      } else {
+        published = artifact.currentItemId;
+      }
+      const { hits } = await hub.search(owner, { query: "synthetic", asOf: Date.now() });
+      expect(hits).toHaveLength(1);
+      expect(published).toBe(hits[0]?.itemId ?? null);
+    }
+  }));

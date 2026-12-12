@@ -6,7 +6,6 @@ const STORAGE_TOKEN_KEY = "studio-bearer-token";
 let sessionEpoch = 0;
 let sessionAbortController = new AbortController();
 let currentPrincipal = null;
-let latest = { artifacts: [], jobs: [], facts: [], dossiers: [], stats: null };
 
 function bumpSessionEpoch() {
   sessionEpoch += 1;
@@ -574,12 +573,10 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
 // ---------------------------------------------------------------- Captura
 async function loadInbox() {
   const epoch = sessionEpoch;
-  const [jobsRes, artRes] = await Promise.all([apiFetch("/api/jobs"), apiFetch("/api/artifacts")]);
+  const { jobs, artifacts } = await apiFetch("/api/inbox");
   if (!isSessionCurrent(epoch)) return;
-  latest.jobs = jobsRes.jobs;
-  latest.artifacts = artRes.artifacts;
 
-  const jRows = jobsRes.jobs.map((j) => {
+  const jRows = jobs.map((j) => {
     const tr = document.createElement("tr");
     const state = labelled(JOB_STATE, j.state);
     if (isActiveJob(j) && j.progressPct > 0) state.textContent += ` · ${j.progressPct}%`;
@@ -604,9 +601,9 @@ async function loadInbox() {
             ),
           ]),
     );
-  setCount("nav-count-jobs", jobsRes.jobs.filter(isActiveJob).length);
+  setCount("nav-count-jobs", jobs.filter(isActiveJob).length);
 
-  const aRows = artRes.artifacts.map((a) => {
+  const aRows = artifacts.map((a) => {
     const tr = document.createElement("tr");
     const acts = el("div", "actions-row");
     acts.append(makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id })));
@@ -637,7 +634,7 @@ async function loadInbox() {
       td("Título", a.title || "Sem título", "cell-strong"),
       td("Chave", a.canonicalKey, "cell-mono"),
       td("Tipo", modalityLabel(a.modality)),
-      td("Licença", a.licenseSpdx || a.cleanRoomTier),
+      td("Licença", a.license),
       td("Frescor", labelled(FRESHNESS, a.freshnessStatus)),
       td("Ações", acts),
     );
@@ -758,7 +755,6 @@ async function loadDossiersAndMatrices() {
   const epoch = sessionEpoch;
   const [dRes, mRes] = await Promise.all([apiFetch("/api/dossiers"), apiFetch("/api/matrices")]);
   if (!isSessionCurrent(epoch)) return;
-  latest.dossiers = dRes.dossiers;
 
   const dNodes = dRes.dossiers.map((d) => {
     const card = el("article", "evidence-card");
@@ -816,7 +812,6 @@ async function loadFacts() {
   const epoch = sessionEpoch;
   const res = await apiFetch("/api/facts");
   if (!isSessionCurrent(epoch)) return;
-  latest.facts = res.facts;
   const nodes = res.facts.map((f) => {
     const card = el("article", "evidence-card");
     const meta = el("div", "evidence-meta");
@@ -1049,23 +1044,20 @@ function setText(id, text) {
   if (node) node.textContent = text;
 }
 
-function renderFocus() {
+function renderFocus({ proposed, active, failed, job, fact, total }) {
   const body = document.getElementById("focus-body");
   if (!body) return;
   const nodes = [];
-  const proposed = latest.facts.filter((f) => f.status === "proposed");
-  const active = latest.jobs.filter(isActiveJob);
-  const failed = latest.jobs.filter((j) => j.state === "failed");
   const actions = el("div", "actions-row");
 
-  if (isOwner() && proposed.length > 0) {
-    const f = proposed[0];
+  if (isOwner() && proposed > 0) {
+    const f = fact;
     nodes.push(
-      el("div", "focus-figure", proposed.length),
+      el("div", "focus-figure", proposed),
       el(
         "span",
         "focus-tag",
-        proposed.length === 1 ? "fato aguarda sua decisão" : "fatos aguardam sua decisão",
+        proposed === 1 ? "fato aguarda sua decisão" : "fatos aguardam sua decisão",
       ),
       el(
         "p",
@@ -1075,24 +1067,20 @@ function renderFocus() {
       el("p", "focus-sub", f.scope),
     );
     actions.append(makeButton("Revisar fatos", "btn-primary", async () => goTo("tab-promotion")));
-  } else if (failed.length > 0) {
-    const j = failed[0];
+  } else if (failed > 0) {
+    const j = job;
     nodes.push(
-      el("div", "focus-figure", failed.length),
-      el("span", "focus-tag", failed.length === 1 ? "captura falhou" : "capturas falharam"),
+      el("div", "focus-figure", failed),
+      el("span", "focus-tag", failed === 1 ? "captura falhou" : "capturas falharam"),
       el("p", "focus-title", j.submittedUrl || modalityLabel(j.modality)),
       el("p", "focus-sub", j.errorCode || j.errorDetail || j.scope),
     );
     actions.append(makeButton("Ver fila", "btn-primary", async () => goTo("tab-inbox")));
-  } else if (active.length > 0) {
-    const j = active[0];
+  } else if (active > 0) {
+    const j = job;
     nodes.push(
-      el("div", "focus-figure", active.length),
-      el(
-        "span",
-        "focus-tag",
-        active.length === 1 ? "captura em andamento" : "capturas em andamento",
-      ),
+      el("div", "focus-figure", active),
+      el("span", "focus-tag", active === 1 ? "captura em andamento" : "capturas em andamento"),
       el("p", "focus-title", j.submittedUrl || modalityLabel(j.modality)),
       el("p", "focus-sub", `${JOB_STATE[j.state]?.[0] ?? j.state} · ${j.progressPct}%`),
     );
@@ -1106,10 +1094,10 @@ function renderFocus() {
         "p",
         "focus-title",
         (currentPrincipal?.writable ?? []).length > 0
-          ? latest.artifacts.length
+          ? total
             ? "Acervo em dia. Pesquise antes de capturar de novo."
             : "Comece capturando a primeira referência."
-          : latest.artifacts.length
+          : total
             ? "Acervo em dia. Pesquise antes de perguntar ao time."
             : "Ainda não há nada nos escopos que você lê.",
       ),
@@ -1128,26 +1116,30 @@ function renderFocus() {
   body.replaceChildren(...nodes);
 }
 
-function renderOverview() {
-  if (!currentPrincipal) return;
+async function loadOverview() {
+  const epoch = sessionEpoch;
+  const summary = await apiFetch("/api/overview");
+  if (!isSessionCurrent(epoch)) return;
+  const { total, stale, recent: arts, active, failed, proposed, stats } = summary;
+  // A visible detail panel owns its badge while its own refresh is in flight.
+  if (document.getElementById("panel-inbox").hidden) setCount("nav-count-jobs", active);
+  if (document.getElementById("panel-promotion").hidden)
+    setCount("nav-count-facts", isOwner() ? proposed : 0);
+  if (document.getElementById("panel-overview").hidden) return;
   const name = displayName(currentPrincipal);
   setText("overview-greeting", name ? `${greeting()}, ${name.split(" ")[0]}` : greeting());
 
-  const arts = latest.artifacts;
-  setText("stat-artifacts", arts.length >= 100 ? "100+" : String(arts.length));
-  const stale = arts.filter((a) => a.freshnessStatus !== "fresh").length;
+  setText("stat-artifacts", total >= 100 ? "100+" : String(total));
   const artSub = document.getElementById("stat-artifacts-sub");
   if (artSub) {
     artSub.textContent = stale
       ? `${stale} precisam revalidar`
-      : arts.length
+      : total
         ? "todos atualizados"
         : "acervo vazio";
     artSub.classList.toggle("is-alert", stale > 0);
   }
 
-  const active = latest.jobs.filter(isActiveJob).length;
-  const failed = latest.jobs.filter((j) => j.state === "failed").length;
   setText("stat-jobs", String(active));
   const jobSub = document.getElementById("stat-jobs-sub");
   if (jobSub) {
@@ -1155,7 +1147,6 @@ function renderOverview() {
     jobSub.classList.toggle("is-alert", failed > 0);
   }
 
-  const proposed = latest.facts.filter((f) => f.status === "proposed").length;
   setText("stat-facts", String(proposed));
   const factSub = document.getElementById("stat-facts-sub");
   if (factSub) {
@@ -1167,7 +1158,6 @@ function renderOverview() {
     factSub.classList.toggle("is-alert", isOwner() && proposed > 0);
   }
 
-  const stats = latest.stats;
   setText("stat-memories", stats ? String(stats.liveMemories) : "–");
   setText(
     "stat-memories-sub",
@@ -1178,11 +1168,11 @@ function renderOverview() {
 
   const recent = document.getElementById("overview-recent");
   if (recent) {
-    const rows = arts.slice(0, 6).map((a) => {
+    const rows = arts.map((a) => {
       const row = el("div", "row-item");
       const main = el("div", "row-main");
       main.append(
-        el("span", "row-title", a.title || a.canonicalKey),
+        el("span", "row-title", a.title),
         el("span", "row-sub", `${modalityLabel(a.modality)} · ${a.scope}`),
       );
       const open = makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id }));
@@ -1222,7 +1212,7 @@ function renderOverview() {
     );
   }
 
-  renderFocus();
+  renderFocus(summary);
 }
 
 // ---------------------------------------------------------------- Session
@@ -1308,15 +1298,8 @@ function showLoading() {
   }
 }
 
-async function loadStats() {
-  const epoch = sessionEpoch;
-  const stats = await apiFetch("/api/relembra/stats").catch(() => null);
-  if (isSessionCurrent(epoch)) latest.stats = stats;
-}
-
-const badges = [loadInbox, loadFacts];
 const panelLoaders = {
-  "panel-overview": [...badges, loadStats],
+  "panel-overview": [loadOverview],
   "panel-inbox": [loadInbox],
   "panel-search": [],
   "panel-dossiers": [loadDossiersAndMatrices],
@@ -1360,13 +1343,12 @@ async function refreshVisible(updateBadges = false) {
   const panel = panels.find((p) => !p.hidden);
   if (!panel) return;
   const loaders = new Set(panelLoaders[panel.id]);
-  if (updateBadges) for (const load of badges) loaders.add(load);
+  if (updateBadges) loaders.add(loadOverview);
   const results = await Promise.allSettled(
     [...loaders].map((load) => refreshResource(load, epoch)),
   );
   if (!isSessionCurrent(epoch)) return;
   const failed = results.filter((r) => r.status === "rejected");
-  if (!document.getElementById("panel-overview").hidden) renderOverview();
   if (!panel.hidden && failed.length > 0) {
     announceStatus(
       `Parte dos dados não carregou: ${failed[0].reason?.message ?? "erro desconhecido"}`,
@@ -1387,9 +1369,8 @@ async function connectSession() {
   const tokInput = document.getElementById("bearer-token-input");
   if (tokInput) tokInput.value = "";
   announceStatus("");
-  await refreshVisible(true);
-  if (!isSessionCurrent(epoch)) return;
   void connectSse(epoch);
+  await refreshVisible(true);
 }
 
 // ---------------------------------------------------------------- Live updates
@@ -1404,7 +1385,6 @@ function scheduleRefresh() {
 function clearProtectedViews() {
   refreshing.clear();
   currentPrincipal = null;
-  latest = { artifacts: [], jobs: [], facts: [], dossiers: [], stats: null };
   bumpSessionEpoch();
   clearTimeout(sseRefreshTimer);
   if (sseController) {
@@ -1412,7 +1392,7 @@ function clearProtectedViews() {
     sseController = null;
   }
   if (sseIndicator) {
-    sseIndicator.textContent = "Desconectado";
+    sseIndicator.textContent = "Offline";
     sseIndicator.setAttribute("data-state", "offline");
   }
   for (const id of [
@@ -1435,6 +1415,9 @@ function clearProtectedViews() {
   }
   syncScopeOptions(null);
   applySession(null);
+  setText("overview-greeting", "");
+  for (const stat of document.querySelectorAll(".stat-value")) stat.textContent = "–";
+  for (const sub of document.querySelectorAll(".stat-sub")) sub.textContent = "";
   setCount("nav-count-jobs", 0);
   setCount("nav-count-facts", 0);
   setChipCount("search-count", "");
@@ -1497,7 +1480,7 @@ async function connectSse(expectedEpoch = sessionEpoch) {
     // Network drop or server closed the stream; the indicator below says so.
   }
   if (sseIndicator && expectedEpoch === sessionEpoch) {
-    sseIndicator.textContent = getToken() ? "Sem atualização ao vivo" : "Desconectado";
+    sseIndicator.textContent = getToken() ? "Sem sinal" : "Offline";
     sseIndicator.setAttribute("data-state", "offline");
   }
 }

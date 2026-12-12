@@ -1,6 +1,6 @@
 {
   "name": "relembra-studio",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
   "license": "MIT",
   "author": "mneves75",
@@ -32,6 +32,7 @@
     "test": "bun test --parallel=4 --timeout 20000",
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
     "dev": "bun run src/cli/main.ts",
+    "measure:ci": "UI_SEED_COUNT=100 node scripts/measure-ui.mjs 1",
     "measure:ui": "node scripts/measure-ui.mjs"
   },
   "dependencies": {

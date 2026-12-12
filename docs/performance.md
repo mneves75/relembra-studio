@@ -1,5 +1,57 @@
 # Studio performance and layout stability
 
+## 0.5.0 console
+
+The comparison starts at `ae1bef1`. Both builds ran against new synthetic databases in
+uncached Chrome with 400 ms latency, 500 kbit/s down and 250 kbit/s up. Each cell is the
+median of three runs per width. The server counts HTTP/1.1 socket bytes, including headers
+and the live stream, excluding TLS and TCP/IP overhead. The flow includes boot, all seven
+areas, invalid input, capture, source inspection, search and cancelling a purge.
+
+| 100 initial sources | 0.4.0 | 0.5.0 |
+| --- | ---: | ---: |
+| Cold requests | 10 | 7 |
+| Cold bytes sent + received | 6,359 + 103,443 | 4,436 + 27,021 |
+| Full requests | 36 | 26 |
+| Full bytes sent + received | 23,724 + 502,992 | 17,317 + 128,755 |
+| Ready, 375 × 812 | 4,190 ms | 2,473 ms |
+| Ready, 1440 × 900 | 4,056 ms | 2,417 ms |
+| First contentful paint, phone | 1,128 ms | 1,164 ms |
+| First contentful paint, desktop | 1,132 ms | 1,168 ms |
+
+The populated flow used **72.3% fewer bytes**. First paint was 36 ms slower at both widths
+on the shared host. Ready means the overview totals and live stream are both available.
+The scripted flow includes deliberate observation delays, so its elapsed time is not an
+interaction latency. An empty start used 56,624 bytes over the full flow, down from 70,771.
+The manual used 25,150 bytes, up from 25,071 after the mobile CSS changes.
+
+- The overview now reads a scoped summary with a six-row preview. Counts retain the detail
+  APIs’ 100-row window. The inbox receives only table fields. The console no longer builds
+  invisible tables on startup. Both endpoints use the original hub access filters.
+- With larger touch targets, the mobile status changing to “Ao vivo” moved the controls from
+  x=141.59 to x=121 at 375 px (one entry, score 0.001608). Separate grid columns and shorter
+  status labels reserve the controls’ width. Below 360 px they occupy their own row.
+  Two-line stat headings align the numbers. The scope list now sizes its badge to its label.
+- Final runs recorded no layout shifts or horizontal overflow, including the recent-input
+  window, theme controls and manual navigation. UI SDK checks the tab list and mobile
+  disclosure. Playwright sends a real Escape key to dismiss the native evidence dialog.
+
+After a frozen install and build, run the following with Chrome installed.
+
+```sh
+env -u NODE_OPTIONS bun run measure:ui 3
+env -u NODE_OPTIONS UI_SEED_COUNT=100 bun run measure:ui 3
+```
+
+The script emits JSON lines for each viewport and records source rectangles for every
+shift. Keyboard checks after the user flow and the manual have separate checkpoints.
+Budgets are seven cold requests, 35,000 cold bytes, 65,000 empty-flow bytes, 200,000
+populated-flow bytes and 40,000 manual bytes. CI uses one populated run per width.
+The fixtures use a synthetic owner. Different content lengths, member permissions,
+devices and long-running sessions may change these measurements.
+
+## 0.4.0 historical comparison
+
 The comparison uses the redesigned console at `e383f81` and the 0.4.0 build.
 Each ran three times in Chrome at 375 × 812 and 1440 × 900 with a fresh synthetic
 database, cache disabled, 400 ms latency, 500 kbit/s down and 250 kbit/s up.
@@ -22,7 +74,7 @@ Its cold responses fell from 127,096 to 21,963 bytes across six visits per versi
 The final manual transferred 25,071 bytes including requests. The earlier manual
 probe estimated request headers, so only response bytes are compared.
 
-## Why the page moved
+### Why the page moved
 
 [The shift log](layout-shifts.csv) records all 84 console and seven manual events from
 the baseline, including those within the recent-input window. Chrome provided source
@@ -38,7 +90,7 @@ The final six visits to each document recorded zero entries and no horizontal ov
 | The first row changed table columns and loading blocks moved following sections. | Use fixed column layout, reserve scrollable table regions, align placeholder heights and use tabular digits. |
 | The manual shifted on font arrival and its mobile contents menu moved the article. Anchor targets were obscured. | Use the same system fonts and a floating contents menu with explicit scroll offsets. Check anchors and Escape. |
 
-## Reproduction and budgets
+### Historical budgets
 
 After a frozen install and build, run `env -u NODE_OPTIONS bun run measure:ui 3`.
 Chrome must be installed. The script writes JSON lines with checkpoints, request paths,
@@ -48,7 +100,7 @@ It checks a failed read followed by coalesced refreshes and uses UI SDK's tab pa
 checks after measurement. The SDK is a development dependency. The browser receives
 only the bundled console code. One sample per viewport runs in CI.
 
-Budgets are 11 cold requests, 50,000 cold bytes, 111,141 full-flow bytes and 40,000
+The previous budgets were 11 cold requests, 50,000 cold bytes, 111,141 full-flow bytes and 40,000
 manual bytes, with zero layout shifts in the scripted paths. The mobile check uses a
 narrow viewport in desktop Chrome. Real touch hardware, other engines and long-lived
 sessions with large datasets remain outside this measurement.
