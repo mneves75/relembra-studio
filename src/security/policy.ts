@@ -321,6 +321,8 @@ export function canPrincipalViewJob(
   return isOwner || authorPrincipalId === principal.id;
 }
 
+export const ORG_TOKEN_PREFIX = "rsm";
+
 export function generateCsprngToken(prefix = "rst"): string {
   return `${prefix}_${randomBytes(32).toString("base64url")}`;
 }
@@ -396,6 +398,9 @@ export class TokenPolicyStore {
     const normalized = token.trim();
     if (normalized === "") {
       throw new Error("Bearer token must be non-empty");
+    }
+    if (normalized.startsWith(`${ORG_TOKEN_PREFIX}_`)) {
+      throw new Error(`${ORG_TOKEN_PREFIX}_ is reserved for member tokens`);
     }
     const hashHex = hashBearerToken(normalized);
     this.entries.set(hashHex, {

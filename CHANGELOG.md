@@ -4,6 +4,8 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+- Reserve `rsm_` for member tokens. Local owner and agent tokens with this prefix must be replaced before starting Studio. CLI options now consume values once, including inline values. For repeated value options the first supplied value wins.
+
 - Redesign the web console (`src/ui/index.html`, `styles.css`, `app.js`): grouped side navigation (Acervo / Curadoria / Controle), a new `Visão geral` area with a focus card, empty/loading/error states, mobile layout with a collapsible menu, stacked tables under 620px, self-hosted Inter Tight (OFL, `src/ui/fonts/`), and light/dark themes under the same strict CSP. Every existing element ID, route and API call is preserved.
 - Add a detailed pt-BR user manual at `/manual.html` (`manual.html`, `manual.css`, `manual.js`) covering owner and member access, every area, MCP, company mode, the remote proxy check, shortcuts, troubleshooting, CLI and glossary; linked from the console and the sign-in screen.
 - Add opt-in `serve --public-ui` (requires `--public-origin`, off by default): serves the static console and manual on the public origin for member tokens. Owner/agent tokens still get `403` there and `/auth/launch` still `404`. The console adapts to the role from `GET /api/me`, which now also returns `displayName` for members (`null` for the owner); server-side gates are unchanged.

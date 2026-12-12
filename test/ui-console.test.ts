@@ -219,33 +219,51 @@ describe("console and manual assets", () => {
     }
   });
 
-  test("the serve command refuses --public-ui without --public-origin", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "rst-ui-cli-"));
-    try {
-      const result = await new Promise<{ code: number | null; stderr: string }>((done) => {
-        execFile(
-          process.execPath,
-          [
-            join(root, "src", "cli", "main.ts"),
-            "serve",
-            "--public-ui",
-            "--port",
-            "0",
-            "--db",
-            join(dir, "studio.db"),
-            "--vault",
-            join(dir, "vault"),
-          ],
-          { timeout: 30_000 },
-          (err, _stdout, stderr) => done({ code: err ? (err.code as number) : 0, stderr }),
-        );
-      });
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain("--public-ui requires --public-origin");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 60_000);
+  const missingOrigin = "--public-ui requires --public-origin";
+  const reserved = "rsm_ is reserved for member tokens";
+  for (const [label, args, message] of [
+    ["missing public origin", ["--public-ui"], missingOrigin],
+    [
+      "consumed origin option",
+      ["--token", "--public-origin", PUBLIC_ORIGIN, "--public-ui"],
+      missingOrigin,
+    ],
+    [
+      "consumed inline origin",
+      ["--token", `--public-origin=${PUBLIC_ORIGIN}`, "--public-ui"],
+      missingOrigin,
+    ],
+    ["reserved owner prefix", ["--token", " rsm_test "], reserved],
+    ["reserved agent prefix", ["--agent-token=rsm_test"], reserved],
+  ] as const) {
+    test(`serve refuses ${label}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rst-ui-cli-"));
+      try {
+        const result = await new Promise<{ code: number | null; stderr: string }>((done) => {
+          execFile(
+            process.execPath,
+            [
+              join(root, "src", "cli", "main.ts"),
+              "serve",
+              ...args,
+              "--port",
+              "0",
+              "--db",
+              join(dir, "studio.db"),
+              "--vault",
+              join(dir, "vault"),
+            ],
+            { timeout: 30_000 },
+            (err, _stdout, stderr) => done({ code: err ? (err.code as number) : 0, stderr }),
+          );
+        });
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain(message);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 60_000);
+  }
 
   test("every option the CLI reads a value from is listed in VALUE_FLAGS", () => {
     const main = readFileSync(join(root, "src", "cli", "main.ts"), "utf8");
@@ -253,12 +271,14 @@ describe("console and manual assets", () => {
     const read = new Set(
       [
         ...`${main}\n${org}`.matchAll(
-          /\b(?:getFlag\(argv, |flag\(|need\(|target\(|count\(|positiveDays\()"([a-z-]+)"/g,
+          /\b(?:flag\(|need\(|target\(|count\(|positiveDays\()"([a-z-]+)"/g,
         ),
       ].map((m) => `--${m[1]}`),
     );
     expect(read.size).toBeGreaterThan(30);
-    const listBody = /const VALUE_FLAGS[^=]*= new Set\(\[([\s\S]*?)\]\)/.exec(main)?.[1] ?? "";
+    const argsSource = readFileSync(join(root, "src", "cli", "args.ts"), "utf8");
+    const listBody =
+      /const VALUE_FLAGS[^=]*= new Set\(\[([\s\S]*?)\]\)/.exec(argsSource)?.[1] ?? "";
     const listed = new Set([...listBody.matchAll(/"(--[a-z-]+)"/g)].map((m) => m[1] as string));
     for (const flag of read)
       expect({ flag, listed: listed.has(flag) }).toEqual({ flag, listed: true });
@@ -290,8 +310,7 @@ async function expectServePublicUi(extraArgs: string[], expected: boolean): Prom
           [
             join(root, "src", "cli", "main.ts"),
             "serve",
-            "--public-origin",
-            PUBLIC_ORIGIN,
+            `--public-origin=${PUBLIC_ORIGIN}`,
             ...extraArgs,
             "--port",
             "0",

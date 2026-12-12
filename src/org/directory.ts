@@ -1,6 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { formatTokenHint, generateCsprngToken, hashBearerToken } from "../security/policy.js";
+import {
+  formatTokenHint,
+  generateCsprngToken,
+  hashBearerToken,
+  ORG_TOKEN_PREFIX,
+} from "../security/policy.js";
 import type { StudioPrincipal } from "../types.js";
 
 /**
@@ -16,7 +21,6 @@ export const DEFAULT_ORG_TOKEN_TTL_DAYS = 90;
 export const MAX_ORG_TOKEN_TTL_DAYS = 365;
 export const DEFAULT_ORG_TOKEN_IDLE_DAYS = 30;
 export const MAX_ORG_TOKEN_IDLE_DAYS = 365;
-const ORG_TOKEN_PREFIX = "rsm";
 const MAX_IMPORT_ROWS = 50_000;
 const MAX_SCOPE_BYTES = 256;
 
