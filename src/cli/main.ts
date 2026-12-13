@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase } from "../db/database.js";
 import { StudioHub } from "../db/hub.js";
@@ -12,6 +13,7 @@ import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
 import { OrgDirectory } from "../org/directory.js";
 import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../security/policy.js";
+import { startSsrfPinningProxy } from "../security/ssrf.js";
 import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
@@ -125,9 +127,49 @@ Comandos:
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
 
+Escopo local:
+  --git-scope em add, search, brief, mcp ou mcp-config deriva o escopo do repositório atual.
+  Use sem --scope. O servidor stdio fica restrito ao projeto.
+
 Modo Empresa (diretório de pessoas, times, concessões por escopo e tokens individuais):
 ${ORG_HELP}
 `);
+}
+
+// Ask the installed CLI for the same identity used by its hooks. mcp-config
+// needs no memory store. Pass no scope overrides and never search the project PATH for a binary.
+async function gitProjectScope(): Promise<string> {
+  const binary = join(
+    homedir(),
+    ".local",
+    "bin",
+    process.platform === "win32" ? "relembra.exe" : "relembra",
+  );
+  if (!existsSync(binary)) throw new Error("--git-scope exige a CLI relembra em ~/.local/bin");
+  const proxy = await startSsrfPinningProxy();
+  try {
+    const { PATH, HOME, XDG_CONFIG_HOME, SystemRoot } = process.env;
+    const { stdout } = await promisify(execFile)(binary, ["mcp-config", "--json"], {
+      env: {
+        PATH,
+        HOME,
+        XDG_CONFIG_HOME,
+        SystemRoot,
+        HTTP_PROXY: proxy.url,
+        HTTPS_PROXY: proxy.url,
+      },
+      timeout: 10000,
+      maxBuffer: 65536,
+    });
+    const response = JSON.parse(stdout);
+    const scope = response?.data?.scope;
+    if (response?.ok !== true || typeof scope !== "string" || !scope.trim()) {
+      throw new Error("--git-scope exige um repositório Git");
+    }
+    return scope;
+  } finally {
+    await proxy.close();
+  }
 }
 
 async function main(): Promise<void> {
@@ -141,8 +183,15 @@ async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
   const { argv, flag, hasFlag } = options;
   const { dbPath, vaultDir } = resolvePaths(options);
-  const scope = flag("scope") ?? "research/global";
-  const agentScopes = [...new Set(["research/global", scope])];
+  const gitScope = hasFlag("git-scope");
+  if (gitScope && (flag("scope") !== undefined || hasFlag("owner"))) {
+    throw new Error("--git-scope não aceita --scope ou --owner");
+  }
+  if (gitScope && !["add", "search", "brief", "mcp", "mcp-config"].includes(cmd)) {
+    throw new Error("Este comando não aceita --git-scope");
+  }
+  const scope = gitScope ? await gitProjectScope() : (flag("scope") ?? "research/global");
+  const agentScopes = gitScope ? [scope] : [...new Set(["research/global", scope])];
 
   if (cmd === "mcp-config") {
     const port = flag("port") ?? "4318";
@@ -150,13 +199,15 @@ async function main(): Promise<void> {
       mcpServers: {
         "relembra-studio-stdio": {
           command: "relembra-studio",
-          args: ["mcp", "--db", dbPath, "--scope", scope],
+          args: ["mcp", "--db", dbPath, ...(gitScope ? ["--git-scope"] : ["--scope", scope])],
         },
-        "relembra-studio-http": {
-          type: "http",
-          url: `http://127.0.0.1:${port}/mcp`,
-          headers: { Authorization: "Bearer <COLE_SEU_MCP_AGENT_TOKEN>" },
-        },
+        ...(!gitScope && {
+          "relembra-studio-http": {
+            type: "http",
+            url: `http://127.0.0.1:${port}/mcp`,
+            headers: { Authorization: "Bearer <COLE_SEU_MCP_AGENT_TOKEN>" },
+          },
+        }),
       },
     };
     console.log(JSON.stringify(snippet, null, 2));
@@ -165,7 +216,7 @@ async function main(): Promise<void> {
 
   const studioDb = openStudioDatabase({ dbPath, vaultDir });
   const hub = new StudioHub({ studioDb });
-  const owner = buildOwnerPrincipal(discoverOwnerScopes(studioDb.db, scope));
+  const owner = buildOwnerPrincipal(gitScope ? [scope] : discoverOwnerScopes(studioDb.db, scope));
 
   try {
     switch (cmd) {

@@ -4,6 +4,8 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+- Add `--git-scope` for local capture, search, brief and stdio MCP using the installed Relembra CLI.
+
 ## [0.5.0] - 2026-12-12
 
 - Add scoped console reads for the overview and inbox. Send six recent references and totals for the overview, and just the displayed columns for the inbox. Keep the existing detail endpoints. Start the event stream alongside the initial summary.
