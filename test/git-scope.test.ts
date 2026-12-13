@@ -47,10 +47,17 @@ printf '{"ok":true,"data":{"scope":%s}}' "$scope"
       expect(run(repo, "mcp", "--owner").status).toBe(1);
       expect(existsSync(db)).toBe(false);
       const scope = "uid-1/repo-test";
-      const config = run(repo, "mcp-config");
-      expect(JSON.parse(config.stdout).mcpServers["relembra-studio-stdio"].args).toContain(
+      const vault = join(root, "custom-vault");
+      const config = run(repo, "mcp-config", "--vault", vault);
+      expect(config.status, config.stderr).toBe(0);
+      expect(JSON.parse(config.stdout).mcpServers["relembra-studio-stdio"].args).toEqual([
+        "mcp",
+        "--db",
+        db,
+        "--vault",
+        vault,
         "--git-scope",
-      );
+      ]);
       const added = run(
         repo,
         "add",
@@ -63,6 +70,7 @@ printf '{"ok":true,"data":{"scope":%s}}' "$scope"
       );
       expect(added.status, added.stderr).toBe(0);
       const hits = run(repo, "search", "needle");
+      expect(hits.status, hits.stderr).toBe(0);
       expect(hits.stdout).toContain("needle");
       expect(hits.stdout).toContain(scope);
       const other = join(root, "other");

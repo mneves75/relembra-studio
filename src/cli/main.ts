@@ -199,7 +199,14 @@ async function main(): Promise<void> {
       mcpServers: {
         "relembra-studio-stdio": {
           command: "relembra-studio",
-          args: ["mcp", "--db", dbPath, ...(gitScope ? ["--git-scope"] : ["--scope", scope])],
+          args: [
+            "mcp",
+            "--db",
+            dbPath,
+            "--vault",
+            vaultDir,
+            ...(gitScope ? ["--git-scope"] : ["--scope", scope]),
+          ],
         },
         ...(!gitScope && {
           "relembra-studio-http": {
