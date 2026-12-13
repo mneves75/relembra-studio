@@ -44,6 +44,20 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 - `relembra-studio mcp-config [--port 4318]` — gera snippets JSON para clientes MCP (`stdio` e HTTP usando `<COLE_SEU_MCP_AGENT_TOKEN>`).
 - `relembra-studio org …` — Modo Empresa: pessoas, times, concessões por escopo e tokens individuais (abaixo).
 
+## Continuidade entre agentes
+
+Use `relembra handoff save` no início da tarefa e antes de etapas longas. Na mesma pasta e
+branch, o próximo agente consulta `relembra handoff resume`, confere o Git e assume com
+`relembra handoff take --rev <revisão> --agent codex`. Ao concluir, usa `relembra handoff done`
+com a revisão mais recente. A CLI do Relembra oferece essas ações também via MCP local.
+O Studio não precisa estar em execução. Os checkpoints ficam fora do índice de conhecimento.
+
+Para guardar material de referência durável, `--git-scope` em `add`, `search`, `brief`, `mcp` e
+`mcp-config` usa a mesma identificação Git automática do Relembra. O servidor stdio recebe
+somente o escopo desse projeto. Inicie-o dentro do repositório. A configuração gerada recalcula
+o escopo a cada início. A opção recusa `--scope`, `--owner` e diretórios sem repositório.
+Quando o Relembra usa um escopo manual, informe o mesmo nome com `--scope` no Studio.
+
 ## Modo Empresa
 
 Um cérebro para a empresa inteira, com acesso por pessoa. Cada pessoa recebe um token próprio (`rsm_…`) e enxerga apenas os escopos concedidos a ela ou aos times dela; o dono administra pela CLI. Guia completo em [`docs/company-mode.md`](./docs/company-mode.md).
