@@ -49,7 +49,8 @@ export function parseArgs(args: readonly string[]) {
     const key = eq < 0 ? arg : arg.slice(0, eq);
     if (VALUE_FLAGS.has(key)) {
       const value = eq < 0 ? args[++i] : arg.slice(eq + 1);
-      if (value !== undefined && !values.has(key)) values.set(key, value);
+      if (value === undefined) throw new Error(`Falta o valor de ${key}`);
+      if (!values.has(key)) values.set(key, value);
     } else if (eq < 0) {
       flags.add(key);
     }

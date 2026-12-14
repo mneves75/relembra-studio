@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -84,6 +84,99 @@ test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanl
       assert.equal(evalReport.camelInjectionsExecuted, 0);
     } finally {
       await studioDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failed initialization releases both SQLite handles", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const root = mkdtempSync(join(tmpdir(), "studio-open-"));
+  const options = { dbPath: join(root, "test.db"), vaultDir: join(root, "vault") };
+  try {
+    const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+    function checkClosed() {
+      const handles = new Set(prepare.mock.calls.map((call) => call.this));
+      assert.ok(handles.size >= 2);
+      assert.equal([...handles].filter((db) => db.isOpen).length, 0);
+    }
+    const initial = openStudioDatabase(options);
+    initial.db.exec("DROP TABLE source_account");
+    await initial.close();
+    checkClosed();
+    prepare.mock.resetCalls();
+    assert.throws(() => openStudioDatabase(options), /source_account/);
+    await new Promise((resolve) => setImmediate(resolve));
+    checkClosed();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init and doctor report a failed index check to both JSON and shell callers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "studio-check-"));
+  const dbPath = join(root, "test.db");
+  const vaultDir = join(root, "vault");
+  try {
+    const args = ["--db", dbPath, "--vault", vaultDir, "--json"];
+    for (const cmd of ["init", "doctor"]) assert.equal(JSON.parse(runCli([cmd, ...args])).ok, true);
+    const initial = openStudioDatabase({ dbPath, vaultDir });
+    initial.db.exec("DROP TABLE span_fts");
+    await initial.close();
+    for (const cmd of ["doctor", "init"]) {
+      const result = spawnSync(process.execPath, [cliPath, cmd, ...args], { encoding: "utf8" });
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.integrity.ftsOk, false);
+      assert.equal(parsed.ok, false);
+      assert.equal(result.status, 1);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an upgraded database preserves earlier jobs and only replays verifiable requests", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-upgrade-"));
+  const dbPath = join(dir, "test.db");
+  const vaultDir = join(dir, "vault");
+  const add = [
+    "add",
+    "--db",
+    dbPath,
+    "--vault",
+    vaultDir,
+    "--text",
+    "Synthetic note",
+    "--why",
+    "Test the upgrade from an earlier version",
+    "--op-id",
+  ];
+  try {
+    const old = JSON.parse(runCli([...add, "old"]));
+    const studio = openStudioDatabase({ dbPath, vaultDir });
+    try {
+      studio.db.exec("ALTER TABLE ingest_job DROP COLUMN request_hash");
+    } finally {
+      await studio.close();
+    }
+    const retry = spawnSync(process.execPath, [cliPath, ...add, "old"], { encoding: "utf8" });
+    assert.equal(retry.status, 1);
+    const created = JSON.parse(runCli([...add, "new"]));
+    const repeated = JSON.parse(runCli([...add, "new"]));
+    assert.equal(created.job.state, "completed");
+    assert.equal(created.job.taskId, repeated.job.taskId);
+    const reopened = openStudioDatabase({ dbPath, vaultDir });
+    try {
+      const rows = reopened.db
+        .prepare("SELECT task_id, request_hash FROM ingest_job ORDER BY created_at")
+        .all();
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0].task_id, old.job.taskId);
+      assert.equal(rows[0].request_hash, null);
+      assert.match(rows[1].request_hash, /^[a-f0-9]{64}$/);
+    } finally {
+      await reopened.close();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

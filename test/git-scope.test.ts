@@ -84,3 +84,55 @@ printf '{"ok":true,"data":{"scope":%s}}' "$scope"
   },
   30000,
 );
+
+test("explicit CLI scopes narrow both search and brief, omission searches all scopes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-scopes-"));
+  try {
+    const cli = resolve(import.meta.dir, "../dist/cli/main.js");
+    const run = (command: string, ...args: string[]) =>
+      spawnSync(
+        "node",
+        [cli, command, "--db", join(dir, "test.db"), "--vault", join(dir, "vault"), ...args],
+        { encoding: "utf8" },
+      );
+    for (const id of ["alpha", "bravo"]) {
+      const added = run(
+        "add",
+        "--scope",
+        id,
+        "--text",
+        `needle ${id}`,
+        "--why",
+        "Keep the sample for testing scope selection",
+      );
+      expect(added.status, added.stderr).toBe(0);
+    }
+    for (const cmd of ["search", "brief"]) {
+      const all = run(cmd, "needle");
+      expect(all.status, all.stderr).toBe(0);
+      expect(all.stdout).toContain("needle bravo");
+      const scoped = run(cmd, "needle", "--scope", "alpha");
+      expect(scoped.status, scoped.stderr).toBe(0);
+      expect(scoped.stdout).toContain("needle alpha");
+      expect(scoped.stdout).not.toContain("needle bravo");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a trailing option without a value is refused before creating the database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-options-"));
+  try {
+    const cli = resolve(import.meta.dir, "../dist/cli/main.js");
+    const db = join(dir, "test.db");
+    const result = spawnSync("node", [cli, "search", "needle", "--db", db, "--scope"], {
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--scope");
+    expect(existsSync(db)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

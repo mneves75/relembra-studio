@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
-import { ScopeDeniedError } from "relembra";
+import { OpConflictError, ScopeDeniedError } from "relembra";
+import { sha256Hex } from "../db/chunker.js";
 import type { StudioHub } from "../db/hub.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
@@ -209,11 +210,7 @@ export class IngestJobRunner {
     const runtime = { ...this.defaultRuntime, ...runtimeOverride };
     const queued = this.enqueueJob(principal, req, runtime);
     if (queued.alreadyExisted) {
-      const art = queued.job.artifactId
-        ? this.hub
-            .listArtifacts(principal, { scopes: [queued.job.scope], limit: 200 })
-            .find((a) => a.id === queued.job.artifactId)
-        : undefined;
+      const art = this.hub.artifactForJob(principal, queued.job);
       return { job: queued.job, ...(art ? { artifact: art } : {}) };
     }
     return this.executeJob(principal, queued.job.taskId, req, runtimeOverride);
@@ -230,11 +227,7 @@ export class IngestJobRunner {
     const runtime = { ...this.defaultRuntime, ...runtimeOverride };
     const queued = this.enqueueJob(principal, req, runtime);
     if (queued.alreadyExisted) {
-      const art = queued.job.artifactId
-        ? this.hub
-            .listArtifacts(principal, { scopes: [queued.job.scope], limit: 200 })
-            .find((a) => a.id === queued.job.artifactId)
-        : undefined;
+      const art = this.hub.artifactForJob(principal, queued.job);
       return {
         job: queued.job,
         done: Promise.resolve({ job: queued.job, ...(art ? { artifact: art } : {}) }),
@@ -284,10 +277,30 @@ export class IngestJobRunner {
       }
     }
 
+    // Keep request identity independent of property order and implicit modality.
+    const requestHash = sha256Hex(
+      JSON.stringify([
+        req.scope,
+        modality,
+        req.url,
+        req.filePath,
+        req.rawBytesBase64,
+        req.title,
+        req.text,
+        req.authorOrChannel,
+        req.whySaved,
+        req.taskContext,
+        req.tags,
+        req.expectedEtag,
+        req.expectedLastModified,
+      ]),
+    );
     const existingOpJob = this.hub.db
       .prepare("SELECT * FROM ingest_job WHERE principal_id = ? AND op_id = ?")
       .get(principal.id, req.opId) as Record<string, unknown> | undefined;
     if (existingOpJob) {
+      // Older jobs lack the input needed to establish that a retry is identical.
+      if (existingOpJob["request_hash"] !== requestHash) throw new OpConflictError();
       return { job: this.mapJob(existingOpJob), alreadyExisted: true };
     }
 
@@ -313,16 +326,17 @@ export class IngestJobRunner {
       this.hub.db
         .prepare(
           `INSERT INTO ingest_job(
-             task_id, scope, principal_id, op_id, submitted_url, modality, state,
+             task_id, scope, principal_id, op_id, request_hash, submitted_url, modality, state,
              progress_pct, stage, retriable, attempts, max_attempts, ssrf_policy_ok,
              created_at, updated_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 5, 'accepted', 1, 1, 3, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 5, 'accepted', 1, 1, 3, 0, ?, ?, ?)`,
         )
         .run(
           taskId,
           req.scope,
           principal.id,
           req.opId,
+          requestHash,
           submittedUrlForRow,
           modality,
           now,

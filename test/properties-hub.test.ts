@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryNotFoundError, OpConflictError } from "relembra";
+import { IngestJobRunner } from "../src/connectors/runner.js";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
@@ -460,5 +461,72 @@ test("as-of search skips drafts and retains the last published revision", () =>
       const { hits } = await hub.search(owner, { query: "synthetic", asOf: Date.now() });
       expect(hits).toHaveLength(1);
       expect(published).toBe(hits[0]?.itemId ?? null);
+    }
+  }));
+
+test("a retry identifies the original capture even after the runner restarts", () =>
+  withHub(async (hub, other) => {
+    const request = {
+      scope: "research/global",
+      opId: "retry",
+      text: "First synthetic note",
+      whySaved: "Keep this synthetic fixture for a repeated job",
+    };
+    const first = await new IngestJobRunner({ hub }).submitAndWait(owner, request);
+    expect(first.job.state).toBe("completed");
+    const runner = new IngestJobRunner({ hub: other });
+    const replay = await runner.submitAndWait(owner, { ...request, modality: "agent_note" });
+    expect(replay.job.taskId).toBe(first.job.taskId);
+    expect(replay.artifact?.id).toBe(first.artifact?.id);
+    for (const change of [
+      { text: "Second synthetic note" },
+      { scope: "project/alpha" },
+      { tags: ["new"] },
+    ]) {
+      expect(() => runner.submitAsync(owner, { ...request, ...change })).toThrow(OpConflictError);
+    }
+    expect(hub.listJobs(owner)).toHaveLength(1);
+    expect(hub.listArtifacts(owner)).toHaveLength(1);
+    hub.db
+      .prepare(`WITH RECURSIVE newer(n) AS (
+        SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 200
+      ) INSERT INTO artifact(id, scope, modality, canonical_key, first_ingested_at)
+        SELECT 'later-' || n, ?, 'agent_note', 'note:later-' || n, ? FROM newer`)
+      .run(request.scope, Date.now() + 1);
+    expect((await runner.submitAndWait(owner, request)).artifact?.id).toBe(first.artifact?.id);
+    expect((await runner.submitAsync(owner, request).done).artifact?.id).toBe(first.artifact?.id);
+  }));
+
+test("historical Git citations identify the matching item revision", () =>
+  withHub(async (hub) => {
+    const commits = ["abcdef0123456789", "1234567abcdef012"];
+    for (const [index, repoCommitSha] of commits.entries()) {
+      const text = `Synthetic revision ${index}`;
+      const { artifact } = hub.ingestExtractedArtifact(owner, {
+        scope: "research/global",
+        opId: `revision-${index}`,
+        modality: "github_repo",
+        canonicalKey: "gh:example/demo",
+        repoFullName: "example/demo",
+        repoCommitSha,
+        rawSubmittedRef: "https://github.com/example/demo",
+        licenseSpdx: "MIT",
+        whySaved: "Track commits for repeatable historical search",
+        title: "Demo",
+        items: [
+          { itemKind: "github_doc", text, spans: chunkStructuredMarkdown({ title: "Demo", text }) },
+        ],
+        extractorUsed: "git_sparse",
+        ssrfPolicyOk: true,
+      });
+      hub.db
+        .prepare("UPDATE item SET ingested_at=? WHERE id=?")
+        .run(1000 + index, artifact.currentItemId);
+    }
+    for (const [index, commit] of commits.entries()) {
+      const { hits } = await hub.search(owner, { query: "synthetic", asOf: 1000 + index });
+      expect(hits[0]?.text).toContain(`revision ${index}`);
+      expect(hits[0]?.repoCommitSha).toBe(commit);
+      expect(hits[0]?.citation).toContain(`@${commit.slice(0, 7)}`);
     }
   }));

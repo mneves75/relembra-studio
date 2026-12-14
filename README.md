@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.5.0`)
+# Relembra Studio (`v0.6.0`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
 
@@ -40,12 +40,24 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 - `relembra-studio serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok] [--agent-token tok]` — sobe UI Web + SSE + Streamable HTTP `/mcp` estritamente em `127.0.0.1` com separação entre `ownerToken` e `mcpAgentToken` e códigos one-shot em `GET /auth/launch`. O manual do usuário fica em `/manual.html`, com link na própria interface.
 - `relembra-studio mcp [--scope research/global] [--use-relembra | --owner]` — transporte MCP `2026-07-28` em `stdio` (14 ferramentas: `wake`, `find`, `brief`, `note`, `retract` + `kb_ingest`, `kb_status`, `kb_search`, `kb_brief`, `kb_zoom`, `kb_compare`, `kb_dossier`, `kb_refresh`, `kb_promote_candidate`).
 - `relembra-studio add [--url u | --text t | --file f] --why "<motivo >= 12 chars>"` — captura manual local.
+- `relembra-studio search <consulta> [--scope nome | --git-scope]` — pesquisa no escopo escolhido. Sem uma dessas opções, pesquisa em todos os escopos do dono.
+- `relembra-studio brief <tema> [--scope nome | --git-scope] [--budget 9500]` — aplica o mesmo filtro e reúne evidências com citações. Cada revisão de um repositório cita o commit da captura.
 - `relembra-studio refresh <artifactId>` — verifica upstream por `ETag` ou `git ls-remote` via proxy anti-SSRF.
 - `relembra-studio purge <artifactId> [--confirm TOKEN_16_HEX]` — apaga artefato nas 4 etapas (inclui redação no `relembra`, limpeza de dossiês derivados, shred pós-commit de envelopes AES-256-GCM, `VACUUM` e `wal_checkpoint(TRUNCATE)` após o ledger).
 - `relembra-studio eval [--json]` — executa a suíte determinística congelada de `40` perguntas × `13` categorias comparando Hub vs `grep` via teste exato de McNemar.
 - `relembra-studio doctor [--use-relembra | --db ...]` — valida integridade SQLite, índices FTS5 e PRAGMAs obrigatórios.
 - `relembra-studio mcp-config [--port 4318]` — gera snippets JSON para clientes MCP (`stdio` e HTTP usando `<COLE_SEU_MCP_AGENT_TOKEN>`).
 - `relembra-studio org …` — Modo Empresa: pessoas, times, concessões por escopo e tokens individuais (abaixo).
+
+Se a verificação de integridade falhar, `init` e `doctor` devolvem `ok: false` e código de saída 1.
+
+### Repetir uma captura
+
+Em `add`, use o mesmo `--op-id` e os mesmos dados para consultar uma operação após uma interrupção.
+O Studio guarda uma impressão SHA-256 da solicitação em `ingest_job.request_hash`. Se mudar o escopo
+ou o conteúdo, escolha outro identificador. A primeira abertura de um banco anterior acrescenta a coluna.
+Operações antigas continuam disponíveis para consulta. Como não têm essa impressão, uma tentativa
+de repeti-las retorna conflito. Confira se a captura já existe antes de iniciar outra.
 
 ## Continuidade entre agentes
 

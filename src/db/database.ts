@@ -102,8 +102,10 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
   // Open Layer 3 relembra store FIRST so its schema_version/wal_scrub migrations initialize cleanly.
   const relembraStore = openSqliteStore({ path: options.dbPath, busyTimeoutMs });
 
-  const db = new DatabaseSync(options.dbPath, { defensive: true });
+  let opened: DatabaseSync | undefined;
   try {
+    const db = new DatabaseSync(options.dbPath, { defensive: true });
+    opened = db;
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = FULL");
@@ -127,6 +129,19 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
       const schemaSql = readFileSync(resolveSchemaPath(), "utf8");
       db.exec(schemaSql);
     } else {
+      const hasRequestHash = db.prepare(
+        "SELECT 1 FROM pragma_table_info('ingest_job') WHERE name = 'request_hash'",
+      );
+      if (!hasRequestHash.get()) {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          if (!hasRequestHash.get()) db.exec("ALTER TABLE ingest_job ADD COLUMN request_hash TEXT");
+          db.exec("COMMIT");
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      }
       // Idempotent upgrade: ensure v_clean_room_items never promotes item.clean_room_tier = 'unknown'.
       const viewRow = db
         .prepare(
@@ -252,7 +267,9 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
       },
     };
   } catch (err) {
-    db.close();
+    // Opening is synchronous. Start draining the other connection even if this one failed.
+    void relembraStore.close().catch(() => {});
+    opened?.close();
     throw err;
   }
 }

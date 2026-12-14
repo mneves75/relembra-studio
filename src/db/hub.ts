@@ -1142,6 +1142,12 @@ export class StudioHub {
     };
   }
 
+  artifactForJob(principal: StudioPrincipal, job: IngestJob): Artifact | undefined {
+    if (!job.artifactId || !principal.readable.includes(job.scope)) return undefined;
+    const artifact = this.readArtifactById(job.artifactId);
+    return artifact?.scope === job.scope ? artifact : undefined;
+  }
+
   listArtifacts(
     principal: StudioPrincipal,
     options?: {
@@ -1280,7 +1286,7 @@ export class StudioHub {
            a.canonical_url,
            a.canonical_key,
            a.repo_full_name,
-           a.repo_commit_sha,
+           i.git_commit_sha AS repo_commit_sha,
            COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
            ${tierExpr} AS clean_room_tier,
            a.freshness_status,
@@ -1651,7 +1657,7 @@ export class StudioHub {
 
     const spanRows = this.db
       .prepare(
-        `SELECT s.*, i.kind AS item_kind, i.revision, i.trust, i.license_spdx AS item_license_spdx, i.clean_room_tier AS item_clean_room_tier
+        `SELECT s.*, i.kind AS item_kind, i.revision, i.git_commit_sha, i.trust, i.license_spdx AS item_license_spdx, i.clean_room_tier AS item_clean_room_tier
          FROM span s
          JOIN item i ON i.id = s.item_id
          WHERE i.artifact_id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
@@ -1679,7 +1685,7 @@ export class StudioHub {
         canonicalUrl: artifact.canonicalUrl,
         canonicalKey: artifact.canonicalKey,
         repoFullName: artifact.repoFullName,
-        repoCommitSha: artifact.repoCommitSha,
+        repoCommitSha: (r["git_commit_sha"] as string | null) ?? null,
         licenseSpdx: (r["item_license_spdx"] as string | null) ?? artifact.licenseSpdx,
         cleanRoomTier: effectiveTier,
         freshnessStatus: artifact.freshnessStatus,
@@ -1700,7 +1706,7 @@ export class StudioHub {
           pageNumber: (r["page_number"] as number | null) ?? null,
           timeStartMs: (r["time_start_ms"] as number | null) ?? null,
           repoFullName: artifact.repoFullName,
-          repoCommitSha: artifact.repoCommitSha,
+          repoCommitSha: (r["git_commit_sha"] as string | null) ?? null,
           filePath: (r["file_path"] as string | null) ?? null,
           symbolName: (r["symbol_name"] as string | null) ?? null,
         }),
