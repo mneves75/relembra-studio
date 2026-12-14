@@ -10,7 +10,6 @@ All notable changes to **Relembra Studio** are documented in this file.
 - Compare request hashes on ingestion retries. Reusing an operation ID for different input or an unverifiable legacy job now reports a conflict. Replaying a matching job finds the original artifact even after 200 newer captures.
 - Cite the commit recorded on each Git revision. Keep historical evaluation queries anchored to the seeded corpus on subsequent runs.
 - Close both SQLite connections if initialization fails. Report failed integrity checks through JSON and a nonzero exit from `init` and `doctor`.
-
 - Add `--git-scope` for local capture, search, brief and stdio MCP using the installed Relembra CLI.
 
 ## [0.5.0] - 2026-12-12
