@@ -609,12 +609,12 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
                   <tr><td data-label="Comando"><code>serve [--port 4318] [--open] [--token t] [--public-origin url [--public-ui]]</code></td><td data-label="Para quê">Sobe o servidor HTTP, MCP e a interface.</td></tr>
                   <tr><td data-label="Comando"><code>mcp [--scope s]</code></td><td data-label="Para quê">Transporte MCP por stdio.</td></tr>
                   <tr><td data-label="Comando"><code>add --url u | --text t | --file f --why "…"</code></td><td data-label="Para quê">Captura pela linha de comando.</td></tr>
-                  <tr><td data-label="Comando"><code>search &lt;consulta&gt; [--scope s] [--limit 10]</code></td><td data-label="Para quê">Busca com citações.</td></tr>
-                  <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
+                  <tr><td data-label="Comando"><code>search &lt;consulta&gt; [--scope s | --git-scope] [--limit 10]</code></td><td data-label="Para quê">Busca com citações no escopo indicado ou em todos os escopos do dono.</td></tr>
+                  <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--scope s | --git-scope] [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
                   <tr><td data-label="Comando"><code>refresh &lt;artifactId&gt;</code></td><td data-label="Para quê">Revalida um artefato na origem.</td></tr>
                   <tr><td data-label="Comando"><code>purge &lt;artifactId&gt; [--confirm CÓDIGO]</code></td><td data-label="Para quê">Planeja ou executa o apagamento verificável.</td></tr>
                   <tr><td data-label="Comando"><code>eval [--json]</code></td><td data-label="Para quê">Roda a suíte de avaliação.</td></tr>
-                  <tr><td data-label="Comando"><code>doctor</code></td><td data-label="Para quê">Confere a integridade do banco.</td></tr>
+                  <tr><td data-label="Comando"><code>doctor</code></td><td data-label="Para quê">Confere a integridade do banco. Se falhar, termina com código 1.</td></tr>
                   <tr><td data-label="Comando"><code>mcp-config [--port 4318]</code></td><td data-label="Para quê">Imprime a configuração para clientes MCP.</td></tr>
                   <tr><td data-label="Comando"><code>org …</code></td><td data-label="Para quê">Pessoas, times, concessões e tokens do Modo Empresa.</td></tr>
                 </tbody>

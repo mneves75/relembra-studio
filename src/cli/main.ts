@@ -120,7 +120,7 @@ Comandos:
                                                Executa transporte MCP 2026-07-28 via stdio
   add [--url u | --text t | --file f] --why .. Captura artefato ou nota com why_saved obrigatório
   search <query> [--scope s] [--limit 10]      Busca lexical isolada com citações exatas
-  brief <topic> [--budget 9500]                Compila bloco <knowledge_brief> XML CaMeL
+  brief <topic> [--scope s] [--budget 9500]    Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
   eval [--json]                                Executa suíte de 40 perguntas × 13 categorias
@@ -184,13 +184,15 @@ async function main(): Promise<void> {
   const { argv, flag, hasFlag } = options;
   const { dbPath, vaultDir } = resolvePaths(options);
   const gitScope = hasFlag("git-scope");
-  if (gitScope && (flag("scope") !== undefined || hasFlag("owner"))) {
+  const manualScope = flag("scope");
+  if (manualScope?.trim() === "") throw new Error("--scope exige um nome");
+  if (gitScope && (manualScope !== undefined || hasFlag("owner"))) {
     throw new Error("--git-scope não aceita --scope ou --owner");
   }
   if (gitScope && !["add", "search", "brief", "mcp", "mcp-config"].includes(cmd)) {
     throw new Error("Este comando não aceita --git-scope");
   }
-  const scope = gitScope ? await gitProjectScope() : (flag("scope") ?? "research/global");
+  const scope = gitScope ? await gitProjectScope() : (manualScope ?? "research/global");
   const agentScopes = gitScope ? [scope] : [...new Set(["research/global", scope])];
 
   if (cmd === "mcp-config") {
@@ -225,36 +227,27 @@ async function main(): Promise<void> {
   const hub = new StudioHub({ studioDb });
   const owner = buildOwnerPrincipal(gitScope ? [scope] : discoverOwnerScopes(studioDb.db, scope));
 
+  const searchScopes = gitScope || manualScope !== undefined ? [scope] : owner.readable;
   try {
     switch (cmd) {
-      case "init": {
-        const integrity = studioDb.checkIntegrity();
-        console.log(
-          JSON.stringify({ ok: true, dbPath, vaultDir, integrity }, null, hasFlag("json") ? 0 : 2),
-        );
-        return;
-      }
-
+      case "init":
       case "doctor": {
         const integrity = studioDb.checkIntegrity();
-        const cemetery = hub.getCemeteryStats(owner);
-        console.log(
-          JSON.stringify(
-            {
-              ok:
-                integrity.dbOk &&
-                integrity.ftsOk &&
-                integrity.foreignKeys === 1 &&
-                integrity.secureDelete === 1,
-              dbPath,
-              vaultDir,
-              integrity,
-              cemeteryRows: cemetery.length,
-            },
-            null,
-            2,
-          ),
-        );
+        const ok =
+          integrity.dbOk &&
+          integrity.ftsOk &&
+          integrity.foreignKeys === 1 &&
+          integrity.recursiveTriggers === 1 &&
+          integrity.secureDelete === 1;
+        const result = {
+          ok,
+          dbPath,
+          vaultDir,
+          integrity,
+          ...(cmd === "doctor" && { cemeteryRows: hub.getCemeteryStats(owner).length }),
+        };
+        console.log(JSON.stringify(result, null, hasFlag("json") ? 0 : 2));
+        if (!ok) process.exitCode = 1;
         return;
       }
 
@@ -296,7 +289,7 @@ async function main(): Promise<void> {
         const limit = Number.parseInt(flag("limit") ?? "10", 10);
         const res = await hub.search(owner, {
           query,
-          scopes: owner.readable,
+          scopes: searchScopes,
           limit: Number.isFinite(limit) ? limit : 10,
         });
         console.log(JSON.stringify(res, null, 2));
@@ -309,7 +302,7 @@ async function main(): Promise<void> {
         const budget = Number.parseInt(flag("budget") ?? "9500", 10);
         const searchRes = await hub.search(owner, {
           query: topic,
-          scopes: owner.readable,
+          scopes: searchScopes,
           limit: 10,
         });
         const rendered = await hub.renderEvidence(

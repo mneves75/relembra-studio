@@ -576,6 +576,7 @@ CREATE TABLE IF NOT EXISTS ingest_job (
   scope            TEXT NOT NULL,
   principal_id     TEXT NOT NULL,
   op_id            TEXT NOT NULL,
+  request_hash     TEXT,
   artifact_id      TEXT REFERENCES artifact(id) ON DELETE CASCADE,
   capture_event_id TEXT REFERENCES capture_event(id) ON DELETE CASCADE,
   submitted_url    TEXT,

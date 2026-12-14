@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +50,14 @@ describe("Relembra Studio Step 5: 40-Question × 13-Category Eval Suite", () => 
           .prepare("SELECT COUNT(*) AS cnt FROM eval_result WHERE run_id = ?")
           .get(report.runId) as { cnt: number };
         expect(resultCount.cnt).toBe(40);
+        try {
+          setSystemTime(new Date(Date.now() + 60_000));
+          const later = await runStudioEvalSuite(hub, owner);
+          expect(later.categories["temporal"]).toEqual(report.categories["temporal"]);
+          expect(later.bm25Correct).toBe(report.bm25Correct);
+        } finally {
+          setSystemTime();
+        }
       } finally {
         await studioDb.close();
       }
