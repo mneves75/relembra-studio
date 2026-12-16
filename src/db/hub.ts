@@ -252,6 +252,15 @@ function scopedSelection(scopes: string[], key?: string) {
       };
 }
 
+function parseProofJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class StudioHub {
   readonly db: StudioDatabase["db"];
   readonly relembra: Relembra<StudioPrincipal>;
@@ -3014,32 +3023,27 @@ export class StudioHub {
 
       let matchedPlanId: string | undefined;
       for (const p of pendingPlans) {
-        if (!p.proof_json) continue;
-        try {
-          const meta = JSON.parse(p.proof_json) as {
-            nonceHash?: string;
-            principalId?: string;
-            artifactId?: string;
-            expiresAt?: number;
-          };
+        const meta = parseProofJson<{
+          nonceHash?: string;
+          principalId?: string;
+          artifactId?: string;
+          expiresAt?: number;
+        }>(p.proof_json, {});
+        if (
+          meta.principalId === principal.id &&
+          meta.artifactId === artifactId &&
+          typeof meta.expiresAt === "number" &&
+          meta.expiresAt > now &&
+          typeof meta.nonceHash === "string"
+        ) {
+          const expectedBuf = Buffer.from(meta.nonceHash, "hex");
           if (
-            meta.principalId === principal.id &&
-            meta.artifactId === artifactId &&
-            typeof meta.expiresAt === "number" &&
-            meta.expiresAt > now &&
-            typeof meta.nonceHash === "string"
+            expectedBuf.length === candidateHash.length &&
+            timingSafeEqual(expectedBuf, candidateHash)
           ) {
-            const expectedBuf = Buffer.from(meta.nonceHash, "hex");
-            if (
-              expectedBuf.length === candidateHash.length &&
-              timingSafeEqual(expectedBuf, candidateHash)
-            ) {
-              matchedPlanId = p.id;
-              break;
-            }
+            matchedPlanId = p.id;
+            break;
           }
-        } catch {
-          // ignore invalid proof JSON
         }
       }
       if (!matchedPlanId) {
@@ -3349,23 +3353,8 @@ export class StudioHub {
       });
 
       // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
-      let walFinal = this.studioDb.walCheckpointTruncate();
-      let finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
-      if (finalOk) {
-        const scrubRow = this.db
-          .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
-          .get() as {
-          redacted: number;
-          scrubbed: number;
-        };
-        if (scrubRow.scrubbed < scrubRow.redacted) {
-          this.db
-            .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
-            .run(scrubRow.redacted);
-          walFinal = this.studioDb.walCheckpointTruncate();
-          finalOk = walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
-        }
-      }
+      const { wal: walFinal, clean: walFinalClean } = this.truncateAndSyncWalScrub(walPurged);
+      const finalOk = walPurged && walFinalClean;
       if (walPurged && !finalOk) {
         const failAt = this.clock.now();
         this.db
@@ -3446,21 +3435,14 @@ export class StudioHub {
       }
       resumed += 1;
       const now = this.clock.now();
-      let meta: {
+      const meta = parseProofJson<{
         artifactId?: string;
         canonicalKey?: string;
         envelopeIds?: string[];
         memoryIds?: string[];
         inFlightPromLedgerIds?: string[];
         opRefs?: { readonly principalId: string; readonly opId: string }[];
-      } = {};
-      if (row.proof_json) {
-        try {
-          meta = JSON.parse(row.proof_json) as typeof meta;
-        } catch {
-          meta = {};
-        }
-      }
+      }>(row.proof_json, {});
 
       // Redact any memories / opRefs recorded in metadata before checking remaining targets
       let metaRedactFail = 0;
@@ -3495,20 +3477,13 @@ export class StudioHub {
             if (!pRow || (pRow.status === "running" && inProcessPromotions.has(ft.target_id))) {
               continue;
             }
-            let pMeta: {
+            const pMeta = parseProofJson<{
               factId?: string;
               opId?: string;
               principalId?: string;
               orphanMemoryId?: string;
               neverCommitted?: boolean;
-            } = {};
-            if (pRow.proof_json) {
-              try {
-                pMeta = JSON.parse(pRow.proof_json) as typeof pMeta;
-              } catch {
-                pMeta = {};
-              }
-            }
+            }>(pRow.proof_json, {});
             const opId = pMeta.opId ?? (pMeta.factId ? `promote_${pMeta.factId}` : undefined);
             const memId =
               pMeta.orphanMemoryId ??
@@ -3664,20 +3639,7 @@ export class StudioHub {
             outcome: "ok",
             detail: `resumed ledger ${row.id}`,
           });
-          let walPost = this.studioDb.walCheckpointTruncate();
-          let resumeClean = walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0;
-          if (resumeClean) {
-            const scrubRow = this.db
-              .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
-              .get() as { redacted: number; scrubbed: number };
-            if (scrubRow.scrubbed < scrubRow.redacted) {
-              this.db
-                .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
-                .run(scrubRow.redacted);
-              walPost = this.studioDb.walCheckpointTruncate();
-              resumeClean = walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0;
-            }
-          }
+          const { wal: walPost, clean: resumeClean } = this.truncateAndSyncWalScrub();
           if (resumeClean) {
             completed += 1;
           } else {
@@ -3874,21 +3836,9 @@ export class StudioHub {
         detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
       });
     }
-    let walCheck = this.studioDb.walCheckpointTruncate();
-    if (
-      tombstones.length > 0 &&
-      (artifactsRemoved > 0 || memoriesRedacted > 0) &&
-      walCheck[0] === 0 &&
-      walCheck[1] === 0 &&
-      walCheck[2] === 0
-    ) {
-      this.db
-        .prepare(
-          "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
-        )
-        .run();
-      walCheck = this.studioDb.walCheckpointTruncate();
-    }
+    const { wal: walCheck } = this.truncateAndSyncWalScrub(
+      tombstones.length > 0 && (artifactsRemoved > 0 || memoriesRedacted > 0),
+    );
     return {
       tombstonesProcessed: tombstones.length,
       artifactsRemoved,
@@ -3896,6 +3846,28 @@ export class StudioHub {
       envelopesShredded,
       walCheck,
     };
+  }
+
+  private truncateAndSyncWalScrub(shouldSync = true): {
+    readonly wal: readonly [number, number, number];
+    readonly clean: boolean;
+  } {
+    let wal = this.studioDb.walCheckpointTruncate();
+    let clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
+    if (clean && shouldSync) {
+      const scrubRow = cachedStmt(
+        this.db,
+        "SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1",
+      ).get() as { redacted: number; scrubbed: number };
+      if (scrubRow.scrubbed < scrubRow.redacted) {
+        cachedStmt(this.db, "UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1").run(
+          scrubRow.redacted,
+        );
+        wal = this.studioDb.walCheckpointTruncate();
+        clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
+      }
+    }
+    return { wal, clean };
   }
 
   getCemeteryStats(principal: StudioPrincipal, scopes?: readonly string[]): CemeteryStat[] {

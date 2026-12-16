@@ -102,6 +102,23 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
+function segmentBetween(pathname: string, prefix: string, suffix = ""): string {
+  return decodeURIComponent(pathname.slice(prefix.length, pathname.length - suffix.length));
+}
+
+function trimmedString(body: Record<string, unknown>, key: string): string | undefined {
+  const val = body[key];
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed || undefined;
+}
+
+function requireOwner(principal: StudioPrincipal): void {
+  if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+    throw new ScopeDeniedError("own");
+  }
+}
+
 function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
   if (principal.readable.length === 0) {
     return { liveMemories: 0, scopesCount: 0, scopes: [] };
@@ -662,20 +679,10 @@ export async function startStudioHttpServer(
           scope: reqScope,
           opId,
           modality: typeof body["modality"] === "string" ? (body["modality"] as never) : undefined,
-          url:
-            typeof body["url"] === "string" && body["url"].trim() ? body["url"].trim() : undefined,
-          filePath:
-            typeof body["filePath"] === "string" && body["filePath"].trim()
-              ? body["filePath"].trim()
-              : undefined,
-          rawBytesBase64:
-            typeof body["rawBytesBase64"] === "string" && body["rawBytesBase64"].trim()
-              ? body["rawBytesBase64"].trim()
-              : undefined,
-          title:
-            typeof body["title"] === "string" && body["title"].trim()
-              ? body["title"].trim()
-              : undefined,
+          url: trimmedString(body, "url"),
+          filePath: trimmedString(body, "filePath"),
+          rawBytesBase64: trimmedString(body, "rawBytesBase64"),
+          title: trimmedString(body, "title"),
           text: typeof body["text"] === "string" ? body["text"] : undefined,
           whySaved: String(body["whySaved"] ?? ""),
           taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
@@ -691,7 +698,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname.startsWith("/api/jobs/")) {
-        const taskId = decodeURIComponent(pathname.slice("/api/jobs/".length));
+        const taskId = segmentBetween(pathname, "/api/jobs/");
         const job = runner.getJob(principal, taskId);
         if (!job) {
           replyJson(404, { error: "job_not_found" });
@@ -702,10 +709,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "POST" && pathname.startsWith("/api/jobs/") && pathname.endsWith("/cancel")) {
-        const taskId = decodeURIComponent(
-          pathname.slice("/api/jobs/".length, pathname.length - "/cancel".length),
-        );
-        const job = runner.cancelJob(principal, taskId);
+        const job = runner.cancelJob(principal, segmentBetween(pathname, "/api/jobs/", "/cancel"));
         replyJson(200, { job });
         return;
       }
@@ -715,10 +719,10 @@ export async function startStudioHttpServer(
         pathname.startsWith("/api/artifacts/") &&
         pathname.endsWith("/refresh")
       ) {
-        const artifactId = decodeURIComponent(
-          pathname.slice("/api/artifacts/".length, pathname.length - "/refresh".length),
+        const refreshed = await runner.refreshArtifact(
+          principal,
+          segmentBetween(pathname, "/api/artifacts/", "/refresh"),
         );
-        const refreshed = await runner.refreshArtifact(principal, artifactId);
         replyJson(200, { refresh: refreshed });
         return;
       }
@@ -840,9 +844,7 @@ export async function startStudioHttpServer(
         pathname.startsWith("/api/facts/") &&
         pathname.endsWith("/approve")
       ) {
-        const factId = decodeURIComponent(
-          pathname.slice("/api/facts/".length, pathname.length - "/approve".length),
-        );
+        const factId = segmentBetween(pathname, "/api/facts/", "/approve");
         const body = await readJsonBody(req);
         const promoted = await options.hub.approveFactToRelembra(principal, {
           factId,
@@ -859,9 +861,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "POST" && pathname.startsWith("/api/facts/") && pathname.endsWith("/reject")) {
-        const factId = decodeURIComponent(
-          pathname.slice("/api/facts/".length, pathname.length - "/reject".length),
-        );
+        const factId = segmentBetween(pathname, "/api/facts/", "/reject");
         options.hub.rejectFactCandidate(principal, factId);
         replyJson(200, { rejected: factId });
         return;
@@ -873,7 +873,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "PUT" && pathname.startsWith("/api/policies/")) {
-        const targetScope = decodeURIComponent(pathname.slice("/api/policies/".length));
+        const targetScope = segmentBetween(pathname, "/api/policies/");
         const body = await readJsonBody(req);
         const updated = options.hub.setScopePolicy(principal, {
           scope: targetScope,
@@ -944,18 +944,14 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/eval/runs") {
-        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-          throw new ScopeDeniedError("own");
-        }
+        requireOwner(principal);
         const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
         replyJson(200, { runs: lister(options.hub) });
         return;
       }
 
       if (method === "POST" && pathname === "/api/eval/run") {
-        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-          throw new ScopeDeniedError("own");
-        }
+        requireOwner(principal);
         const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
         const report = await runnerFn(options.hub, principal);
         replyJson(200, { report });
@@ -977,10 +973,7 @@ export async function startStudioHttpServer(
       if (method === "POST" && pathname === "/api/relembra/find") {
         const body = await readJsonBody(req);
         const query = String(body["query"] ?? "");
-        const scope =
-          typeof body["scope"] === "string" && body["scope"].trim() !== ""
-            ? body["scope"].trim()
-            : undefined;
+        const scope = trimmedString(body, "scope");
         const limit =
           typeof body["limit"] === "number" && Number.isFinite(body["limit"])
             ? Math.max(1, Math.min(100, Math.trunc(body["limit"])))

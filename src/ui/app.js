@@ -339,6 +339,16 @@ function makeButton(label, cls, onClick) {
   return btn;
 }
 
+async function runAction(errPrefix, work) {
+  const epoch = sessionEpoch;
+  try {
+    await work(epoch);
+  } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
+    announceStatus(`${errPrefix}: ${err.message}`, "error");
+  }
+}
+
 const STAGE_LABEL = {
   accepted: "Aceita",
   extracting: "Extraindo",
@@ -629,9 +639,8 @@ async function loadInbox() {
     acts.append(makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id })));
     if (canWrite(a.scope)) {
       acts.append(
-        makeButton("Revalidar", "btn-ghost", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Revalidar", "btn-ghost", () =>
+          runAction("Não foi possível revalidar", async (btnEpoch) => {
             const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
               method: "POST",
             });
@@ -640,11 +649,8 @@ async function loadInbox() {
               `Revalidado: ${FRESHNESS[ref.refresh.freshnessStatus]?.[0] ?? ref.refresh.freshnessStatus}.`,
             );
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível revalidar: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     if (isOwner() && canOwn(a.scope)) {
@@ -712,9 +718,8 @@ function renderSearchHits(res) {
     acts.append(makeButton("Abrir trecho", "btn-secondary", () => openZoom({ spanId: h.spanId })));
     if (canWrite(h.scope)) {
       acts.append(
-        makeButton("Propor como fato", "btn-ghost", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Propor como fato", "btn-ghost", () =>
+          runAction("Não foi possível propor o fato", async (btnEpoch) => {
             await apiFetch("/api/facts", {
               method: "POST",
               body: JSON.stringify({
@@ -727,11 +732,8 @@ function renderSearchHits(res) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato proposto. Ele aparece em Memória curada até o dono decidir.");
             await refreshResource(loadFacts, btnEpoch);
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível propor o fato: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     card.append(meta, body, el("p", "cite", h.citation), acts);
@@ -840,9 +842,8 @@ async function loadFacts() {
     const acts = el("div", "actions-row");
     if (f.status === "proposed" && isOwner()) {
       acts.append(
-        makeButton("Aprovar e promover", "btn-primary", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Aprovar e promover", "btn-primary", () =>
+          runAction("Promoção recusada", async (btnEpoch) => {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/approve`, {
               method: "POST",
               body: JSON.stringify({}),
@@ -850,14 +851,10 @@ async function loadFacts() {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato aprovado e promovido à memória curada.");
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Promoção recusada: ${err.message}`, "error");
-          }
-        }),
-        makeButton("Rejeitar", "btn-secondary", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+          }),
+        ),
+        makeButton("Rejeitar", "btn-secondary", () =>
+          runAction("Não foi possível rejeitar", async (btnEpoch) => {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/reject`, {
               method: "POST",
               body: JSON.stringify({}),
@@ -865,11 +862,8 @@ async function loadFacts() {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato rejeitado.");
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível rejeitar: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     card.append(meta, el("p", "evidence-text", f.objectText));
@@ -918,9 +912,8 @@ async function loadGovernance() {
     let action = el("span", "muted-text", isOwner() ? "-" : "Só o dono altera");
     if (isOwner() && canOwn(p.scope)) {
       const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
-      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", async () => {
-        const btnEpoch = sessionEpoch;
-        try {
+      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", () =>
+        runAction("Não foi possível alterar a política", async (btnEpoch) => {
           await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
             method: "PUT",
             body: JSON.stringify({ cleanRoomMode: nextMode }),
@@ -928,11 +921,8 @@ async function loadGovernance() {
           if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
           await refreshVisible();
-        } catch (err) {
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Não foi possível alterar a política: ${err.message}`, "error");
-        }
-      });
+        }),
+      );
     }
     tr.append(
       td("Escopo", p.scope, "cell-strong"),
