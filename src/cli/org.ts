@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import type { OrgAccess, OrgDirectory, OrgMemberInput, OrgTokenKind } from "../org/directory.js";
+import type { OrgDirectory, OrgMemberInput } from "../org/directory.js";
 
 const MAX_CSV_BYTES = 8 * 1024 * 1024;
 
@@ -87,7 +87,7 @@ function splitTeams(raw: string): string[] {
 
 /** Runs one `org ...` command and returns its JSON-serializable result. */
 export function runOrgCommand(
-  org: OrgDirectory,
+  openDirectory: () => OrgDirectory,
   argv: readonly string[],
   flag: (name: string) => string | undefined,
 ): unknown {
@@ -123,6 +123,13 @@ export function runOrgCommand(
     return parsed;
   };
   const subject = () => ({ member: flag("member"), team: flag("team") });
+  const grantSubject = () => {
+    const selected = subject();
+    if (Boolean(selected.member?.trim()) === Boolean(selected.team?.trim())) {
+      throw new Error("A grant requires exactly one of --member or --team");
+    }
+    return selected;
+  };
   const unknown = (): never => {
     throw new Error(
       `Unknown org command "${[group, action].filter(Boolean).join(" ")}". Run "relembra-studio --help".`,
@@ -132,73 +139,95 @@ export function runOrgCommand(
   switch (group) {
     case "member":
       switch (action) {
-        case "add":
-          return {
-            member: org.addMember({
-              email: need("email"),
-              displayName: need("name"),
-              teams: splitTeams(flag("teams") ?? ""),
-            }),
-          };
-        case "import":
-          return org.importMembers(readRoster(need("csv")));
+        case "add": {
+          const email = need("email");
+          const displayName = need("name");
+          const teams = splitTeams(flag("teams") ?? "");
+          return { member: openDirectory().addMember({ email, displayName, teams }) };
+        }
+        case "import": {
+          const roster = readRoster(need("csv"));
+          return openDirectory().importMembers(roster);
+        }
         case "list": {
           const status = flag("status");
           if (status !== undefined && status !== "active" && status !== "disabled") {
             throw new Error('--status must be "active" or "disabled"');
           }
-          return {
-            members: org.listMembers({ status, limit: count("limit"), offset: count("offset") }),
-          };
+          const limit = count("limit");
+          const offset = count("offset");
+          return { members: openDirectory().listMembers({ status, limit, offset }) };
         }
         case "disable":
-          return { member: org.disableMember(target("member")) };
         case "enable":
-          return { member: org.enableMember(target("member")) };
-        case "remove":
-          return { removed: org.removeMember(target("member")) };
+        case "remove": {
+          const member = target("member");
+          const org = openDirectory();
+          if (action === "remove") return { removed: org.removeMember(member) };
+          return {
+            member: action === "enable" ? org.enableMember(member) : org.disableMember(member),
+          };
+        }
         default:
           return unknown();
       }
 
     case "team":
       switch (action) {
-        case "add":
-          return { team: org.createTeam({ slug: need("slug"), name: need("name") }) };
+        case "add": {
+          const team = { slug: need("slug"), name: need("name") };
+          return { team: openDirectory().createTeam(team) };
+        }
         case "list":
-          return { teams: org.listTeams() };
+          return { teams: openDirectory().listTeams() };
         case "join":
-          org.addTeamMember(need("team"), need("member"));
+        case "leave": {
+          const team = need("team");
+          const member = need("member");
+          const org = openDirectory();
+          if (action === "leave") return { left: org.removeTeamMember(team, member) };
+          org.addTeamMember(team, member);
           return { joined: true };
-        case "leave":
-          return { left: org.removeTeamMember(need("team"), need("member")) };
+        }
         default:
           return unknown();
       }
 
     case "grant": {
-      const access = need("access") as OrgAccess;
+      const access = need("access");
+      if (access !== "read" && access !== "write") {
+        throw new Error('--access must be "read" or "write"');
+      }
       const scope = need("scope");
-      org.grant({ ...subject(), scope, access });
+      const selected = grantSubject();
+      openDirectory().grant({ ...selected, scope, access });
       return { granted: true, scope, access };
     }
 
     case "revoke": {
       const scope = need("scope");
-      return { revoked: org.revokeGrant({ ...subject(), scope }), scope };
+      const selected = grantSubject();
+      return { revoked: openDirectory().revokeGrant({ ...selected, scope }), scope };
     }
 
     case "grants":
-      return { grants: org.listGrants({ ...subject(), scope: flag("scope") }) };
+      return { grants: openDirectory().listGrants({ ...subject(), scope: flag("scope") }) };
 
     case "token":
       switch (action) {
         case "issue": {
-          const issued = org.issueToken(need("member"), {
-            kind: flag("kind") as OrgTokenKind | undefined,
+          const member = need("member");
+          const kind = flag("kind");
+          if (kind !== undefined && kind !== "human" && kind !== "agent") {
+            throw new Error('--kind must be "human" or "agent"');
+          }
+          const ttlDays = positiveDays("ttl-days");
+          const idleDays = positiveDays("idle-days");
+          const issued = openDirectory().issueToken(member, {
+            kind,
             label: flag("label"),
-            ttlDays: positiveDays("ttl-days"),
-            idleDays: positiveDays("idle-days"),
+            ttlDays,
+            idleDays,
           });
           return {
             token: issued.token,
@@ -210,23 +239,29 @@ export function runOrgCommand(
             note: "Shown once. Only its hash is stored; issue a new token if it is lost.",
           };
         }
-        case "list":
+        case "list": {
+          const member = need("member");
           return {
-            tokens: org.listTokens(need("member")).map((t) => ({
-              tokenId: t.id,
-              kind: t.kind,
-              label: t.label,
-              hint: t.hint,
-              createdAt: t.createdAt,
-              expiresAt: t.expiresAt,
-              idleTtlMs: t.idleTtlMs,
-              lastUsedAt: t.lastUsedAt,
-              idleExpiresAt: t.lastUsedAt + t.idleTtlMs,
-              revokedAt: t.revokedAt,
-            })),
+            tokens: openDirectory()
+              .listTokens(member)
+              .map((t) => ({
+                tokenId: t.id,
+                kind: t.kind,
+                label: t.label,
+                hint: t.hint,
+                createdAt: t.createdAt,
+                expiresAt: t.expiresAt,
+                idleTtlMs: t.idleTtlMs,
+                lastUsedAt: t.lastUsedAt,
+                idleExpiresAt: t.lastUsedAt + t.idleTtlMs,
+                revokedAt: t.revokedAt,
+              })),
           };
-        case "revoke":
-          return { revoked: org.revokeToken(target("token")) };
+        }
+        case "revoke": {
+          const token = target("token");
+          return { revoked: openDirectory().revokeToken(token) };
+        }
         default:
           return unknown();
       }
@@ -234,18 +269,23 @@ export function runOrgCommand(
     case "access": {
       const member = flag("member");
       if (member !== undefined) {
+        const org = openDirectory();
         const found = org.getMember(member);
         return { member: found?.email, status: found?.status, ...org.effectiveAccess(member) };
       }
       const scope = need("scope");
-      return { scope, members: org.scopeAccess(scope) };
+      return { scope, members: openDirectory().scopeAccess(scope) };
     }
 
-    case "stats":
+    case "stats": {
+      const org = openDirectory();
       return { ...org.stats(), generation: org.generation() };
+    }
 
-    case "events":
-      return { events: org.listEvents(count("limit")) };
+    case "events": {
+      const limit = count("limit");
+      return { events: openDirectory().listEvents(limit) };
+    }
 
     default:
       return unknown();

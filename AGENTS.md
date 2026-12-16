@@ -1,8 +1,9 @@
-# Relembra Studio (`v0.6.0`) — Clean-Room MIT Contributor Contract
+# Relembra Studio (`v0.6.1`) — Clean-Room MIT Contributor Contract
 
 - Clean-room MIT codebase. Never copy AGPL or proprietary source code into this repository.
 - Single source of truth for versioning: `STUDIO_VERSION` in `src/version.ts` and `"version"` in `package.json` must match cleanly (`test/e2e-cli-and-browser.test.ts` asserts parity).
 - Zero third-party runtime npm dependencies (`dependencies` holds only `"relembra": "1.0.0-beta.15"`).
+- Keep help, version queries and unknown commands free of database and vault side effects. Validate CLI arguments before opening the store. Test the built executable with a disposable home and explicit paths.
 - The Studio SQLite connection (`StudioDatabase.db`, sole writer to all trigger-bearing Layer 1/2 tables in `sql/schema.sql`) MUST enforce `PRAGMA foreign_keys = ON`, `PRAGMA recursive_triggers = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA secure_delete = ON`; the `relembra@1.0.0-beta.15` Layer 3 handle enforces `foreign_keys = ON`, `WAL`, `synchronous = FULL`, and `secure_delete = ON` over strictly trigger-free Layer 3 tables.
 - Outbound fetches use `resolveAndPinFetch` (atomic IP-pinning blocking RFC1918, loopback, Tailscale CGNAT `100.64.0.0/10`, ULA `fc00::/7`, IPv4-mapped/translated, NAT64, `.ts.net`, `.local`, userinfo `@`, obscure IPs, and redirects); external subprocesses (`git`, `yt-dlp`) MUST route through the loopback CONNECT/HTTP proxy `startSsrfPinningProxy`.
 - Clean-room SPDX firewall (`PERMISSIVE_SPDX_ALLOWLIST`) fails closed to `"unknown"` on unrecognized expressions without falling back to `package.json`, and persists `license_spdx` + `clean_room_tier` immutably per `item` revision.

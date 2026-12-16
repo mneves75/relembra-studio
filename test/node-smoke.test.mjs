@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -9,6 +9,56 @@ import { openStudioDatabase, runStudioEvalSuite, StudioHub } from "../dist/index
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = join(root, "dist", "cli", "main.js");
+
+test("version and help identify the built CLI without opening a store", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "studio-info-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const opts = { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf8" };
+  delete opts.env.RELEMBRA_STUDIO_DB;
+  delete opts.env.RELEMBRA_STUDIO_VAULT;
+  const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  for (const arg of ["--help", "--version", "-v"]) {
+    const result = spawnSync(process.execPath, [cliPath, arg], opts);
+    assert.equal(result.status, 0, result.stderr);
+    if (arg === "--help") assert.ok(result.stdout.includes(`Studio v${version}`));
+    else assert.equal(result.stdout.trim(), version);
+    assert.equal(existsSync(join(home, ".relembra-studio")), false);
+  }
+});
+
+test("unknown commands and missing operands cannot initialize SQLite or the vault", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-command-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, "test.db");
+  const vault = join(dir, "vault");
+  const paths = ["--db", db, "--vault", vault];
+  for (const args of [
+    ["typo"],
+    ["org", "team", "typo"],
+    ["org", "team", "join", "--team", "alpha"],
+    ["org", "grant", "--scope", "local", "--access", "read"],
+    ["org", "revoke", "--scope", "local"],
+    ["org", "member", "add"],
+    ["org", "token", "issue", "--member", "alpha", "--ttl-days", "0"],
+    ["org", "events", "--limit", "invalid"],
+    ["search"],
+    ["brief"],
+    ["purge"],
+    ["refresh"],
+    ["add"],
+    ["add", "--why", "Missing capture source"],
+  ]) {
+    const result = spawnSync(process.execPath, [cliPath, ...args, ...paths], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unknown|required|requires|must be/);
+    assert.equal(existsSync(db), false, args.join(" "));
+    assert.equal(existsSync(vault), false, args.join(" "));
+  }
+  assert.equal(JSON.parse(runCli(["init", ...paths, "--json"])).ok, true);
+  assert.equal(existsSync(db), true);
+  assert.equal(existsSync(vault), true);
+  assert.deepEqual(JSON.parse(runCli(["org", "team", "list", ...paths])).teams, []);
+});
 
 function runCli(args) {
   const cleanEnv = { ...process.env };
