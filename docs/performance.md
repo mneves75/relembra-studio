@@ -1,5 +1,33 @@
 # Studio performance and layout stability
 
+## 0.7.0 console
+
+Compared against the `0.6.1` baseline (`98f7425`, matching `0.5.0` on wire metrics) using the same uncached Chrome configuration (`400 ms` RTT, `500 kbit/s` down, `250 kbit/s` up, 3 runs per viewport). Each cell is the median of three runs per width.
+
+| 100 initial sources | 0.6.1 (baseline) | 0.7.0 | Change |
+| --- | ---: | ---: | ---: |
+| Cold requests | 7 | 7 | 0% |
+| Cold bytes sent + received (desktop) | 4,436 + 27,021 | 4,436 + 27,707 | +2.2% (`@ui-sdk/core` + SSE watermarks) |
+| Full requests | 26 | 25 | -1 req |
+| Full bytes sent + received (desktop) | 17,317 + 128,742 | 16,699 + 46,377 | **-56.8%** (**-64.0% rx**) |
+| Full bytes sent + received (375 px) | 17,317 + 128,755 | 16,699 + 46,386 | **-56.8%** (**-64.0% rx**) |
+| Ready, 375 × 812 | 2,473 ms | 2,535 ms | +62 ms |
+| Ready, 1440 × 900 | 2,417 ms | 2,533 ms | +116 ms |
+| First contentful paint, phone | 1,164 ms | 1,084 ms | **-6.9%** |
+| First contentful paint, desktop | 1,168 ms | 1,088 ms | **-6.8%** |
+
+An empty workspace start used `16,699 + 37,576 = 54,275` bytes (`1440 px`, down from `56,624`). The manual used `3,108 + 20,358 = 23,466` bytes (down from `25,187`).
+
+- **Wire compression & payload slimming:** API JSON responses negotiate Brotli (`q=4`) and gzip (`Vary: Accept-Encoding`), compressing at `>= 256` bytes or when `identity;q=0` rejects uncompressed payloads and returning `406` when no acceptable encoding exists, while leaving small `/api/health` responses uncompressed by default. Static UI assets lazily compress on first request and stay cached in memory (`BROTLI_MODE_TEXT` quality 11 and gzip level 9) in [assets.ts](../src/server/assets.ts). `/api/overview` and `/api/inbox` read slim SQL summary projections without unrendered item/span bodies, and search requests pass `includeText: false` to `/api/relembra/find` when displaying structured cards.
+- **SSE mutation coalescing:** Published SSE frames emit monotonic `id: <seq>` sequence numbers while panel/list `GET` endpoints return an `X-Event-Seq` snapshot header taken right before reading SQLite. During `POST /api/ingest`, `app.js` holds `activeMutations` without dropping newer sequence numbers in `pendingSseSeq`, advancing `seenSeq` from refreshed snapshots so self-triggered upserts avoid a duplicate refresh (`26 -> 25` requests) while concurrent external updates still refresh cleanly.
+- **UI SDK & Modern Web standards:** `src/ui/app.js` uses `@ui-sdk/core` (`prepareAnnouncements`, `announce`, `bindLayer`, `isComposing`, `matchesShortcut`) and `checkPattern` verifies the workspace tabs, mobile navigation disclosure, and manual TOC disclosure. Dialogs use native CSS `@starting-style`, `transition-behavior: allow-discrete`, and `overlay` behind `prefers-reduced-motion`.
+- **Root-cause layout-shift fixes (all recorded shifts = 0, overflow = 0):**
+  - **Scrollbars & containers:** Added `scrollbar-gutter: stable` on `html`, `.stage .table-wrap`, `#search-results-list`, `#dossiers-list`, `#matrices-list`, `#facts-list`, and mobile `.manual-rail`, plus uniform scrollable heights on `.stage .table-wrap` and `#matrices-list`.
+  - **Dynamic error rows (`#purge-dialog`, `.search-bar`):** Reserved a 2-line track (`minmax(2.6rem, auto)`) on `.dialog-body .field:has(#purge-token-input)` after testing caught a `0.0144` vertical jump at `375 px` when an empty confirmation token showed the validation message; aligned `.search-bar` controls with top alignment and reserved error space.
+  - **Metrics & count badges (`#eval-summary`, `.stage-head .chip`):** Pre-rendered all 8 `.metric-box` slots with `–` placeholders before running evaluations so `POST /api/eval/run` updates numbers in place with 0 px vertical shift; reserved badge space with `visibility: hidden` (`min-inline-size: 3.25rem`) when `.stage-head .chip` is hidden; enforced `font-variant-numeric: tabular-nums` on badges, tables, `<kbd>`, and manual tags.
+
+Updated budgets enforced by `scripts/measure-ui.mjs`: `7` cold requests, `33,000` cold bytes, `60,000` empty-flow bytes, `85,000` populated-flow bytes, `30,000` manual bytes, plus `0` shifts and `0` horizontal overflow across invalid URL, empty search, Zoom/Purge modal flows, live eval runs, policy toggles, and theme switches.
+
 ## 0.5.0 console
 
 The comparison starts at `ae1bef1`. Both builds ran against new synthetic databases in
@@ -45,8 +73,8 @@ env -u NODE_OPTIONS UI_SEED_COUNT=100 bun run measure:ui 3
 
 The script emits JSON lines for each viewport and records source rectangles for every
 shift. Keyboard checks after the user flow and the manual have separate checkpoints.
-Budgets are seven cold requests, 35,000 cold bytes, 65,000 empty-flow bytes, 200,000
-populated-flow bytes and 40,000 manual bytes. CI uses one populated run per width.
+Budgets are seven cold requests, 33,000 cold bytes, 60,000 empty-flow bytes, 85,000
+populated-flow bytes and 30,000 manual bytes (historical 0.5.0 budgets were 35,000 / 65,000 / 200,000 / 40,000). CI uses one populated run per width.
 The fixtures use a synthetic owner. Different content lengths, member permissions,
 devices and long-running sessions may change these measurements.
 

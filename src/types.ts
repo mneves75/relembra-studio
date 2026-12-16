@@ -12,13 +12,7 @@ export type CleanRoomTier =
   | "owner_authored";
 
 export type Modality =
-  | "web_article"
-  | "link"
-  | "pdf_paper"
-  | "video"
-  | "github_repo"
-  | "local_doc"
-  | "agent_note";
+  "web_article" | "link" | "pdf_paper" | "video" | "github_repo" | "local_doc" | "agent_note";
 
 export type FreshnessStatus = "fresh" | "stale" | "superseded" | "unreachable" | "archived_only";
 
@@ -43,12 +37,7 @@ export type ItemKind =
 export type SnapshotFormat = "singlefile_html" | "markdown" | "pdf" | "warc" | "json";
 
 export type JobState =
-  | "queued"
-  | "working"
-  | "input_required"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  "queued" | "working" | "input_required" | "completed" | "failed" | "cancelled";
 
 export interface StudioPrincipal {
   readonly id: string;

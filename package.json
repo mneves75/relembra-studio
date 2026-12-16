@@ -1,6 +1,6 @@
 {
   "name": "relembra-studio",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
   "license": "MIT",
   "author": "mneves75",
@@ -39,7 +39,7 @@
     "relembra": "1.0.0-beta.15"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.11",
     "@types/bun": "1.4.5",
     "@types/node": "26.6.12",
     "@ui-sdk/core": "0.1.0-beta.25",

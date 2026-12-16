@@ -1,29 +1,40 @@
 import { expect, test } from "bun:test";
 import { mkdtempDisposableSync, readFileSync } from "node:fs";
-import { get, type IncomingHttpHeaders } from "node:http";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
-import { TokenPolicyStore } from "../src/security/policy.js";
+import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
+import type { StudioPrincipal } from "../src/types.js";
 
-function download(url: string, encoding: string, validator?: string) {
-  const headers = {
+function download(
+  url: string,
+  encoding: string,
+  validator?: string,
+  options?: { method?: string; token?: string; body?: string },
+) {
+  const headers: Record<string, string> = {
     "Accept-Encoding": encoding,
     ...(validator ? { "If-None-Match": validator } : {}),
+    ...(options?.token ? { Authorization: `Bearer ${options.token}` } : {}),
+    ...(options?.body ? { "Content-Type": "application/json" } : {}),
   };
   return new Promise<{ status: number | undefined; headers: IncomingHttpHeaders; body: Buffer }>(
     (resolve, reject) => {
-      get(url, { headers }, (res) => {
+      const req = httpRequest(url, { method: options?.method ?? "GET", headers }, (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("error", reject);
         res.on("end", () =>
           resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }),
         );
-      }).on("error", reject);
+      });
+      req.on("error", reject);
+      if (options?.body) req.write(options.body);
+      req.end();
     },
   );
 }
@@ -77,6 +88,247 @@ test("static UI negotiates smaller, byte-equivalent bodies and revalidates on lo
       expect(api.headers["cache-control"]).toBe("no-store");
       expect(api.headers["content-encoding"]).toBeUndefined();
       expect(api.headers.etag).toBeUndefined();
+    } finally {
+      await close();
+    }
+  } finally {
+    await studioDb.close();
+  }
+});
+
+test("JSON responses >= 256 B negotiate br/gzip while preserving small /api/health and includeText flag", async () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "rst-json-wire-"));
+  const dir = fixture.path;
+  const studioDb = openStudioDatabase({
+    dbPath: join(dir, "studio.db"),
+    vaultDir: join(dir, "vault"),
+  });
+  try {
+    const hub = new StudioHub({ studioDb });
+    const scopes = Array.from({ length: 12 }, (_, i) => `project/scope-${i}`);
+    const owner: StudioPrincipal = {
+      id: "marcus",
+      readable: scopes,
+      writable: scopes,
+      promotable: scopes,
+      owned: scopes,
+      pinnable: scopes,
+      trustCeiling: "owner",
+      cleanRoomMode: "standard",
+      actorKind: "human",
+      provenance: { agent: "claude", harness: "web", model: "opus", host: "m5" },
+    };
+    const token = generateCsprngToken();
+    const tokenStore = new TokenPolicyStore();
+    tokenStore.register(token, owner);
+    const noted = await hub.relembra.note(owner, {
+      scope: "project/scope-0",
+      opId: "op-comp-1",
+      text: "Latency optimization property test memory for HTTP compression and includeText verification.",
+      provenance: owner.provenance,
+    });
+
+    const { url, close } = await startStudioHttpServer({ hub, tokenStore });
+    try {
+      const health = await download(`${url}/api/health`, "br, gzip");
+      expect(health.status).toBe(200);
+      expect(health.body.length).toBeLessThan(256);
+      expect(health.headers["content-encoding"]).toBeUndefined();
+
+      const mePlain = await download(`${url}/api/me`, "identity", undefined, { token });
+      expect(mePlain.status).toBe(200);
+      expect(mePlain.body.length).toBeGreaterThanOrEqual(256);
+      expect(mePlain.headers["content-encoding"]).toBeUndefined();
+      expect(mePlain.headers.vary).toBe("Accept-Encoding");
+
+      const meBr = await download(`${url}/api/me`, "br, gzip", undefined, { token });
+      expect(meBr.status).toBe(200);
+      expect(meBr.headers["content-encoding"]).toBe("br");
+      expect(meBr.headers.vary).toBe("Accept-Encoding");
+      expect(meBr.body.length).toBeLessThan(mePlain.body.length);
+      expect(brotliDecompressSync(meBr.body).equals(mePlain.body)).toBe(true);
+
+      const meGz = await download(`${url}/api/me`, "gzip", undefined, { token });
+      expect(meGz.status).toBe(200);
+      expect(meGz.headers["content-encoding"]).toBe("gzip");
+      expect(gunzipSync(meGz.body).equals(mePlain.body)).toBe(true);
+
+      const findCompact = await download(`${url}/api/relembra/find`, "br", undefined, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ query: "Latency optimization", includeText: false }),
+      });
+      expect(findCompact.status).toBe(200);
+      const compactJson = JSON.parse(
+        (findCompact.headers["content-encoding"] === "br"
+          ? brotliDecompressSync(findCompact.body)
+          : findCompact.body
+        ).toString("utf8"),
+      ) as { text?: string; results: { id: string }[] };
+      expect(compactJson.text).toBeUndefined();
+      expect(compactJson.results.some((r) => r.id === noted.id)).toBe(true);
+
+      const findFull = await download(`${url}/api/relembra/find`, "br", undefined, {
+        method: "POST",
+        token,
+        body: JSON.stringify({ query: "Latency optimization" }),
+      });
+      expect(findFull.status).toBe(200);
+      const fullJson = JSON.parse(
+        (findFull.headers["content-encoding"] === "br"
+          ? brotliDecompressSync(findFull.body)
+          : findFull.body
+        ).toString("utf8"),
+      ) as { text?: string; results: { id: string }[] };
+      expect(typeof fullJson.text).toBe("string");
+      expect(fullJson.text).toContain(noted.id);
+      expect(fullJson.results.some((r) => r.id === noted.id)).toBe(true);
+
+      // 406 Not Acceptable for both small and large JSON endpoints when identity & codings are forbidden
+      for (const path of ["/api/health", "/api/me"]) {
+        const rejected = await download(`${url}${path}`, "*;q=0", undefined, { token });
+        expect(rejected.status).toBe(406);
+        expect(rejected.headers.vary).toBe("Accept-Encoding");
+        expect(rejected.body.length).toBe(0);
+      }
+
+      // Small JSON payload honors identity;q=0 by compressing with br; allows uncompressed when identity is ok
+      const smallForcedBr = await download(`${url}/api/health`, "br, identity;q=0");
+      expect(smallForcedBr.status).toBe(200);
+      expect(smallForcedBr.headers["content-encoding"]).toBe("br");
+      expect(JSON.parse(brotliDecompressSync(smallForcedBr.body).toString("utf8"))).toHaveProperty(
+        "ok",
+        true,
+      );
+
+      const smallTie = await download(`${url}/api/health`, "gzip, br");
+      expect(smallTie.status).toBe(200);
+      expect(smallTie.headers["content-encoding"]).toBeUndefined();
+
+      const largeTie = await download(`${url}/api/me`, "gzip, br", undefined, { token });
+      expect(largeTie.status).toBe(200);
+      expect(largeTie.headers["content-encoding"]).toBe("br");
+
+      const overviewRes = await download(`${url}/api/overview`, "br, gzip", undefined, { token });
+      expect(overviewRes.status).toBe(200);
+      expect(overviewRes.headers["x-event-seq"]).toBe("0");
+    } finally {
+      await close();
+    }
+  } finally {
+    await studioDb.close();
+  }
+});
+
+test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concurrent sessions", async () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "rst-sse-seq-"));
+  const dir = fixture.path;
+  const studioDb = openStudioDatabase({
+    dbPath: join(dir, "studio.db"),
+    vaultDir: join(dir, "vault"),
+  });
+  try {
+    const hub = new StudioHub({ studioDb });
+    const scopes = ["project/sse"];
+    const sessionA: StudioPrincipal = {
+      id: "owner-a",
+      readable: scopes,
+      writable: scopes,
+      promotable: scopes,
+      owned: scopes,
+      pinnable: scopes,
+      trustCeiling: "owner",
+      cleanRoomMode: "standard",
+      actorKind: "human",
+      provenance: { agent: "claude", harness: "web", model: "opus", host: "m5" },
+    };
+    const sessionB: StudioPrincipal = {
+      ...sessionA,
+      id: "owner-b",
+    };
+    const tokenA = generateCsprngToken();
+    const tokenB = generateCsprngToken();
+    const tokenStore = new TokenPolicyStore();
+    tokenStore.register(tokenA, sessionA);
+    tokenStore.register(tokenB, sessionB);
+
+    const { url, close } = await startStudioHttpServer({ hub, tokenStore });
+    try {
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${url}/api/events?view=signals`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+        signal: sseController.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      if (!sseRes.body) throw new Error("Expected SSE response body");
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder();
+      let streamText = "";
+      const readUntil = async (predicate: (text: string) => boolean) => {
+        const deadline = Date.now() + 4000;
+        while (!predicate(streamText)) {
+          if (Date.now() > deadline) throw new Error(`Timed out waiting on SSE: ${streamText}`);
+          const { value, done } = await reader.read();
+          if (done) break;
+          streamText += decoder.decode(value, { stream: true });
+        }
+      };
+
+      await readUntil((t) => t.includes("event: snapshot\ndata: null\n\n"));
+
+      const snap0 = await download(`${url}/api/overview`, "identity", undefined, { token: tokenA });
+      expect(snap0.status).toBe(200);
+      expect(snap0.headers["x-event-seq"]).toBe("0");
+
+      const postA = await download(`${url}/api/ingest`, "identity", undefined, {
+        method: "POST",
+        token: tokenA,
+        body: JSON.stringify({
+          scope: scopes[0],
+          opId: "op-sse-a",
+          modality: "agent_note",
+          title: "Session A note",
+          text: "First session write with enough detail for summary.",
+          whySaved: "Verify SSE watermark progression",
+        }),
+      });
+      expect(postA.status).toBe(201);
+
+      const snapA = await download(`${url}/api/inbox`, "identity", undefined, { token: tokenA });
+      expect(snapA.status).toBe(200);
+      const seqAfterA = Number(snapA.headers["x-event-seq"]);
+      expect(seqAfterA).toBeGreaterThanOrEqual(1);
+      await readUntil((t) => t.includes(`id: ${seqAfterA}\nevent: upsert\ndata: null\n\n`));
+
+      // Concurrent write from Session B advances SSE id past Session A's snapshot watermark.
+      const postB = await download(`${url}/api/ingest`, "identity", undefined, {
+        method: "POST",
+        token: tokenB,
+        body: JSON.stringify({
+          scope: scopes[0],
+          opId: "op-sse-b",
+          modality: "agent_note",
+          title: "Session B concurrent note",
+          text: "Second session concurrent write that must trigger refresh.",
+          whySaved: "Verify cross-session SSE notification",
+        }),
+      });
+      expect(postB.status).toBe(201);
+
+      const seqAfterB = seqAfterA + 1;
+      await readUntil((t) => t.includes(`id: ${seqAfterB}\nevent: upsert\ndata: null\n\n`));
+      const snapFinal = await download(`${url}/api/inbox`, "identity", undefined, {
+        token: tokenA,
+      });
+      const inboxFinal = JSON.parse(snapFinal.body.toString("utf8")) as {
+        artifacts: { title: string }[];
+      };
+      expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session A note");
+      expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session B concurrent note");
+      expect(Number(snapFinal.headers["x-event-seq"])).toBeGreaterThanOrEqual(seqAfterB);
+
+      sseController.abort();
+      await reader.cancel().catch(() => {});
     } finally {
       await close();
     }

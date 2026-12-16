@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
-function encodingFor(accept = "") {
+export function encodingFor(accept = "") {
   const weights = new Map<string, number>();
   for (const item of accept.toLowerCase().split(",")) {
     const [name, parameter] = item.split(";").map((part) => part.trim());
@@ -65,8 +65,13 @@ export function createAssetSender(dir: string) {
     if (!body) {
       body =
         coding === "br"
-          ? brotliCompressSync(asset.identity, { params: { [constants.BROTLI_PARAM_QUALITY]: 6 } })
-          : gzipSync(asset.identity);
+          ? brotliCompressSync(asset.identity, {
+              params: {
+                [constants.BROTLI_PARAM_QUALITY]: 11,
+                [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
+              },
+            })
+          : gzipSync(asset.identity, { level: 9 });
       asset[coding] = body;
     }
     if (coding !== "identity") res.setHeader("Content-Encoding", coding);

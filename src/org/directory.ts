@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { cachedStmt } from "../db/database.js";
 import {
   formatTokenHint,
   generateCsprngToken,
@@ -420,10 +421,11 @@ export class OrgDirectory {
 
   /** Records the change and moves the generation so live sessions are re-checked. */
   private record(action: string, target: string, detail?: string): void {
-    this.db
-      .prepare("INSERT INTO org_event(id, at, actor, action, target, detail) VALUES (?,?,?,?,?,?)")
-      .run(`evt_${randomUUID()}`, this.clock.now(), this.actor, action, target, detail ?? null);
-    this.db.exec("UPDATE org_state SET value = value + 1 WHERE key = 'generation'");
+    cachedStmt(
+      this.db,
+      "INSERT INTO org_event(id, at, actor, action, target, detail) VALUES (?,?,?,?,?,?)",
+    ).run(`evt_${randomUUID()}`, this.clock.now(), this.actor, action, target, detail ?? null);
+    cachedStmt(this.db, "UPDATE org_state SET value = value + 1 WHERE key = 'generation'").run();
   }
 
   /** Changes on every directory mutation, including ones made by another process. */
@@ -435,9 +437,10 @@ export class OrgDirectory {
 
   getMember(ref: string): OrgMember | undefined {
     const key = typeof ref === "string" ? ref.trim() : "";
-    const row = this.db
-      .prepare("SELECT * FROM org_member WHERE id = ? OR email = ?")
-      .get(key, key.toLowerCase()) as Record<string, unknown> | undefined;
+    const row = cachedStmt(this.db, "SELECT * FROM org_member WHERE id = ? OR email = ?").get(
+      key,
+      key.toLowerCase(),
+    ) as Record<string, unknown> | undefined;
     return row ? mapMember(row) : undefined;
   }
 
@@ -448,28 +451,28 @@ export class OrgDirectory {
   }
 
   private requireTeam(slug: string): { readonly id: string; readonly slug: string } {
-    const row = this.db
-      .prepare("SELECT id, slug FROM org_team WHERE slug = ?")
-      .get(typeof slug === "string" ? slug.trim() : "") as { id: string; slug: string } | undefined;
+    const row = cachedStmt(this.db, "SELECT id, slug FROM org_team WHERE slug = ?").get(
+      typeof slug === "string" ? slug.trim() : "",
+    ) as { id: string; slug: string } | undefined;
     if (!row) throw new OrgDirectoryError("not_found", `team not found: ${slug}`);
     return row;
   }
 
   private insertMember(email: string, displayName: string): OrgMember {
     const id = newId("mem");
-    this.db
-      .prepare("INSERT INTO org_member(id, email, display_name, created_at) VALUES (?,?,?,?)")
-      .run(id, email, displayName, this.clock.now());
+    cachedStmt(
+      this.db,
+      "INSERT INTO org_member(id, email, display_name, created_at) VALUES (?,?,?,?)",
+    ).run(id, email, displayName, this.clock.now());
     this.record("member.add", id);
     return this.requireMember(id);
   }
 
   private joinTeam(teamId: string, memberId: string): boolean {
-    const res = this.db
-      .prepare(
-        "INSERT OR IGNORE INTO org_team_member(team_id, member_id, joined_at) VALUES (?,?,?)",
-      )
-      .run(teamId, memberId, this.clock.now());
+    const res = cachedStmt(
+      this.db,
+      "INSERT OR IGNORE INTO org_team_member(team_id, member_id, joined_at) VALUES (?,?,?)",
+    ).run(teamId, memberId, this.clock.now());
     return res.changes === 1;
   }
 
@@ -527,9 +530,10 @@ export class OrgDirectory {
         if (member) {
           updated += 1;
           if (member.displayName !== row.displayName) {
-            this.db
-              .prepare("UPDATE org_member SET display_name = ? WHERE id = ?")
-              .run(row.displayName, member.id);
+            cachedStmt(this.db, "UPDATE org_member SET display_name = ? WHERE id = ?").run(
+              row.displayName,
+              member.id,
+            );
             this.record("member.rename", member.id);
           }
         } else {
@@ -539,16 +543,17 @@ export class OrgDirectory {
         for (const slug of row.teams) {
           let teamId = teamIds.get(slug);
           if (!teamId) {
-            const found = this.db.prepare("SELECT id FROM org_team WHERE slug = ?").get(slug) as
+            const found = cachedStmt(this.db, "SELECT id FROM org_team WHERE slug = ?").get(slug) as
               | { id: string }
               | undefined;
             if (found) {
               teamId = found.id;
             } else {
               teamId = newId("team");
-              this.db
-                .prepare("INSERT INTO org_team(id, slug, name, created_at) VALUES (?,?,?,?)")
-                .run(teamId, slug, slug, this.clock.now());
+              cachedStmt(
+                this.db,
+                "INSERT INTO org_team(id, slug, name, created_at) VALUES (?,?,?,?)",
+              ).run(teamId, slug, slug, this.clock.now());
               this.record("team.add", teamId, slug);
               teamsCreated += 1;
             }
@@ -575,12 +580,14 @@ export class OrgDirectory {
     const offset = Math.max(0, Math.trunc(options.offset ?? 0));
     const rows = (
       options.status
-        ? this.db
-            .prepare("SELECT * FROM org_member WHERE status = ? ORDER BY email LIMIT ? OFFSET ?")
-            .all(options.status, limit, offset)
-        : this.db
-            .prepare("SELECT * FROM org_member ORDER BY email LIMIT ? OFFSET ?")
-            .all(limit, offset)
+        ? cachedStmt(
+            this.db,
+            "SELECT * FROM org_member WHERE status = ? ORDER BY email LIMIT ? OFFSET ?",
+          ).all(options.status, limit, offset)
+        : cachedStmt(this.db, "SELECT * FROM org_member ORDER BY email LIMIT ? OFFSET ?").all(
+            limit,
+            offset,
+          )
     ) as Record<string, unknown>[];
     return rows.map(mapMember);
   }
@@ -590,9 +597,10 @@ export class OrgDirectory {
     return this.tx(() => {
       const member = this.requireMember(ref);
       const now = this.clock.now();
-      this.db
-        .prepare("UPDATE org_member SET status = 'disabled', disabled_at = ? WHERE id = ?")
-        .run(now, member.id);
+      cachedStmt(
+        this.db,
+        "UPDATE org_member SET status = 'disabled', disabled_at = ? WHERE id = ?",
+      ).run(now, member.id);
       this.dropCredentials(member.id, now);
       this.record("member.disable", member.id);
       return this.requireMember(member.id);
@@ -603,9 +611,10 @@ export class OrgDirectory {
   enableMember(ref: string): OrgMember {
     return this.tx(() => {
       const member = this.requireMember(ref);
-      this.db
-        .prepare("UPDATE org_member SET status = 'active', disabled_at = NULL WHERE id = ?")
-        .run(member.id);
+      cachedStmt(
+        this.db,
+        "UPDATE org_member SET status = 'active', disabled_at = NULL WHERE id = ?",
+      ).run(member.id);
       this.record("member.enable", member.id);
       return this.requireMember(member.id);
     });
@@ -617,20 +626,21 @@ export class OrgDirectory {
       const member = this.getMember(ref);
       if (!member) return false;
       this.dropCredentials(member.id, this.clock.now());
-      this.db.prepare("DELETE FROM org_member WHERE id = ?").run(member.id);
+      cachedStmt(this.db, "DELETE FROM org_member WHERE id = ?").run(member.id);
       this.record("member.remove", member.id);
       return true;
     });
   }
 
   private dropCredentials(memberId: string, now: number): void {
-    this.db
-      .prepare("UPDATE org_token SET revoked_at = ? WHERE member_id = ? AND revoked_at IS NULL")
-      .run(now, memberId);
+    cachedStmt(
+      this.db,
+      "UPDATE org_token SET revoked_at = ? WHERE member_id = ? AND revoked_at IS NULL",
+    ).run(now, memberId);
     if (this.hasTickets) {
-      this.db
-        .prepare("DELETE FROM attachment_ticket WHERE principal_id = ?")
-        .run(`${ORG_MEMBER_PRINCIPAL_PREFIX}${memberId}`);
+      cachedStmt(this.db, "DELETE FROM attachment_ticket WHERE principal_id = ?").run(
+        `${ORG_MEMBER_PRINCIPAL_PREFIX}${memberId}`,
+      );
     }
   }
 
@@ -719,19 +729,20 @@ export class OrgDirectory {
     }
     this.tx(() => {
       const subject = this.resolveSubject(input);
-      const existing = this.db
-        .prepare(`SELECT id FROM org_grant WHERE ${subject.column} = ? AND scope = ?`)
-        .get(subject.id, scope) as { id: string } | undefined;
+      const existing = cachedStmt(
+        this.db,
+        `SELECT id FROM org_grant WHERE ${subject.column} = ? AND scope = ?`,
+      ).get(subject.id, scope) as { id: string } | undefined;
       if (existing) {
-        this.db
-          .prepare("UPDATE org_grant SET access = ? WHERE id = ?")
-          .run(input.access, existing.id);
+        cachedStmt(this.db, "UPDATE org_grant SET access = ? WHERE id = ?").run(
+          input.access,
+          existing.id,
+        );
       } else {
-        this.db
-          .prepare(
-            `INSERT INTO org_grant(id, ${subject.column}, scope, access, created_at) VALUES (?,?,?,?,?)`,
-          )
-          .run(newId("grt"), subject.id, scope, input.access, this.clock.now());
+        cachedStmt(
+          this.db,
+          `INSERT INTO org_grant(id, ${subject.column}, scope, access, created_at) VALUES (?,?,?,?,?)`,
+        ).run(newId("grt"), subject.id, scope, input.access, this.clock.now());
       }
       this.record("grant.set", subject.label, `${input.access} ${scope}`);
     });
@@ -871,25 +882,24 @@ export class OrgDirectory {
         lastUsedAt: now,
         revokedAt: null,
       };
-      this.db
-        .prepare(
-          `INSERT INTO org_token(
-             id, member_id, token_hash, hint, kind, label,
-             created_at, expires_at, idle_ttl_ms, last_used_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .run(
-          info.id,
-          member.id,
-          hashBearerToken(token),
-          info.hint,
-          kind,
-          label,
-          info.createdAt,
-          info.expiresAt,
-          info.idleTtlMs,
-          info.lastUsedAt,
-        );
+      cachedStmt(
+        this.db,
+        `INSERT INTO org_token(
+           id, member_id, token_hash, hint, kind, label,
+           created_at, expires_at, idle_ttl_ms, last_used_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        info.id,
+        member.id,
+        hashBearerToken(token),
+        info.hint,
+        kind,
+        label,
+        info.createdAt,
+        info.expiresAt,
+        info.idleTtlMs,
+        info.lastUsedAt,
+      );
       this.record("token.issue", member.id, info.id);
       return { ...info, token };
     });
@@ -978,9 +988,10 @@ export class OrgDirectory {
   refresh(principal: StudioPrincipal): StudioPrincipal | undefined {
     if (!principal.id.startsWith(ORG_MEMBER_PRINCIPAL_PREFIX)) return principal;
     const memberId = principal.id.slice(ORG_MEMBER_PRINCIPAL_PREFIX.length);
-    const active = this.db
-      .prepare("SELECT 1 FROM org_member WHERE id = ? AND status = 'active'")
-      .get(memberId);
+    const active = cachedStmt(
+      this.db,
+      "SELECT 1 FROM org_member WHERE id = ? AND status = 'active'",
+    ).get(memberId);
     if (!active) return undefined;
     const access = accessLists(
       this.accessStmt.all(memberId, memberId) as { scope: string; access: string }[],

@@ -1,9 +1,26 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { openSqliteStore, type SqliteStore } from "relembra/sqlite";
 import { ensurePrivateDir } from "../security/vault.js";
+
+const stmtCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+/** Reuses prepared SQLite statements per connection without holding closed databases alive. */
+export function cachedStmt(db: DatabaseSync, sql: string): StatementSync {
+  let perDb = stmtCache.get(db);
+  if (!perDb) {
+    perDb = new Map();
+    stmtCache.set(db, perDb);
+  }
+  let stmt = perDb.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    perDb.set(sql, stmt);
+  }
+  return stmt;
+}
 
 export interface StudioDatabaseOptions {
   readonly dbPath: string;

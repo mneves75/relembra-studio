@@ -1125,4 +1125,66 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("regression Phase-2: cancelJob during in-flight extraction never resurrects into completed or ingests artifact", async () => {
+    let releaseResponse!: () => void;
+    let signalArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      signalArrived = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    const server = createServer((_req, res) => {
+      signalArrived();
+      void gate.then(() => {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(
+          "<html><head><title>Late Page</title></head><body><p>Should never ingest after cancel.</p></body></html>",
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("expected tcp port");
+
+    const dir = mkdtempSync(join(tmpdir(), "rst-cancel-race-"));
+    try {
+      const db = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb: db });
+        const owner = makePrincipal("owner-cancel", ["research/cancel"]);
+        const runner = new IngestJobRunner({
+          hub,
+          defaultRuntime: {
+            allowLoopbackForTests: true,
+            allowedPortsForTests: [addr.port],
+          },
+        });
+        const submitted = runner.submitAsync(owner, {
+          opId: "op-cancel-race-1",
+          scope: "research/cancel",
+          url: `http://127.0.0.1:${addr.port}/late`,
+          whySaved: "Verify cancel-vs-complete SQLite race protection",
+        });
+        await arrived;
+        const cancelled = runner.cancelJob(owner, submitted.job.taskId);
+        expect(cancelled.state).toBe("cancelled");
+        releaseResponse();
+        const final = await submitted.done;
+        expect(final.job.state).toBe("cancelled");
+        expect(final.artifact).toBeUndefined();
+        expect(runner.getJob(owner, submitted.job.taskId)?.state).toBe("cancelled");
+        expect(hub.listArtifacts(owner, { scopes: ["research/cancel"] })).toHaveLength(0);
+      } finally {
+        await db.close();
+      }
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,3 +1,10 @@
+import {
+  announce,
+  bindLayer,
+  isComposing,
+  matchesShortcut,
+  prepareAnnouncements,
+} from "@ui-sdk/core";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
 
 const STORAGE_THEME_KEY = "studio-theme";
@@ -67,11 +74,13 @@ if (!isLoopbackHost(window.location.hostname)) {
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
+prepareAnnouncements(document);
 
 function announceStatus(msg, tone = "info") {
   if (!liveStatus) return;
   liveStatus.textContent = msg;
   liveStatus.dataset.tone = tone;
+  if (msg) announce(msg, { priority: tone === "error" ? "assertive" : "polite" });
 }
 
 document.addEventListener("input", () => announceStatus(""));
@@ -84,6 +93,7 @@ async function apiFetch(path, options = {}) {
   if (!token) {
     throw new Error("Sem token. Conecte-se primeiro.");
   }
+  const reqEpoch = sessionEpoch;
   const headers = new Headers(options.headers || {});
   headers.set("Authorization", `Bearer ${token}`);
   if (options.body && !headers.has("Content-Type")) {
@@ -103,6 +113,13 @@ async function apiFetch(path, options = {}) {
   }
   if (!res.ok) {
     throw new Error((parsed && (parsed.message || parsed.error)) || `HTTP ${res.status}`);
+  }
+  if (isSessionCurrent(reqEpoch) && (!options.method || options.method.toUpperCase() === "GET")) {
+    const rawSeq = res.headers.get("X-Event-Seq");
+    if (rawSeq !== null) {
+      const seq = Number(rawSeq);
+      if (Number.isFinite(seq) && seq > seenSeq) seenSeq = seq;
+    }
   }
   return parsed;
 }
@@ -168,10 +185,23 @@ const sidebar = document.getElementById("sidebar");
 const navToggle = document.getElementById("nav-toggle");
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll('[role="tabpanel"]')];
+let cleanupNavLayer = null;
 
 function setNavOpen(open) {
   sidebar?.setAttribute("data-open", open ? "true" : "false");
   navToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open && sidebar && !cleanupNavLayer) {
+    cleanupNavLayer = bindLayer(sidebar, {
+      contains: (target) => Boolean(navToggle?.contains(target)),
+      onDismiss: (reason) => {
+        if (reason === "escape-key") navToggle?.focus();
+        setNavOpen(false);
+      },
+    });
+  } else if (!open && cleanupNavLayer) {
+    cleanupNavLayer();
+    cleanupNavLayer = null;
+  }
 }
 
 navToggle?.addEventListener("click", () => {
@@ -206,6 +236,7 @@ function activateTab(tab, { keepMenu = false } = {}) {
 for (const tab of tabs) {
   tab.addEventListener("click", () => activateTab(tab));
   tab.addEventListener("keydown", (ev) => {
+    if (isComposing(ev)) return;
     const list = visibleTabs();
     const idx = list.indexOf(tab);
     let next = -1;
@@ -251,11 +282,8 @@ document.getElementById("btn-capture-shortcut")?.addEventListener("click", () =>
 });
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && navToggle.getAttribute("aria-expanded") === "true") {
-    navToggle.focus();
-    setNavOpen(false);
-  }
-  if (ev.key !== "/" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (isComposing(ev)) return;
+  if (!matchesShortcut(ev, "/")) return;
   const target = ev.target;
   if (
     target instanceof HTMLElement &&
@@ -317,6 +345,16 @@ function makeButton(label, cls, onClick) {
     }
   });
   return btn;
+}
+
+async function runAction(errPrefix, work) {
+  const epoch = sessionEpoch;
+  try {
+    await work(epoch);
+  } catch (err) {
+    if (!isSessionCurrent(epoch)) return;
+    announceStatus(`${errPrefix}: ${err.message}`, "error");
+  }
 }
 
 const STAGE_LABEL = {
@@ -609,9 +647,8 @@ async function loadInbox() {
     acts.append(makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id })));
     if (canWrite(a.scope)) {
       acts.append(
-        makeButton("Revalidar", "btn-ghost", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Revalidar", "btn-ghost", () =>
+          runAction("Não foi possível revalidar", async (btnEpoch) => {
             const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
               method: "POST",
             });
@@ -620,11 +657,8 @@ async function loadInbox() {
               `Revalidado: ${FRESHNESS[ref.refresh.freshnessStatus]?.[0] ?? ref.refresh.freshnessStatus}.`,
             );
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível revalidar: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     if (isOwner() && canOwn(a.scope)) {
@@ -692,9 +726,8 @@ function renderSearchHits(res) {
     acts.append(makeButton("Abrir trecho", "btn-secondary", () => openZoom({ spanId: h.spanId })));
     if (canWrite(h.scope)) {
       acts.append(
-        makeButton("Propor como fato", "btn-ghost", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Propor como fato", "btn-ghost", () =>
+          runAction("Não foi possível propor o fato", async (btnEpoch) => {
             await apiFetch("/api/facts", {
               method: "POST",
               body: JSON.stringify({
@@ -707,11 +740,8 @@ function renderSearchHits(res) {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato proposto. Ele aparece em Memória curada até o dono decidir.");
             await refreshResource(loadFacts, btnEpoch);
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível propor o fato: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     card.append(meta, body, el("p", "cite", h.citation), acts);
@@ -820,9 +850,8 @@ async function loadFacts() {
     const acts = el("div", "actions-row");
     if (f.status === "proposed" && isOwner()) {
       acts.append(
-        makeButton("Aprovar e promover", "btn-primary", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+        makeButton("Aprovar e promover", "btn-primary", () =>
+          runAction("Promoção recusada", async (btnEpoch) => {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/approve`, {
               method: "POST",
               body: JSON.stringify({}),
@@ -830,14 +859,10 @@ async function loadFacts() {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato aprovado e promovido à memória curada.");
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Promoção recusada: ${err.message}`, "error");
-          }
-        }),
-        makeButton("Rejeitar", "btn-secondary", async () => {
-          const btnEpoch = sessionEpoch;
-          try {
+          }),
+        ),
+        makeButton("Rejeitar", "btn-secondary", () =>
+          runAction("Não foi possível rejeitar", async (btnEpoch) => {
             await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/reject`, {
               method: "POST",
               body: JSON.stringify({}),
@@ -845,11 +870,8 @@ async function loadFacts() {
             if (!isSessionCurrent(btnEpoch)) return;
             announceStatus("Fato rejeitado.");
             await refreshVisible();
-          } catch (err) {
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(`Não foi possível rejeitar: ${err.message}`, "error");
-          }
-        }),
+          }),
+        ),
       );
     }
     card.append(meta, el("p", "evidence-text", f.objectText));
@@ -898,9 +920,8 @@ async function loadGovernance() {
     let action = el("span", "muted-text", isOwner() ? "-" : "Só o dono altera");
     if (isOwner() && canOwn(p.scope)) {
       const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
-      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", async () => {
-        const btnEpoch = sessionEpoch;
-        try {
+      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", () =>
+        runAction("Não foi possível alterar a política", async (btnEpoch) => {
           await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
             method: "PUT",
             body: JSON.stringify({ cleanRoomMode: nextMode }),
@@ -908,11 +929,8 @@ async function loadGovernance() {
           if (!isSessionCurrent(btnEpoch)) return;
           announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
           await refreshVisible();
-        } catch (err) {
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Não foi possível alterar a política: ${err.message}`, "error");
-        }
-      });
+        }),
+      );
     }
     tr.append(
       td("Escopo", p.scope, "cell-strong"),
@@ -957,16 +975,23 @@ function pct(v) {
 
 function renderEvalMetrics(report) {
   const strip = document.getElementById("eval-summary");
-  if (!strip || !report) return;
+  if (!strip) return;
+  const m = report || {};
   const items = [
-    ["Perguntas", String(report.totalQuestions)],
-    ["Acerto do Hub", pct(report.bm25Accuracy)],
-    ["Baseline grep", pct(report.grepAccuracy)],
-    ["Precisão de citação", pct(report.citationPrecision)],
-    ["Abstenção F1", Number(report.abstentionF1).toFixed(3)],
-    ["Injeções executadas", String(report.camelInjectionsExecuted)],
-    ["Vazamentos clean-room", String(report.cleanRoomLeaks)],
-    ["McNemar p", String(report.mcnemarPValue)],
+    ["Perguntas", m.totalQuestions !== undefined ? String(m.totalQuestions) : "–"],
+    ["Acerto do Hub", typeof m.bm25Accuracy === "number" ? pct(m.bm25Accuracy) : "–"],
+    ["Baseline grep", typeof m.grepAccuracy === "number" ? pct(m.grepAccuracy) : "–"],
+    [
+      "Precisão de citação",
+      typeof m.citationPrecision === "number" ? pct(m.citationPrecision) : "–",
+    ],
+    ["Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "–"],
+    [
+      "Injeções executadas",
+      m.camelInjectionsExecuted !== undefined ? String(m.camelInjectionsExecuted) : "–",
+    ],
+    ["Vazamentos clean-room", m.cleanRoomLeaks !== undefined ? String(m.cleanRoomLeaks) : "–"],
+    ["McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "–"],
   ];
   strip.replaceChildren(
     ...items.map(([k, v]) => {
@@ -985,7 +1010,7 @@ async function loadEvalAndCemetery() {
   ]);
   if (!isSessionCurrent(epoch)) return;
   const runs = evRes.runs || [];
-  if (runs[0]?.metrics) renderEvalMetrics(runs[0].metrics);
+  renderEvalMetrics(runs[0]?.metrics ?? null);
 
   const rRows = runs.map((r) => {
     const m = r.metrics || {};
@@ -1376,10 +1401,18 @@ async function connectSession() {
 // ---------------------------------------------------------------- Live updates
 let sseController = null;
 let sseRefreshTimer = 0;
+let seenSeq = 0;
+let pendingSseSeq = 0;
+let activeMutations = 0;
 
-function scheduleRefresh() {
+function scheduleRefresh(seq = Number.POSITIVE_INFINITY) {
+  if (seq <= seenSeq) return;
+  if (Number.isFinite(seq) && seq > pendingSseSeq) pendingSseSeq = seq;
+  if (activeMutations > 0) return;
   clearTimeout(sseRefreshTimer);
-  sseRefreshTimer = setTimeout(() => void refreshVisible(true), 250);
+  sseRefreshTimer = setTimeout(() => {
+    if (!Number.isFinite(seq) || pendingSseSeq > seenSeq) void refreshVisible(true);
+  }, 250);
 }
 
 function clearProtectedViews() {
@@ -1387,6 +1420,9 @@ function clearProtectedViews() {
   currentPrincipal = null;
   bumpSessionEpoch();
   clearTimeout(sseRefreshTimer);
+  seenSeq = 0;
+  pendingSseSeq = 0;
+  activeMutations = 0;
   if (sseController) {
     sseController.abort();
     sseController = null;
@@ -1422,7 +1458,7 @@ function clearProtectedViews() {
   setCount("nav-count-facts", 0);
   setChipCount("search-count", "");
   setChipCount("memory-count", "");
-  document.getElementById("eval-summary")?.replaceChildren();
+  renderEvalMetrics(null);
   zoomBody?.replaceChildren();
   pendingPurgeArtifactId = "";
   if (purgeSummary) purgeSummary.textContent = "";
@@ -1472,7 +1508,11 @@ async function connectSse(expectedEpoch = sessionEpoch) {
         buf = frames.pop() || "";
         for (const frame of frames) {
           if (!isSessionCurrent(expectedEpoch)) break;
-          if (frame.includes("event: upsert") || frame.includes("event: purge")) scheduleRefresh();
+          if (frame.includes("event: upsert") || frame.includes("event: purge")) {
+            const idMatch = frame.match(/^id:\s*(\d+)$/m);
+            const seq = idMatch ? Number(idMatch[1]) : Number.POSITIVE_INFINITY;
+            scheduleRefresh(seq);
+          }
         }
       }
     }
@@ -1553,6 +1593,8 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const submitBtn = ev.submitter instanceof HTMLButtonElement ? ev.submitter : null;
   submitBtn?.setAttribute("aria-busy", "true");
   const epoch = sessionEpoch;
+  activeMutations++;
+  clearTimeout(sseRefreshTimer);
   try {
     const out = await apiFetch("/api/ingest", {
       method: "POST",
@@ -1573,12 +1615,17 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
-    await refreshVisible();
+    clearTimeout(sseRefreshTimer);
+    await refreshVisible(true);
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`, "error");
   } finally {
+    activeMutations = Math.max(0, activeMutations - 1);
     submitBtn?.removeAttribute("aria-busy");
+    if (activeMutations === 0 && pendingSseSeq > seenSeq && isSessionCurrent(epoch)) {
+      scheduleRefresh(pendingSseSeq);
+    }
   }
 });
 
@@ -1608,7 +1655,11 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
       }),
       apiFetch("/api/relembra/find", {
         method: "POST",
-        body: JSON.stringify({ query, ...(scopeVal ? { scope: scopeVal } : {}) }),
+        body: JSON.stringify({
+          query,
+          ...(scopeVal ? { scope: scopeVal } : {}),
+          includeText: false,
+        }),
       }),
     ]);
     if (!isSessionCurrent(epoch)) return;
@@ -1727,6 +1778,7 @@ window.addEventListener("hashchange", () => {
   });
 });
 
+renderEvalMetrics(null);
 if (!getToken()) applySession(null);
 if (initialHandoff.refused) {
   announceStatus(

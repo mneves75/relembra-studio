@@ -1055,6 +1055,10 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         (runDb as { walCheckpointTruncate: typeof origTruncate }).walCheckpointTruncate =
           origTruncate;
         expect(failReceipt.stateReached).toBe("partial");
+        const scrubPartial = runDb.db
+          .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
+          .get() as { redacted: number; scrubbed: number };
+        expect(scrubPartial.scrubbed).toBeLessThan(scrubPartial.redacted);
         const failLedger = runDb.db
           .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
           .get(failReceipt.ledgerId) as { status: string };
@@ -1062,6 +1066,10 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         const cleanedFail = await hRun.resumePartialPurges(owner);
         expect(cleanedFail.remainingPartial).toBe(0);
         expect(cleanedFail.walCheck).toEqual([0, 0, 0]);
+        const scrubResumed = runDb.db
+          .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
+          .get() as { redacted: number; scrubbed: number };
+        expect(scrubResumed.scrubbed).toBe(scrubResumed.redacted);
       } finally {
         await runDb.close();
       }

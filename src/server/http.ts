@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import {
   MCP_PROTOCOL_VERSION,
   MCP_SUPPORTED_VERSIONS,
@@ -16,6 +17,7 @@ import {
   IngestRateLimitError,
 } from "../connectors/runner.js";
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
+import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
@@ -28,7 +30,7 @@ import {
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
-import { createAssetSender } from "./assets.js";
+import { createAssetSender, encodingFor } from "./assets.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -100,20 +102,35 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
+function segmentBetween(pathname: string, prefix: string, suffix = ""): string {
+  return decodeURIComponent(pathname.slice(prefix.length, pathname.length - suffix.length));
+}
+
+function trimmedString(body: Record<string, unknown>, key: string): string | undefined {
+  const val = body[key];
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed || undefined;
+}
+
+function requireOwner(principal: StudioPrincipal): void {
+  if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+    throw new ScopeDeniedError("own");
+  }
+}
+
 function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
   if (principal.readable.length === 0) {
     return { liveMemories: 0, scopesCount: 0, scopes: [] };
   }
-  const placeholders = principal.readable.map(() => "?").join(", ");
-  const scopeRows = hub.db
-    .prepare(
-      `SELECT scope, COUNT(*) AS count
-             FROM memories
-             WHERE status = 'live' AND scope IN (${placeholders})
-             GROUP BY scope
-             ORDER BY count DESC, scope ASC`,
-    )
-    .all(...principal.readable) as { scope: string; count: number }[];
+  const scopeRows = cachedStmt(
+    hub.db,
+    `SELECT scope, COUNT(*) AS count
+     FROM memories
+     WHERE status = 'live' AND scope IN (SELECT value FROM json_each(?))
+     GROUP BY scope
+     ORDER BY count DESC, scope ASC`,
+  ).all(JSON.stringify(principal.readable)) as { scope: string; count: number }[];
   const liveMemories = scopeRows.reduce((acc, row) => acc + Number(row.count), 0);
   return {
     liveMemories,
@@ -123,13 +140,13 @@ function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
 }
 
 function overview(hub: StudioHub, principal: StudioPrincipal) {
-  const artifacts = hub.listArtifacts(principal);
-  const jobs = hub.listJobs(principal);
+  const artifacts = hub.listArtifactSummaries(principal);
+  const jobs = hub.listJobSummaries(principal);
   const active = jobs.filter(
     (j) => j.state === "queued" || j.state === "working" || j.state === "input_required",
   );
   const failed = jobs.filter((j) => j.state === "failed");
-  const proposed = hub.listProposedFacts(principal).filter((f) => f.status === "proposed");
+  const proposed = hub.listFactSummaries(principal);
   const fact =
     principal.actorKind === "human" && principal.trustCeiling === "owner" ? proposed[0] : undefined;
   const job = fact ? undefined : (failed[0] ?? active[0]);
@@ -167,14 +184,47 @@ function sendJson(
   status: number,
   body: unknown,
   extraHeaders?: Readonly<Record<string, string>>,
+  acceptEncoding?: string,
 ): void {
   applySecurityHeaders(res);
+  const coding = acceptEncoding !== undefined ? encodingFor(acceptEncoding) : "identity";
+  if (coding === null) {
+    res.writeHead(406, {
+      "Cache-Control": "no-store",
+      Vary: "Accept-Encoding",
+      ...extraHeaders,
+    });
+    res.end();
+    return;
+  }
+  const raw = Buffer.from(JSON.stringify(body), "utf8");
+  const identityAllowed =
+    acceptEncoding === undefined ||
+    encodingFor(`${acceptEncoding}, br;q=0, gzip;q=0`) === "identity";
+  let wire: Buffer = raw;
+  let contentEncoding: "br" | "gzip" | undefined;
+  if (coding === "br" && (raw.length >= 256 || !identityAllowed)) {
+    const br = brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } });
+    if (br.length < raw.length || !identityAllowed) {
+      wire = br;
+      contentEncoding = "br";
+    }
+  } else if (coding === "gzip" && (raw.length >= 256 || !identityAllowed)) {
+    const gz = gzipSync(raw);
+    if (gz.length < raw.length || !identityAllowed) {
+      wire = gz;
+      contentEncoding = "gzip";
+    }
+  }
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    Vary: "Accept-Encoding",
+    ...(contentEncoding ? { "Content-Encoding": contentEncoding } : {}),
+    "Content-Length": String(wire.length),
     ...extraHeaders,
   });
-  res.end(JSON.stringify(body));
+  res.end(wire);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -351,6 +401,15 @@ export async function startStudioHttpServer(
   const uiDir = resolveUiDir();
   const sendAsset = uiDir && createAssetSender(uiDir);
   const server = createServer(async (req, res) => {
+    const replyJson = (
+      status: number,
+      body: unknown,
+      extraHeaders?: Readonly<Record<string, string>>,
+    ) => sendJson(res, status, body, extraHeaders, req.headers["accept-encoding"]);
+    const replySnapshotJson = (load: () => unknown) => {
+      const snapshotSeq = sse.currentSeq();
+      replyJson(200, load(), { "X-Event-Seq": String(snapshotSeq) });
+    };
     try {
       const rawHost = req.headers["host"];
       const viaPublic =
@@ -370,7 +429,7 @@ export async function startStudioHttpServer(
           outcome: "denied",
           detail: hostCheck.reason,
         });
-        sendJson(res, 403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
+        replyJson(403, { error: "forbidden_host_or_origin", reason: hostCheck.reason });
         return;
       }
       // A proxy that rewrites Host to the upstream address would make remote traffic look local
@@ -386,7 +445,7 @@ export async function startStudioHttpServer(
           outcome: "denied",
           detail: "forwarded_request_on_loopback_host",
         });
-        sendJson(res, 403, {
+        replyJson(403, {
           error: "forwarded_request_on_loopback_host",
           message: "The reverse proxy must forward the public Host header unchanged.",
         });
@@ -401,7 +460,7 @@ export async function startStudioHttpServer(
       if (method === "GET" && (pathname === "/" || pathname in STATIC_MIME)) {
         if (viaPublic && !servePublicUi) {
           // Without the opt-in the public origin serves the API and MCP only.
-          sendJson(res, 404, { error: "not_found" });
+          replyJson(404, { error: "not_found" });
           return;
         }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
@@ -414,13 +473,13 @@ export async function startStudioHttpServer(
           return;
         }
         if (!sendAsset(req, res, assetPath, STATIC_MIME[assetPath] ?? "application/octet-stream")) {
-          sendJson(res, 404, { error: "not_found" });
+          replyJson(404, { error: "not_found" });
         }
         return;
       }
 
       if (method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, {
+        replyJson(200, {
           ok: true,
           service: "relembra-studio",
           version: STUDIO_VERSION,
@@ -432,7 +491,7 @@ export async function startStudioHttpServer(
       if (method === "GET" && pathname === "/auth/launch") {
         if (viaPublic) {
           // Launch codes carry the owner token; they are never redeemable through the proxy.
-          sendJson(res, 404, { error: "not_found" });
+          replyJson(404, { error: "not_found" });
           return;
         }
         const now = Date.now();
@@ -455,7 +514,7 @@ export async function startStudioHttpServer(
             outcome: "denied",
             detail: matchedKey ? "expired" : "invalid_or_replayed",
           });
-          sendJson(res, 404, { error: "launch_code_invalid_or_expired" });
+          replyJson(404, { error: "launch_code_invalid_or_expired" });
           return;
         }
         recordSecEventSafe({
@@ -484,7 +543,7 @@ export async function startStudioHttpServer(
           outcome: "denied",
           detail: `${method} ${pathname}`,
         });
-        sendJson(res, 403, {
+        replyJson(403, {
           error: "local_credential_on_public_origin",
           message: "Owner and agent tokens are accepted on loopback only.",
         });
@@ -516,7 +575,7 @@ export async function startStudioHttpServer(
             typeof protoVal !== "string" ||
             !(MCP_SUPPORTED_VERSIONS as readonly string[]).includes(protoVal)
           ) {
-            sendJson(res, 400, {
+            replyJson(400, {
               error: "invalid_mcp_protocol_version",
               supported: MCP_SUPPORTED_VERSIONS,
             });
@@ -531,7 +590,7 @@ export async function startStudioHttpServer(
           res.end();
           return;
         }
-        sendJson(res, 200, rpcResp, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
+        replyJson(200, rpcResp, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
         return;
       }
 
@@ -553,7 +612,7 @@ export async function startStudioHttpServer(
         const ticketId = decodeURIComponent(pathname.slice("/tickets/".length));
         const att = options.hub.consumeAttachmentTicket(principal, ticketId);
         if (!att) {
-          sendJson(res, 404, { error: "ticket_missing_or_consumed" });
+          replyJson(404, { error: "ticket_missing_or_consumed" });
           return;
         }
         applySecurityHeaders(res);
@@ -572,7 +631,7 @@ export async function startStudioHttpServer(
         const member = principal.id.startsWith(ORG_MEMBER_PRINCIPAL_PREFIX)
           ? org?.getMember(principal.id.slice(ORG_MEMBER_PRINCIPAL_PREFIX.length))
           : undefined;
-        sendJson(res, 200, {
+        replyJson(200, {
           id: principal.id,
           displayName: member?.displayName ?? null,
           actorKind: principal.actorKind,
@@ -586,13 +645,13 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/overview") {
-        sendJson(res, 200, overview(options.hub, principal));
+        replySnapshotJson(() => overview(options.hub, principal));
         return;
       }
 
       if (method === "GET" && pathname === "/api/inbox") {
-        sendJson(res, 200, {
-          jobs: options.hub.listJobs(principal).map((job) => ({
+        replySnapshotJson(() => ({
+          jobs: options.hub.listJobSummaries(principal).map((job) => ({
             taskId: job.taskId,
             scope: job.scope,
             modality: job.modality,
@@ -601,7 +660,7 @@ export async function startStudioHttpServer(
             errorCode: job.errorCode,
             stage: job.stage,
           })),
-          artifacts: options.hub.listArtifacts(principal).map((item) => ({
+          artifacts: options.hub.listArtifactSummaries(principal).map((item) => ({
             id: item.id,
             scope: item.scope,
             title: item.title,
@@ -610,18 +669,19 @@ export async function startStudioHttpServer(
             license: item.licenseSpdx || item.cleanRoomTier,
             freshnessStatus: item.freshnessStatus,
           })),
-        });
+        }));
         return;
       }
 
       if (method === "GET" && pathname === "/api/artifacts") {
         const scope = urlObj.searchParams.get("scope");
         const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
-        const artifacts = options.hub.listArtifacts(principal, {
-          scopes: scope ? [scope] : undefined,
-          limit: Number.isFinite(limit) ? limit : 100,
-        });
-        sendJson(res, 200, { artifacts });
+        replySnapshotJson(() => ({
+          artifacts: options.hub.listArtifacts(principal, {
+            scopes: scope ? [scope] : undefined,
+            limit: Number.isFinite(limit) ? limit : 100,
+          }),
+        }));
         return;
       }
 
@@ -635,51 +695,38 @@ export async function startStudioHttpServer(
           scope: reqScope,
           opId,
           modality: typeof body["modality"] === "string" ? (body["modality"] as never) : undefined,
-          url:
-            typeof body["url"] === "string" && body["url"].trim() ? body["url"].trim() : undefined,
-          filePath:
-            typeof body["filePath"] === "string" && body["filePath"].trim()
-              ? body["filePath"].trim()
-              : undefined,
-          rawBytesBase64:
-            typeof body["rawBytesBase64"] === "string" && body["rawBytesBase64"].trim()
-              ? body["rawBytesBase64"].trim()
-              : undefined,
-          title:
-            typeof body["title"] === "string" && body["title"].trim()
-              ? body["title"].trim()
-              : undefined,
+          url: trimmedString(body, "url"),
+          filePath: trimmedString(body, "filePath"),
+          rawBytesBase64: trimmedString(body, "rawBytesBase64"),
+          title: trimmedString(body, "title"),
           text: typeof body["text"] === "string" ? body["text"] : undefined,
           whySaved: String(body["whySaved"] ?? ""),
           taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
           tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
         });
-        sendJson(res, out.job.state === "input_required" ? 202 : 201, out);
+        replyJson(out.job.state === "input_required" ? 202 : 201, out);
         return;
       }
 
       if (method === "GET" && pathname === "/api/jobs") {
-        sendJson(res, 200, { jobs: options.hub.listJobs(principal, 100) });
+        replySnapshotJson(() => ({ jobs: options.hub.listJobs(principal, 100) }));
         return;
       }
 
       if (method === "GET" && pathname.startsWith("/api/jobs/")) {
-        const taskId = decodeURIComponent(pathname.slice("/api/jobs/".length));
+        const taskId = segmentBetween(pathname, "/api/jobs/");
         const job = runner.getJob(principal, taskId);
         if (!job) {
-          sendJson(res, 404, { error: "job_not_found" });
+          replyJson(404, { error: "job_not_found" });
           return;
         }
-        sendJson(res, 200, { job });
+        replyJson(200, { job });
         return;
       }
 
       if (method === "POST" && pathname.startsWith("/api/jobs/") && pathname.endsWith("/cancel")) {
-        const taskId = decodeURIComponent(
-          pathname.slice("/api/jobs/".length, pathname.length - "/cancel".length),
-        );
-        const job = runner.cancelJob(principal, taskId);
-        sendJson(res, 200, { job });
+        const job = runner.cancelJob(principal, segmentBetween(pathname, "/api/jobs/", "/cancel"));
+        replyJson(200, { job });
         return;
       }
 
@@ -688,11 +735,11 @@ export async function startStudioHttpServer(
         pathname.startsWith("/api/artifacts/") &&
         pathname.endsWith("/refresh")
       ) {
-        const artifactId = decodeURIComponent(
-          pathname.slice("/api/artifacts/".length, pathname.length - "/refresh".length),
+        const refreshed = await runner.refreshArtifact(
+          principal,
+          segmentBetween(pathname, "/api/artifacts/", "/refresh"),
         );
-        const refreshed = await runner.refreshArtifact(principal, artifactId);
-        sendJson(res, 200, { refresh: refreshed });
+        replyJson(200, { refresh: refreshed });
         return;
       }
 
@@ -710,7 +757,7 @@ export async function startStudioHttpServer(
             typeof body["mode"] === "string" && body["mode"] ? (body["mode"] as never) : "lexical",
           limit: typeof body["limit"] === "number" ? body["limit"] : 15,
         });
-        sendJson(res, 200, searchRes);
+        replyJson(200, searchRes);
         return;
       }
 
@@ -726,7 +773,7 @@ export async function startStudioHttpServer(
           searchRes.hits,
           typeof body["budgetBytes"] === "number" ? body["budgetBytes"] : 9_500,
         );
-        sendJson(res, 200, { ...rendered, abstained: searchRes.abstained });
+        replyJson(200, { ...rendered, abstained: searchRes.abstained });
         return;
       }
 
@@ -741,12 +788,12 @@ export async function startStudioHttpServer(
           spanId,
           requestTicket,
         });
-        sendJson(res, 200, zoom);
+        replyJson(200, zoom);
         return;
       }
 
       if (method === "GET" && pathname === "/api/dossiers") {
-        sendJson(res, 200, { dossiers: options.hub.listDossiers(principal) });
+        replySnapshotJson(() => ({ dossiers: options.hub.listDossiers(principal) }));
         return;
       }
 
@@ -766,12 +813,12 @@ export async function startStudioHttpServer(
           entityKind: "dossier",
           data: compiled,
         });
-        sendJson(res, 201, { dossier: compiled });
+        replyJson(201, { dossier: compiled });
         return;
       }
 
       if (method === "GET" && pathname === "/api/matrices") {
-        sendJson(res, 200, { matrices: options.hub.listComparisonMatrices(principal) });
+        replySnapshotJson(() => ({ matrices: options.hub.listComparisonMatrices(principal) }));
         return;
       }
 
@@ -785,12 +832,12 @@ export async function startStudioHttpServer(
           cells: Array.isArray(body["cells"]) ? (body["cells"] as never) : [],
         });
         sse.publish({ event: "upsert", scope: saved.scope, entityKind: "matrix", data: saved });
-        sendJson(res, 201, { matrix: saved });
+        replyJson(201, { matrix: saved });
         return;
       }
 
       if (method === "GET" && pathname === "/api/facts") {
-        sendJson(res, 200, { facts: options.hub.listProposedFacts(principal) });
+        replySnapshotJson(() => ({ facts: options.hub.listProposedFacts(principal) }));
         return;
       }
 
@@ -804,7 +851,7 @@ export async function startStudioHttpServer(
           subjectName: typeof body["subjectName"] === "string" ? body["subjectName"] : undefined,
         });
         sse.publish({ event: "upsert", scope: fact.scope, entityKind: "fact", data: fact });
-        sendJson(res, 201, { fact });
+        replyJson(201, { fact });
         return;
       }
 
@@ -813,9 +860,7 @@ export async function startStudioHttpServer(
         pathname.startsWith("/api/facts/") &&
         pathname.endsWith("/approve")
       ) {
-        const factId = decodeURIComponent(
-          pathname.slice("/api/facts/".length, pathname.length - "/approve".length),
-        );
+        const factId = segmentBetween(pathname, "/api/facts/", "/approve");
         const body = await readJsonBody(req);
         const promoted = await options.hub.approveFactToRelembra(principal, {
           factId,
@@ -827,26 +872,24 @@ export async function startStudioHttpServer(
           entityKind: "fact_promoted",
           data: promoted,
         });
-        sendJson(res, 200, { promoted });
+        replyJson(200, { promoted });
         return;
       }
 
       if (method === "POST" && pathname.startsWith("/api/facts/") && pathname.endsWith("/reject")) {
-        const factId = decodeURIComponent(
-          pathname.slice("/api/facts/".length, pathname.length - "/reject".length),
-        );
+        const factId = segmentBetween(pathname, "/api/facts/", "/reject");
         options.hub.rejectFactCandidate(principal, factId);
-        sendJson(res, 200, { rejected: factId });
+        replyJson(200, { rejected: factId });
         return;
       }
 
       if (method === "GET" && pathname === "/api/policies") {
-        sendJson(res, 200, { policies: options.hub.listScopePolicies(principal) });
+        replySnapshotJson(() => ({ policies: options.hub.listScopePolicies(principal) }));
         return;
       }
 
       if (method === "PUT" && pathname.startsWith("/api/policies/")) {
-        const targetScope = decodeURIComponent(pathname.slice("/api/policies/".length));
+        const targetScope = segmentBetween(pathname, "/api/policies/");
         const body = await readJsonBody(req);
         const updated = options.hub.setScopePolicy(principal, {
           scope: targetScope,
@@ -866,22 +909,22 @@ export async function startStudioHttpServer(
               : undefined,
         });
         sse.publish({ event: "upsert", scope: targetScope, entityKind: "policy", data: updated });
-        sendJson(res, 200, { policy: updated });
+        replyJson(200, { policy: updated });
         return;
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        sendJson(res, 200, {
+        replySnapshotJson(() => ({
           audit: options.hub.listAuditReads(principal, 100),
           securityEvents: options.hub.listSecurityEvents(principal, 100),
-        });
+        }));
         return;
       }
 
       if (method === "POST" && pathname === "/api/purge/plan") {
         const body = await readJsonBody(req);
         const plan = options.hub.planPurge(principal, String(body["artifactId"] ?? ""));
-        sendJson(res, 200, { plan });
+        replyJson(200, { plan });
         return;
       }
 
@@ -898,79 +941,72 @@ export async function startStudioHttpServer(
           entityKind: "artifact",
           data: { artifactId: receipt.artifactId },
         });
-        sendJson(res, 200, { receipt });
+        replyJson(200, { receipt });
         return;
       }
 
       if (method === "POST" && pathname === "/api/purge/resume") {
         const result = await options.hub.resumePartialPurges(principal);
-        sendJson(res, 200, { resume: result });
+        replyJson(200, { resume: result });
         return;
       }
 
       if (method === "GET" && pathname === "/api/cemetery") {
-        sendJson(res, 200, {
+        replySnapshotJson(() => ({
           stats: options.hub.getCemeteryStats(principal),
           purgeTrail: options.hub.getDerivedPurgeTrail(principal),
-        });
+        }));
         return;
       }
 
       if (method === "GET" && pathname === "/api/eval/runs") {
-        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-          throw new ScopeDeniedError("own");
-        }
+        requireOwner(principal);
         const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
-        sendJson(res, 200, { runs: lister(options.hub) });
+        replySnapshotJson(() => ({ runs: lister(options.hub) }));
         return;
       }
 
       if (method === "POST" && pathname === "/api/eval/run") {
-        if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-          throw new ScopeDeniedError("own");
-        }
+        requireOwner(principal);
         const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
         const report = await runnerFn(options.hub, principal);
-        sendJson(res, 200, { report });
+        replyJson(200, { report });
         return;
       }
 
       if (method === "GET" && pathname === "/api/relembra/stats") {
-        sendJson(res, 200, memoryStats(options.hub, principal));
+        replyJson(200, memoryStats(options.hub, principal));
         return;
       }
 
       if (method === "GET" && pathname === "/api/relembra/wake") {
         const scope = urlObj.searchParams.get("scope") ?? undefined;
         const rendered = await options.hub.relembra.wake(principal, scope ? { scope } : {});
-        sendJson(res, 200, rendered);
+        replyJson(200, rendered);
         return;
       }
 
       if (method === "POST" && pathname === "/api/relembra/find") {
         const body = await readJsonBody(req);
         const query = String(body["query"] ?? "");
-        const scope =
-          typeof body["scope"] === "string" && body["scope"].trim() !== ""
-            ? body["scope"].trim()
-            : undefined;
+        const scope = trimmedString(body, "scope");
         const limit =
           typeof body["limit"] === "number" && Number.isFinite(body["limit"])
             ? Math.max(1, Math.min(100, Math.trunc(body["limit"])))
             : 15;
-        const [ranked, rendered] = await Promise.all([
-          options.hub.relembra.find(principal, {
-            query,
-            ...(scope !== undefined ? { scope } : {}),
-            limit,
-          }),
-          options.hub.relembra.findRendering(principal, {
-            query,
-            ...(scope !== undefined ? { scope } : {}),
-            limit,
-          }),
-        ]);
-        sendJson(res, 200, {
+        const includeText = body["includeText"] !== false;
+        const queryInput = {
+          query,
+          ...(scope !== undefined ? { scope } : {}),
+          limit,
+        };
+        const [ranked, rendered] = includeText
+          ? await Promise.all([
+              options.hub.relembra.find(principal, queryInput),
+              options.hub.relembra.findRendering(principal, queryInput),
+            ])
+          : [await options.hub.relembra.find(principal, queryInput), undefined];
+        replyJson(200, {
           ...rendered,
           results: ranked.map((r) => ({
             id: r.memory.id,
@@ -985,7 +1021,7 @@ export async function startStudioHttpServer(
         return;
       }
 
-      sendJson(res, 404, { error: "not_found" });
+      replyJson(404, { error: "not_found" });
     } catch (err) {
       const status =
         err instanceof ScopeDeniedError ||
@@ -1005,7 +1041,7 @@ export async function startStudioHttpServer(
                     : 500;
       const rawMessage = err instanceof Error ? err.message : String(err);
       const safeMessage = sanitizeDiagnosticMessage(rawMessage);
-      sendJson(res, status, {
+      replyJson(status, {
         error: err instanceof Error ? err.name : "server_error",
         message: safeMessage,
       });

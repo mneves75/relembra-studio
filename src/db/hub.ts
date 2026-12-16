@@ -56,6 +56,7 @@ import type {
 import { type BuiltSpan, chunkStructuredMarkdown, formatMmSs, sha256Hex } from "./chunker.js";
 import {
   buildSafeFtsQuery,
+  cachedStmt,
   escapeXmlEvidence,
   type StudioDatabase,
   tokenizeSearchQuery,
@@ -251,6 +252,15 @@ function scopedSelection(scopes: string[], key?: string) {
       };
 }
 
+function parseProofJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class StudioHub {
   readonly db: StudioDatabase["db"];
   readonly relembra: Relembra<StudioPrincipal>;
@@ -326,15 +336,16 @@ export class StudioHub {
   private resolveScopePolicyRow(scope: string): ScopePolicy {
     return this.mapScopePolicy(
       scope,
-      this.db.prepare("SELECT * FROM scope_policy WHERE scope = ?").get(scope),
+      cachedStmt(this.db, "SELECT * FROM scope_policy WHERE scope = ?").get(scope),
     );
   }
 
   private readScopePolicies(scopes: string[]): ScopePolicy[] {
     if (scopes.length <= 1) return scopes.map((s) => this.resolveScopePolicyRow(s));
-    const rows = this.db
-      .prepare("SELECT * FROM scope_policy WHERE scope IN (SELECT value FROM json_each(?))")
-      .all(JSON.stringify(scopes));
+    const rows = cachedStmt(
+      this.db,
+      "SELECT * FROM scope_policy WHERE scope IN (SELECT value FROM json_each(?))",
+    ).all(JSON.stringify(scopes));
     const policies = new Map(rows.map((row) => [row["scope"], row]));
     return scopes.map((scope) => this.mapScopePolicy(scope, policies.get(scope)));
   }
@@ -1148,6 +1159,30 @@ export class StudioHub {
     return artifact?.scope === job.scope ? artifact : undefined;
   }
 
+  listArtifactSummaries(principal: StudioPrincipal, limit = 100) {
+    const scopes = this.requireReadableScopes(principal);
+    if (scopes.length === 0) return [];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT id, scope, modality, canonical_key, title, license_spdx, clean_room_tier, freshness_status, first_ingested_at
+       FROM artifact
+       WHERE scope IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
+       ORDER BY first_ingested_at DESC
+       LIMIT ?`,
+    ).all(JSON.stringify(scopes), limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: r["id"] as string,
+      scope: r["scope"] as string,
+      modality: r["modality"] as Modality,
+      canonicalKey: r["canonical_key"] as string,
+      title: (r["title"] as string | null) ?? null,
+      licenseSpdx: (r["license_spdx"] as string | null) ?? null,
+      cleanRoomTier: r["clean_room_tier"] as CleanRoomTier,
+      freshnessStatus: r["freshness_status"] as FreshnessStatus,
+      firstIngestedAt: r["first_ingested_at"] as number,
+    }));
+  }
+
   listArtifacts(
     principal: StudioPrincipal,
     options?: {
@@ -1157,22 +1192,48 @@ export class StudioHub {
   ): Artifact[] {
     const scopes = this.requireReadableScopes(principal, options?.scopes);
     if (scopes.length === 0) return [];
-    const ph = scopes.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM artifact WHERE scope IN (${ph}) AND deleted_at IS NULL ORDER BY first_ingested_at DESC LIMIT ?`,
-      )
-      .all(...scopes, options?.limit ?? 100) as Record<string, unknown>[];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT * FROM artifact WHERE scope IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL ORDER BY first_ingested_at DESC LIMIT ?`,
+    ).all(JSON.stringify(scopes), options?.limit ?? 100) as Record<string, unknown>[];
     return rows.map((r) => this.mapArtifact(r));
+  }
+
+  listJobSummaries(principal: StudioPrincipal, limit = 100) {
+    const scopes = this.requireReadableScopes(principal);
+    if (scopes.length === 0) return [];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT task_id, scope, principal_id, submitted_url, modality, state, progress_pct, error_code, error_detail, stage
+       FROM ingest_job
+       WHERE scope IN (SELECT value FROM json_each(?))
+       ORDER BY updated_at DESC
+       LIMIT ?`,
+    ).all(JSON.stringify(scopes), limit) as Record<string, unknown>[];
+    return rows
+      .filter((r) =>
+        canPrincipalViewJob(principal, r["scope"] as string, r["principal_id"] as string),
+      )
+      .map((r) => ({
+        taskId: r["task_id"] as string,
+        scope: r["scope"] as string,
+        submittedUrl: (r["submitted_url"] as string | null) ?? null,
+        modality: r["modality"] as IngestJob["modality"],
+        state: r["state"] as IngestJob["state"],
+        progressPct: r["progress_pct"] as number,
+        errorCode: (r["error_code"] as string | null) ?? null,
+        errorDetail: (r["error_detail"] as string | null) ?? null,
+        stage: (r["stage"] as string | null) ?? null,
+      }));
   }
 
   listJobs(principal: StudioPrincipal, limit = 100): IngestJob[] {
     const scopes = this.requireReadableScopes(principal);
     if (scopes.length === 0) return [];
-    const ph = scopes.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(`SELECT * FROM ingest_job WHERE scope IN (${ph}) ORDER BY updated_at DESC LIMIT ?`)
-      .all(...scopes, limit) as Record<string, unknown>[];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT * FROM ingest_job WHERE scope IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC LIMIT ?`,
+    ).all(JSON.stringify(scopes), limit) as Record<string, unknown>[];
     return rows
       .filter((r) =>
         canPrincipalViewJob(principal, r["scope"] as string, r["principal_id"] as string),
@@ -1981,20 +2042,19 @@ export class StudioHub {
   private readDossiers(scopes: string[], key?: string): DossierRecord[] {
     if (!scopes.length) return [];
     const { where, params } = scopedSelection(scopes, key);
-    const dossiers = this.db
-      .prepare(
-        `SELECT id, scope, slug, title, topic_kind AS topicKind, status, stale_reason AS staleReason,
+    const dossiers = cachedStmt(
+      this.db,
+      `SELECT id, scope, slug, title, topic_kind AS topicKind, status, stale_reason AS staleReason,
               body_markdown AS bodyMarkdown, compiled_at AS compiledAt, updated_at AS updatedAt
        FROM dossier ${where}`,
-      )
-      .all(...params) as Omit<DossierRecord, "claims">[];
+    ).all(...params) as Omit<DossierRecord, "claims">[];
     if (!dossiers.length) return [];
 
     // Bind only selected IDs. Keep confidence as a SQLite REAL (JSON numbers would round it).
     type Claim = DossierRecord["claims"][number];
-    const rows = this.db
-      .prepare(
-        `SELECT c.dossier_id AS dossierId, c.id, c.ordinal, c.claim_text AS claimText,
+    const rows = cachedStmt(
+      this.db,
+      `SELECT c.dossier_id AS dossierId, c.id, c.ordinal, c.claim_text AS claimText,
               c.claim_status AS claimStatus, c.confidence,
               (SELECT json_group_array(json_object(
                  'itemId', item_id, 'spanId', span_id, 'sourceRevision', source_revision))
@@ -2002,8 +2062,7 @@ export class StudioHub {
        FROM dossier_claim c
        WHERE c.dossier_id IN (SELECT value FROM json_each(?))
        ORDER BY c.dossier_id, c.ordinal`,
-      )
-      .all(JSON.stringify(dossiers.map((d) => d.id))) as (Omit<Claim, "sources"> & {
+    ).all(JSON.stringify(dossiers.map((d) => d.id))) as (Omit<Claim, "sources"> & {
       dossierId: string;
       sources: string;
     })[];
@@ -2153,9 +2212,9 @@ export class StudioHub {
   private readMatrices(scopes: string[], key?: string): ComparisonMatrixRecord[] {
     if (!scopes.length) return [];
     const { where, params } = scopedSelection(scopes, key);
-    const rows = this.db
-      .prepare(
-        `SELECT m.id, scope, slug, title, status, stale_reason AS staleReason,
+    const rows = cachedStmt(
+      this.db,
+      `SELECT m.id, scope, slug, title, status, stale_reason AS staleReason,
               criteria_json AS criteria, created_at AS createdAt, updated_at AS updatedAt,
               (SELECT json_group_array(json_object(
                 'id', id, 'artifactId', artifact_id, 'criterionKey', criterion_key,
@@ -2163,8 +2222,7 @@ export class StudioHub {
                 'itemId', item_id, 'spanId', span_id))
                FROM comparison_cell WHERE matrix_id = m.id) AS cells
        FROM comparison_matrix m ${where}`,
-      )
-      .all(...params) as (Omit<ComparisonMatrixRecord, "criteria" | "cells"> & {
+    ).all(...params) as (Omit<ComparisonMatrixRecord, "criteria" | "cells"> & {
       criteria: string;
       cells: string;
     })[];
@@ -2264,19 +2322,37 @@ export class StudioHub {
     });
   }
 
+  listFactSummaries(principal: StudioPrincipal) {
+    const allowed = this.requireReadableScopes(principal);
+    if (allowed.length === 0) return [];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT f.scope, f.object_text, f.status
+       FROM fact f
+       JOIN entity e ON e.id = f.subject_entity_id
+       WHERE f.scope IN (SELECT value FROM json_each(?)) AND f.status IN ('proposed', 'accepted', 'rejected')
+       ORDER BY f.created_at DESC LIMIT 100`,
+    ).all(JSON.stringify(allowed)) as {
+      scope: string;
+      object_text: string | null;
+      status: string;
+    }[];
+    return rows
+      .filter((r) => r.status === "proposed")
+      .map((r) => ({ scope: r.scope, objectText: r.object_text ?? "" }));
+  }
+
   listProposedFacts(principal: StudioPrincipal, scopes?: readonly string[]): ProposedFactRow[] {
     const allowed = this.requireReadableScopes(principal, scopes);
     if (allowed.length === 0) return [];
-    const ph = allowed.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT f.*, e.name AS subject_name
-         FROM fact f
-         JOIN entity e ON e.id = f.subject_entity_id
-         WHERE f.scope IN (${ph}) AND f.status IN ('proposed', 'accepted', 'rejected')
-         ORDER BY f.created_at DESC LIMIT 100`,
-      )
-      .all(...allowed) as Record<string, unknown>[];
+    const rows = cachedStmt(
+      this.db,
+      `SELECT f.*, e.name AS subject_name
+       FROM fact f
+       JOIN entity e ON e.id = f.subject_entity_id
+       WHERE f.scope IN (SELECT value FROM json_each(?)) AND f.status IN ('proposed', 'accepted', 'rejected')
+       ORDER BY f.created_at DESC LIMIT 100`,
+    ).all(JSON.stringify(allowed)) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: r["id"] as string,
       scope: r["scope"] as string,
@@ -2947,32 +3023,27 @@ export class StudioHub {
 
       let matchedPlanId: string | undefined;
       for (const p of pendingPlans) {
-        if (!p.proof_json) continue;
-        try {
-          const meta = JSON.parse(p.proof_json) as {
-            nonceHash?: string;
-            principalId?: string;
-            artifactId?: string;
-            expiresAt?: number;
-          };
+        const meta = parseProofJson<{
+          nonceHash?: string;
+          principalId?: string;
+          artifactId?: string;
+          expiresAt?: number;
+        }>(p.proof_json, {});
+        if (
+          meta.principalId === principal.id &&
+          meta.artifactId === artifactId &&
+          typeof meta.expiresAt === "number" &&
+          meta.expiresAt > now &&
+          typeof meta.nonceHash === "string"
+        ) {
+          const expectedBuf = Buffer.from(meta.nonceHash, "hex");
           if (
-            meta.principalId === principal.id &&
-            meta.artifactId === artifactId &&
-            typeof meta.expiresAt === "number" &&
-            meta.expiresAt > now &&
-            typeof meta.nonceHash === "string"
+            expectedBuf.length === candidateHash.length &&
+            timingSafeEqual(expectedBuf, candidateHash)
           ) {
-            const expectedBuf = Buffer.from(meta.nonceHash, "hex");
-            if (
-              expectedBuf.length === candidateHash.length &&
-              timingSafeEqual(expectedBuf, candidateHash)
-            ) {
-              matchedPlanId = p.id;
-              break;
-            }
+            matchedPlanId = p.id;
+            break;
           }
-        } catch {
-          // ignore invalid proof JSON
         }
       }
       if (!matchedPlanId) {
@@ -3225,12 +3296,6 @@ export class StudioHub {
 
       const memFailed =
         [...memResults.values()].filter((ok) => !ok).length + inFlightPromIds.length;
-      const redactedCount = (
-        this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
-      ).redacted;
-      this.db
-        .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
-        .run(redactedCount);
 
       // Step 4: VACUUM + initial checkpoint + audit + ledger writes, THEN final truncate checkpoint!
       this.db.exec("VACUUM");
@@ -3288,8 +3353,8 @@ export class StudioHub {
       });
 
       // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
-      const walFinal = this.studioDb.walCheckpointTruncate();
-      const finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
+      const { wal: walFinal, clean: walFinalClean } = this.truncateAndSyncWalScrub(walPurged);
+      const finalOk = walPurged && walFinalClean;
       if (walPurged && !finalOk) {
         const failAt = this.clock.now();
         this.db
@@ -3370,21 +3435,14 @@ export class StudioHub {
       }
       resumed += 1;
       const now = this.clock.now();
-      let meta: {
+      const meta = parseProofJson<{
         artifactId?: string;
         canonicalKey?: string;
         envelopeIds?: string[];
         memoryIds?: string[];
         inFlightPromLedgerIds?: string[];
         opRefs?: { readonly principalId: string; readonly opId: string }[];
-      } = {};
-      if (row.proof_json) {
-        try {
-          meta = JSON.parse(row.proof_json) as typeof meta;
-        } catch {
-          meta = {};
-        }
-      }
+      }>(row.proof_json, {});
 
       // Redact any memories / opRefs recorded in metadata before checking remaining targets
       let metaRedactFail = 0;
@@ -3419,20 +3477,13 @@ export class StudioHub {
             if (!pRow || (pRow.status === "running" && inProcessPromotions.has(ft.target_id))) {
               continue;
             }
-            let pMeta: {
+            const pMeta = parseProofJson<{
               factId?: string;
               opId?: string;
               principalId?: string;
               orphanMemoryId?: string;
               neverCommitted?: boolean;
-            } = {};
-            if (pRow.proof_json) {
-              try {
-                pMeta = JSON.parse(pRow.proof_json) as typeof pMeta;
-              } catch {
-                pMeta = {};
-              }
-            }
+            }>(pRow.proof_json, {});
             const opId = pMeta.opId ?? (pMeta.factId ? `promote_${pMeta.factId}` : undefined);
             const memId =
               pMeta.orphanMemoryId ??
@@ -3530,11 +3581,6 @@ export class StudioHub {
               }
               this.db.prepare("DELETE FROM artifact WHERE id = ?").run(meta.artifactId as string);
               this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
-              this.db
-                .prepare(
-                  "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
-                )
-                .run();
             });
           }
         }
@@ -3593,8 +3639,8 @@ export class StudioHub {
             outcome: "ok",
             detail: `resumed ledger ${row.id}`,
           });
-          const walPost = this.studioDb.walCheckpointTruncate();
-          if (walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0) {
+          const { wal: walPost, clean: resumeClean } = this.truncateAndSyncWalScrub();
+          if (resumeClean) {
             completed += 1;
           } else {
             this.db
@@ -3780,11 +3826,6 @@ export class StudioHub {
     if (tombstones.length > 0) {
       if (artifactsRemoved > 0 || memoriesRedacted > 0) {
         this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
-        this.db
-          .prepare(
-            "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
-          )
-          .run();
       }
       this.db.exec("VACUUM");
       this.recordSecurityEvent({
@@ -3795,7 +3836,9 @@ export class StudioHub {
         detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
       });
     }
-    const walCheck = this.studioDb.walCheckpointTruncate();
+    const { wal: walCheck } = this.truncateAndSyncWalScrub(
+      tombstones.length > 0 && (artifactsRemoved > 0 || memoriesRedacted > 0),
+    );
     return {
       tombstonesProcessed: tombstones.length,
       artifactsRemoved,
@@ -3803,6 +3846,28 @@ export class StudioHub {
       envelopesShredded,
       walCheck,
     };
+  }
+
+  private truncateAndSyncWalScrub(shouldSync = true): {
+    readonly wal: readonly [number, number, number];
+    readonly clean: boolean;
+  } {
+    let wal = this.studioDb.walCheckpointTruncate();
+    let clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
+    if (clean && shouldSync) {
+      const scrubRow = cachedStmt(
+        this.db,
+        "SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1",
+      ).get() as { redacted: number; scrubbed: number };
+      if (scrubRow.scrubbed < scrubRow.redacted) {
+        cachedStmt(this.db, "UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1").run(
+          scrubRow.redacted,
+        );
+        wal = this.studioDb.walCheckpointTruncate();
+        clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
+      }
+    }
+    return { wal, clean };
   }
 
   getCemeteryStats(principal: StudioPrincipal, scopes?: readonly string[]): CemeteryStat[] {

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryNotFoundError, OpConflictError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
-import { openStudioDatabase } from "../src/db/database.js";
+import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import {
@@ -15,6 +16,7 @@ import {
 } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
+import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
 
 function samples(seed: number) {
   return (bound: number) => {
@@ -37,7 +39,9 @@ const owner: StudioPrincipal = {
   provenance: { agent: "test", harness: "test", model: "test", host: "local" },
 };
 
-async function withHub(run: (hub: StudioHub, other: StudioHub) => Promise<void>) {
+async function withHub(
+  run: (hub: StudioHub, other: StudioHub, studioDb: StudioDatabase) => Promise<void>,
+) {
   const root = mkdtempSync(join(tmpdir(), "studio-property-"));
   try {
     const studioDb = openStudioDatabase({
@@ -45,7 +49,7 @@ async function withHub(run: (hub: StudioHub, other: StudioHub) => Promise<void>)
       vaultDir: join(root, "vault"),
     });
     try {
-      await run(new StudioHub({ studioDb }), new StudioHub({ studioDb }));
+      await run(new StudioHub({ studioDb }), new StudioHub({ studioDb }), studioDb);
     } finally {
       await studioDb.close();
     }
@@ -528,5 +532,259 @@ test("historical Git citations identify the matching item revision", () =>
       expect(hits[0]?.text).toContain(`revision ${index}`);
       expect(hits[0]?.repoCommitSha).toBe(commit);
       expect(hits[0]?.citation).toContain(`@${commit.slice(0, 7)}`);
+    }
+  }));
+
+test("IngestJobRunner preserves monotonic cancellation and slot release under mid-flight cancel races", async () => {
+  let arrived!: () => void;
+  let release!: () => void;
+  let gate = Promise.resolve();
+  const server = createServer((_req, res) => {
+    arrived();
+    void gate.then(() => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><head><title>Race</title></head><body><p>Race payload.</p></body></html>");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("expected tcp port");
+  try {
+    await withHub(async (hub) => {
+      const next = samples(0xc4ce1);
+      const runner = new IngestJobRunner({
+        hub,
+        maxConcurrentJobs: 2,
+        maxConcurrentJobsPerPrincipal: 2,
+        defaultRuntime: {
+          allowLoopbackForTests: true,
+          allowedPortsForTests: [addr.port],
+        },
+      });
+      for (let i = 0; i < 6; i++) {
+        const waitArrived = new Promise<void>((r) => {
+          arrived = r;
+        });
+        gate = new Promise<void>((r) => {
+          release = r;
+        });
+
+        const submitted = runner.submitAsync(owner, {
+          scope: "research/global",
+          opId: `cancel-prop-${i}`,
+          url: `http://127.0.0.1:${addr.port}/doc-${i}`,
+          whySaved: `Property check iteration ${i} for cancel guard`,
+        });
+        await waitArrived;
+        const cancels = 1 + next(2);
+        for (let c = 0; c < cancels; c++) {
+          expect(runner.cancelJob(owner, submitted.job.taskId).state).toBe("cancelled");
+        }
+        release();
+        const done = await submitted.done;
+        expect(done.job.state).toBe("cancelled");
+        expect(done.artifact).toBeUndefined();
+        expect(runner.getJob(owner, submitted.job.taskId)?.state).toBe("cancelled");
+        expect(hub.listArtifacts(owner, { scopes: ["research/global"] })).toHaveLength(0);
+      }
+      // Also simulate a cancel arriving synchronously in the window after extraction before commit.
+      let cancelOnRefresh = false;
+      let activeTaskId = "";
+      const racingRunner = new IngestJobRunner({
+        hub,
+        refreshPrincipal: (p) => {
+          if (cancelOnRefresh && activeTaskId) racingRunner.cancelJob(p, activeTaskId);
+          return p;
+        },
+        defaultRuntime: {
+          allowLoopbackForTests: true,
+          allowedPortsForTests: [addr.port],
+        },
+      });
+      gate = Promise.resolve();
+      cancelOnRefresh = true;
+      const raceSub = racingRunner.submitAsync(owner, {
+        scope: "research/global",
+        opId: "cancel-before-commit-window",
+        url: `http://127.0.0.1:${addr.port}/race-window`,
+        whySaved: "Confirm post-extract pre-commit cancel guard blocks ingest",
+      });
+      activeTaskId = raceSub.job.taskId;
+      const raceDone = await raceSub.done;
+      expect(raceDone.job.state).toBe("cancelled");
+      expect(raceDone.artifact).toBeUndefined();
+      expect(hub.listArtifacts(owner, { scopes: ["research/global"] })).toHaveLength(0);
+
+      // All concurrency slots must be released so subsequent synchronous captures succeed cleanly.
+      const final = await runner.submitAndWait(owner, {
+        scope: "research/global",
+        opId: "post-cancel-slot-check",
+        text: "Final post-cancel capture fits available slot",
+        whySaved: "Confirm concurrency slot accounting after cancelled jobs",
+      });
+      expect(final.job.state).toBe("completed");
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("PurgeLifecycle runs VACUUM and walCheckpointTruncate strictly before advancing wal_scrub.scrubbed", () =>
+  withHub(async (hub, _other, studioDb) => {
+    const next = samples(0x7a1);
+    const observations: { redacted: number; scrubbed: number }[] = [];
+    const origTruncate = studioDb.walCheckpointTruncate.bind(studioDb);
+    studioDb.walCheckpointTruncate = () => {
+      const row = hub.db.prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1").get() as {
+        redacted: number;
+        scrubbed: number;
+      };
+      observations.push(row);
+      return origTruncate();
+    };
+    for (let i = 0; i < 4; i++) {
+      observations.length = 0;
+      const { artifact } = captureRevision(hub, 100 + i, 1, "research/global");
+      if (next(2) === 0 && artifact.currentItemId) {
+        const spans = hub.zoomArtifactOrSpan(owner, { artifactId: artifact.id }).spans;
+        const fact = hub.proposeFactCandidate(owner, {
+          scope: "research/global",
+          itemId: artifact.currentItemId,
+          spanId: spans[0]?.spanId ?? "",
+          proposedText: `Purge fact ${i}`,
+        });
+        await hub.approveFactToRelembra(owner, { factId: fact.id });
+      }
+      const plan = hub.planPurge(owner, artifact.id);
+      const receipt = await hub.executePurge(owner, artifact.id, plan.confirmToken);
+      expect(receipt.stateReached).toBe("wal_purged");
+      const finalRow = hub.db
+        .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
+        .get() as { redacted: number; scrubbed: number };
+      expect(finalRow.scrubbed).toBe(finalRow.redacted);
+      expect(origTruncate()).toEqual([0, 0, 0]);
+      expect(observations.some((o) => o.scrubbed < o.redacted)).toBe(true);
+      expect(observations.at(-1)?.scrubbed).toBe(finalRow.redacted);
+    }
+  }));
+
+test("MemberAccess enforces loopback vs public token rules and exact OrgDirectory grant isolation", () =>
+  withHub(async (hub) => {
+    const next = samples(0xa5ce5);
+    const loopbackHosts = ["127.0.0.1", "localhost", "[::1]", "::1"];
+    const publicHosts = [
+      "brain.example.com",
+      "127.0.0.1.evil.test",
+      "localhost.evil.test",
+      "10.0.0.8",
+    ];
+    for (let i = 0; i < 40; i++) {
+      const validMember = generateCsprngToken("rsm");
+      const badTokens = [
+        "rst_owner",
+        validMember.slice(0, -1),
+        `${validMember}x`,
+        validMember.toUpperCase(),
+        "rsm_short",
+      ];
+      const host =
+        i % 2 === 0
+          ? loopbackHosts[next(loopbackHosts.length)]
+          : publicHosts[next(publicHosts.length)];
+      const isLocal = loopbackHosts.includes(host as string);
+      expect(isTokenAllowedOnHost(validMember, host as string)).toBe(true);
+      for (const bad of badTokens) {
+        expect(isTokenAllowedOnHost(bad, host as string)).toBe(isLocal);
+      }
+      const handoff = handoffTokenFromHash(
+        `#token=${encodeURIComponent(validMember)}`,
+        host as string,
+      );
+      expect(handoff).toEqual({ present: true, token: isLocal ? validMember : null });
+    }
+
+    const dir = new OrgDirectory(hub.db);
+    const teamA = dir.createTeam({ slug: "alpha-team", name: "Alpha Team" });
+    const teamB = dir.createTeam({ slug: "beta-team", name: "Beta Team" });
+    const m = dir.addMember({ email: "member@example.com", displayName: "Member" });
+    const { token } = dir.issueToken(m.id, { ttlMs: 60_000, idleTtlMs: 30_000 });
+    const scopesPool = ["project/alpha", "research/global", "project/alpha/sub"];
+    const teamGrants = {
+      [teamA.slug]: new Map<string, "read" | "write">(),
+      [teamB.slug]: new Map<string, "read" | "write">(),
+    };
+    const directGrants = new Map<string, "read" | "write">();
+    const memberships = new Set<string>();
+    for (let step = 0; step < 32; step++) {
+      const op = next(5);
+      const scope = scopesPool[next(scopesPool.length)] as string;
+      const team = next(2) === 0 ? teamA.slug : teamB.slug;
+      const access = next(2) === 0 ? "read" : "write";
+      if (op === 0) {
+        dir.grant({ member: m.id, scope, access });
+        directGrants.set(scope, access);
+      } else if (op === 1) {
+        dir.revokeGrant({ member: m.id, scope });
+        directGrants.delete(scope);
+      } else if (op === 2) {
+        dir.grant({ team, scope, access });
+        teamGrants[team]?.set(scope, access);
+      } else if (op === 3) {
+        dir.addTeamMember(team, m.id);
+        memberships.add(team);
+      } else {
+        dir.removeTeamMember(team, m.id);
+        memberships.delete(team);
+      }
+      const auth = dir.authenticate(`Bearer ${token}`);
+      expect(auth).toBeDefined();
+      const effective = new Map<string, "read" | "write">(directGrants);
+      for (const joined of memberships) {
+        for (const [s, acc] of teamGrants[joined] ?? []) {
+          if (effective.get(s) !== "write") effective.set(s, acc);
+        }
+      }
+      const wantRead = [...effective.keys()].sort();
+      const wantWrite = [...effective.entries()]
+        .filter(([, a]) => a === "write")
+        .map(([s]) => s)
+        .sort();
+      expect([...(auth?.readable ?? [])].sort()).toEqual(wantRead);
+      expect([...(auth?.writable ?? [])].sort()).toEqual(wantWrite);
+    }
+    dir.disableMember(m.id);
+    expect(dir.authenticate(`Bearer ${token}`)).toBeUndefined();
+    dir.enableMember(m.id);
+    expect(dir.authenticate(`Bearer ${token}`)).toBeUndefined();
+  }));
+
+test("opId request-hash detects any altered capture field while replaying equivalent retries idempotently", () =>
+  withHub(async (hub) => {
+    const next = samples(0x0b1d);
+    const runner = new IngestJobRunner({ hub });
+    for (let i = 0; i < 16; i++) {
+      const req = {
+        scope: i % 2 === 0 ? "research/global" : "project/alpha",
+        opId: `op-hash-${i}`,
+        title: `Title ${i}`,
+        text: `Synthetic payload ${i} ${next(1000)}`,
+        whySaved: `Preserve invariant check ${i} across retries`,
+        tags: [`tag-${i}`, `extra-${next(50)}`],
+      };
+      const first = await runner.submitAndWait(owner, req);
+      expect(first.job.state).toBe("completed");
+      const replay = await runner.submitAndWait(owner, { ...req, modality: "agent_note" });
+      expect(replay.job.taskId).toBe(first.job.taskId);
+      expect(replay.artifact?.id).toBe(first.artifact?.id);
+
+      const mutations = [
+        { scope: req.scope === "research/global" ? "project/alpha" : "research/global" },
+        { text: `${req.text} edited` },
+        { whySaved: `${req.whySaved}!` },
+        { title: `${req.title}!` },
+        { tags: [...req.tags, "mutated"] },
+      ];
+      const delta = mutations[next(mutations.length)] as Record<string, unknown>;
+      expect(() => runner.submitAsync(owner, { ...req, ...delta })).toThrow(OpConflictError);
     }
   }));
