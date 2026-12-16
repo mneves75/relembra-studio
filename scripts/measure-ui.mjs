@@ -145,7 +145,7 @@ async function measure(width, run) {
     const record = async () => {
       const entry = await page.evaluate(() => ({
         ms: Math.round(performance.now()),
-        overflow: document.documentElement.scrollWidth - innerWidth,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         shifts: window.shifts.splice(0),
       }));
       const received = total("bytesWritten") - previousReceived;
@@ -261,7 +261,7 @@ async function measure(width, run) {
     );
     const assertCleanWindow = async (label) => {
       const check = await page.evaluate(() => ({
-        overflow: document.documentElement.scrollWidth - innerWidth,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         shifts: window.shifts.splice(0),
       }));
       assert.equal(check.overflow, 0, `${label} overflow`);
