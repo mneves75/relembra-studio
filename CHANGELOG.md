@@ -4,6 +4,11 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-15
+
+- Print the installed Studio version with `--version` or `-v` without opening a database or vault.
+- Delay store initialization until the CLI recognizes the command and checks its required arguments. A typo or an incomplete organization command could previously create or migrate a database before reporting an error.
+
 ## [0.6.0] - 2026-12-14
 
 - Apply an explicit `--scope` to both search and brief. Refuse missing option values before opening the store. Keep the chosen vault in generated MCP settings.

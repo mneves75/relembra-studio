@@ -6,8 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
-import { openStudioDatabase } from "../db/database.js";
-import { StudioHub } from "../db/hub.js";
+import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
+import { assertValidWhySaved, StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
@@ -112,6 +112,7 @@ Uso:
   relembra-studio <comando> [opções]
 
 Comandos:
+  --version, -v                               Mostra a versão sem abrir o banco
   init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
         [--public-origin https://brain.empresa.com [--public-ui]]
@@ -180,6 +181,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "--version" || cmd === "-v") {
+    console.log(STUDIO_VERSION);
+    return;
+  }
+
   const options = parseArgs(process.argv.slice(2));
   const { argv, flag, hasFlag } = options;
   const { dbPath, vaultDir } = resolvePaths(options);
@@ -223,15 +229,21 @@ async function main(): Promise<void> {
     return;
   }
 
-  const studioDb = openStudioDatabase({ dbPath, vaultDir });
-  const hub = new StudioHub({ studioDb });
-  const owner = buildOwnerPrincipal(gitScope ? [scope] : discoverOwnerScopes(studioDb.db, scope));
+  let opened: StudioDatabase | undefined;
+  function openStore() {
+    opened ??= openStudioDatabase({ dbPath, vaultDir });
+    const studioDb = opened;
+    const hub = new StudioHub({ studioDb });
+    const owner = buildOwnerPrincipal(gitScope ? [scope] : discoverOwnerScopes(studioDb.db, scope));
+    const searchScopes = gitScope || manualScope !== undefined ? [scope] : owner.readable;
+    return { studioDb, hub, owner, searchScopes };
+  }
 
-  const searchScopes = gitScope || manualScope !== undefined ? [scope] : owner.readable;
   try {
     switch (cmd) {
       case "init":
       case "doctor": {
+        const { studioDb, hub, owner } = openStore();
         const integrity = studioDb.checkIntegrity();
         const ok =
           integrity.dbOk &&
@@ -258,10 +270,15 @@ async function main(): Promise<void> {
         const title = flag("title");
         const whySaved = flag("why") ?? flag("why-saved");
         const modality = flag("modality") as Modality | undefined;
-        if (!whySaved) {
+        if (!whySaved?.trim()) {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
+        assertValidWhySaved(whySaved);
+        if (!url?.trim() && !filePath?.trim() && !text?.trim()) {
+          throw new Error("add requires --url, --file or --text");
+        }
         const allowedImportDirs = filePath ? [realpathSync(dirname(resolve(filePath)))] : undefined;
+        const { hub, owner } = openStore();
         const runner = new IngestJobRunner({
           hub,
           defaultRuntime: {
@@ -285,7 +302,8 @@ async function main(): Promise<void> {
 
       case "search": {
         const query = argv[1];
-        if (!query) throw new Error("search <query> requires query string");
+        if (!query?.trim()) throw new Error("search <query> requires query string");
+        const { hub, owner, searchScopes } = openStore();
         const limit = Number.parseInt(flag("limit") ?? "10", 10);
         const res = await hub.search(owner, {
           query,
@@ -298,7 +316,8 @@ async function main(): Promise<void> {
 
       case "brief": {
         const topic = argv[1];
-        if (!topic) throw new Error("brief <topic> requires topic string");
+        if (!topic?.trim()) throw new Error("brief <topic> requires topic string");
+        const { hub, owner, searchScopes } = openStore();
         const budget = Number.parseInt(flag("budget") ?? "9500", 10);
         const searchRes = await hub.search(owner, {
           query: topic,
@@ -316,7 +335,8 @@ async function main(): Promise<void> {
 
       case "refresh": {
         const artifactId = argv[1];
-        if (!artifactId) throw new Error("refresh <artifactId> requires artifactId");
+        if (!artifactId?.trim()) throw new Error("refresh <artifactId> requires artifactId");
+        const { hub, owner } = openStore();
         const runner = new IngestJobRunner({ hub });
         const out = await runner.refreshArtifact(owner, artifactId);
         console.log(JSON.stringify(out, null, 2));
@@ -325,8 +345,9 @@ async function main(): Promise<void> {
 
       case "purge": {
         const artifactId = argv[1];
-        if (!artifactId)
+        if (!artifactId?.trim())
           throw new Error("purge <artifactId> [--confirm TOKEN] requires artifactId");
+        const { hub, owner } = openStore();
         const plan = hub.planPurge(owner, artifactId);
         const confirm = flag("confirm");
         if (!confirm) {
@@ -339,12 +360,14 @@ async function main(): Promise<void> {
       }
 
       case "eval": {
+        const { hub, owner } = openStore();
         const report = await runStudioEvalSuite(hub, owner);
         console.log(JSON.stringify(report, null, 2));
         return;
       }
 
       case "mcp": {
+        const { hub, owner } = openStore();
         const runner = new IngestJobRunner({ hub });
         const dispatcher = new StudioMcpDispatcher({ hub, runner });
         const principal = hasFlag("owner") ? owner : buildAgentPrincipal(agentScopes);
@@ -359,8 +382,11 @@ async function main(): Promise<void> {
       }
 
       case "org": {
-        const org = new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` });
-        console.log(JSON.stringify(runOrgCommand(org, argv, flag), null, 2));
+        const openDirectory = () => {
+          const { studioDb, owner } = openStore();
+          return new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` });
+        };
+        console.log(JSON.stringify(runOrgCommand(openDirectory, argv, flag), null, 2));
         return;
       }
 
@@ -397,6 +423,7 @@ async function main(): Promise<void> {
             mcpAgentToken = generateCsprngToken();
           }
         }
+        const { studioDb, hub, owner } = openStore();
         const tokenStore = new TokenPolicyStore();
         tokenStore.register(ownerToken, owner);
         tokenStore.register(mcpAgentToken, buildAgentPrincipal(agentScopes));
@@ -470,7 +497,7 @@ async function main(): Promise<void> {
         throw new Error(`Unknown command "${cmd}". Run "relembra-studio --help".`);
     }
   } finally {
-    await studioDb.close();
+    await opened?.close();
   }
 }
 

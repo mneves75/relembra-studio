@@ -578,7 +578,7 @@ describe("org CLI parsing (in-process runOrgCommand)", () => {
   }
   const run = (org: OrgDirectory, args: string[]) => {
     const { argv, flag } = parseArgs(args);
-    return runOrgCommand(org, argv, flag);
+    return runOrgCommand(() => org, argv, flag);
   };
 
   test("R10 CSV: BOM, CRLF, quoted commas and quotes, blank lines, reimport is additive", async () => {
