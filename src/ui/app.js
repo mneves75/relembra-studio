@@ -1,3 +1,10 @@
+import {
+  announce,
+  bindLayer,
+  isComposing,
+  matchesShortcut,
+  prepareAnnouncements,
+} from "@ui-sdk/core";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
 
 const STORAGE_THEME_KEY = "studio-theme";
@@ -67,11 +74,13 @@ if (!isLoopbackHost(window.location.hostname)) {
 
 const liveStatus = document.getElementById("live-status");
 const sseIndicator = document.getElementById("sse-indicator");
+prepareAnnouncements(document);
 
 function announceStatus(msg, tone = "info") {
   if (!liveStatus) return;
   liveStatus.textContent = msg;
   liveStatus.dataset.tone = tone;
+  if (msg) announce(msg, { priority: tone === "error" ? "assertive" : "polite" });
 }
 
 document.addEventListener("input", () => announceStatus(""));
@@ -168,10 +177,23 @@ const sidebar = document.getElementById("sidebar");
 const navToggle = document.getElementById("nav-toggle");
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll('[role="tabpanel"]')];
+let cleanupNavLayer = null;
 
 function setNavOpen(open) {
   sidebar?.setAttribute("data-open", open ? "true" : "false");
   navToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open && sidebar && !cleanupNavLayer) {
+    cleanupNavLayer = bindLayer(sidebar, {
+      contains: (target) => Boolean(navToggle?.contains(target)),
+      onDismiss: (reason) => {
+        if (reason === "escape-key") navToggle?.focus();
+        setNavOpen(false);
+      },
+    });
+  } else if (!open && cleanupNavLayer) {
+    cleanupNavLayer();
+    cleanupNavLayer = null;
+  }
 }
 
 navToggle?.addEventListener("click", () => {
@@ -206,6 +228,7 @@ function activateTab(tab, { keepMenu = false } = {}) {
 for (const tab of tabs) {
   tab.addEventListener("click", () => activateTab(tab));
   tab.addEventListener("keydown", (ev) => {
+    if (isComposing(ev)) return;
     const list = visibleTabs();
     const idx = list.indexOf(tab);
     let next = -1;
@@ -251,11 +274,8 @@ document.getElementById("btn-capture-shortcut")?.addEventListener("click", () =>
 });
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && navToggle.getAttribute("aria-expanded") === "true") {
-    navToggle.focus();
-    setNavOpen(false);
-  }
-  if (ev.key !== "/" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (isComposing(ev)) return;
+  if (!matchesShortcut(ev, "/")) return;
   const target = ev.target;
   if (
     target instanceof HTMLElement &&
@@ -957,16 +977,23 @@ function pct(v) {
 
 function renderEvalMetrics(report) {
   const strip = document.getElementById("eval-summary");
-  if (!strip || !report) return;
+  if (!strip) return;
+  const m = report || {};
   const items = [
-    ["Perguntas", String(report.totalQuestions)],
-    ["Acerto do Hub", pct(report.bm25Accuracy)],
-    ["Baseline grep", pct(report.grepAccuracy)],
-    ["Precisão de citação", pct(report.citationPrecision)],
-    ["Abstenção F1", Number(report.abstentionF1).toFixed(3)],
-    ["Injeções executadas", String(report.camelInjectionsExecuted)],
-    ["Vazamentos clean-room", String(report.cleanRoomLeaks)],
-    ["McNemar p", String(report.mcnemarPValue)],
+    ["Perguntas", m.totalQuestions !== undefined ? String(m.totalQuestions) : "–"],
+    ["Acerto do Hub", typeof m.bm25Accuracy === "number" ? pct(m.bm25Accuracy) : "–"],
+    ["Baseline grep", typeof m.grepAccuracy === "number" ? pct(m.grepAccuracy) : "–"],
+    [
+      "Precisão de citação",
+      typeof m.citationPrecision === "number" ? pct(m.citationPrecision) : "–",
+    ],
+    ["Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "–"],
+    [
+      "Injeções executadas",
+      m.camelInjectionsExecuted !== undefined ? String(m.camelInjectionsExecuted) : "–",
+    ],
+    ["Vazamentos clean-room", m.cleanRoomLeaks !== undefined ? String(m.cleanRoomLeaks) : "–"],
+    ["McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "–"],
   ];
   strip.replaceChildren(
     ...items.map(([k, v]) => {
@@ -985,7 +1012,7 @@ async function loadEvalAndCemetery() {
   ]);
   if (!isSessionCurrent(epoch)) return;
   const runs = evRes.runs || [];
-  if (runs[0]?.metrics) renderEvalMetrics(runs[0].metrics);
+  renderEvalMetrics(runs[0]?.metrics ?? null);
 
   const rRows = runs.map((r) => {
     const m = r.metrics || {};
@@ -1425,7 +1452,7 @@ function clearProtectedViews() {
   setCount("nav-count-facts", 0);
   setChipCount("search-count", "");
   setChipCount("memory-count", "");
-  document.getElementById("eval-summary")?.replaceChildren();
+  renderEvalMetrics(null);
   zoomBody?.replaceChildren();
   pendingPurgeArtifactId = "";
   if (purgeSummary) purgeSummary.textContent = "";
@@ -1739,6 +1766,7 @@ window.addEventListener("hashchange", () => {
   });
 });
 
+renderEvalMetrics(null);
 if (!getToken()) applySession(null);
 if (initialHandoff.refused) {
   announceStatus(

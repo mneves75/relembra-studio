@@ -300,6 +300,7 @@
 .ui-map-tag {
   color: var(--ink);
   font-weight: 560;
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 900px) {
@@ -307,6 +308,10 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
     padding: 10px;
+  }
+
+  .manual-rail {
+    scrollbar-gutter: stable;
   }
 
   .manual-rail .toc {

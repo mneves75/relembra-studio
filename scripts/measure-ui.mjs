@@ -229,10 +229,10 @@ async function measure(width, run) {
     console.log(JSON.stringify({ width, run, seedCount, paint, checkpoints, requests, errors }));
     const boot = checkpoints[0];
     const end = checkpoints.at(-1);
-    assert(boot.count <= 7 && boot.sent + boot.received < 35000);
+    assert(boot.count <= 7 && boot.sent + boot.received < 33000);
     assert(requests.some(([step, path]) => step === "overview" && path === "/api/overview"));
     assert(
-      end.sent + end.received < (seedCount ? 200000 : 65000),
+      end.sent + end.received < (seedCount ? 85000 : 60000),
       "console transfer budget exceeded",
     );
     for (const entry of checkpoints) {
@@ -259,6 +259,96 @@ async function measure(width, run) {
       (await page.getByRole("button", { name: /\S/ }).count()) +
         (await page.getByRole("tab", { name: /\S/ }).count()),
     );
+    const assertCleanWindow = async (label) => {
+      const check = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - innerWidth,
+        shifts: window.shifts.splice(0),
+      }));
+      assert.equal(check.overflow, 0, `${label} overflow`);
+      assert.deepEqual(check.shifts, [], `${label} shifts`);
+    };
+    await assertCleanWindow("tabs-and-themes");
+
+    // Verify zero layout shifts across form validation, modal patterns, eval execution, and policy toggles.
+    await navigate("inbox");
+    await page.waitForTimeout(250);
+    await page.fill("#ingest-url", "ftp://bad");
+    await click("#ingest-form button[type=submit]");
+    await page.locator("#err-ingest-url").waitFor();
+    await assertCleanWindow("invalid-url");
+    await page.fill("#ingest-url", "");
+
+    await navigate("search");
+    await page.waitForTimeout(250);
+    await page.fill("#search-query", "");
+    await click("#search-form button[type=submit]");
+    await page.locator("#err-search-query").waitFor();
+    await assertCleanWindow("empty-search");
+
+    await navigate("inbox");
+    await page.waitForTimeout(250);
+    const zoomTrigger = page
+      .locator("#artifacts-tbody")
+      .getByRole("button", { name: "Abrir", exact: true })
+      .first();
+    await zoomTrigger.click();
+    await page.locator("#zoom-dialog[open]").waitFor();
+    assert(
+      await page.evaluate(() => {
+        const d = document.getElementById("zoom-dialog");
+        return (
+          d?.getAttribute("aria-modal") === "true" &&
+          d?.getAttribute("aria-labelledby") === "zoom-dialog-title" &&
+          Boolean(d?.contains(document.activeElement))
+        );
+      }),
+    );
+    await page.keyboard.press("Escape");
+    await page.locator("#zoom-dialog").waitFor({ state: "hidden" });
+    await assertCleanWindow("zoom-dialog-pattern");
+
+    await page.getByRole("button", { name: "Apagar", exact: true }).first().click();
+    await page.locator("#purge-dialog[open]").waitFor();
+    assert(
+      await page.evaluate(() => {
+        const d = document.getElementById("purge-dialog");
+        return (
+          d?.getAttribute("aria-modal") === "true" &&
+          d?.getAttribute("aria-labelledby") === "purge-dialog-title" &&
+          Boolean(d?.contains(document.activeElement))
+        );
+      }),
+    );
+    await click("#purge-form button[type=submit]");
+    await page.locator("#err-purge-token").waitFor();
+    await click("#purge-cancel-btn");
+    await page.locator("#purge-dialog").waitFor({ state: "hidden" });
+    await assertCleanWindow("purge-dialog-pattern");
+
+    await navigate("eval");
+    await page.waitForTimeout(250);
+    await click("#btn-run-eval");
+    await page.locator("#eval-runs-tbody td.cell-mono").first().waitFor({ timeout: 15000 });
+    await page.waitForTimeout(300);
+    await assertCleanWindow("run-eval");
+
+    await navigate("governance");
+    await page.waitForTimeout(250);
+    const policyBtn = page.locator("#policies-tbody button").first();
+    await policyBtn.waitFor();
+    await policyBtn.click();
+    await page
+      .locator("#live-status")
+      .filter({ hasText: /Política/ })
+      .waitFor();
+    await Promise.all([
+      page.waitForResponse((r) => r.url().includes("/api/policies/") && r.ok()),
+      policyBtn.click(),
+    ]);
+    await page.waitForTimeout(300);
+    await assertCleanWindow("policy-toggle");
+
+    await navigate("overview");
     await settle();
     const keyboard = checkpoints.at(-1);
     console.log(JSON.stringify({ width, run, keyboard }));
@@ -278,7 +368,11 @@ async function measure(width, run) {
     if (run === 0) {
       phase = "contents";
       if (width < 900) {
-        await click("#toc-toggle");
+        await page.evaluate(patterns);
+        await page.evaluate(() => globalThis.verifyManualToc());
+        if ((await page.getAttribute("#toc-toggle", "aria-expanded")) !== "true") {
+          await click("#toc-toggle");
+        }
         await page.keyboard.press("Escape");
         assert.equal(await page.getAttribute("#toc-toggle", "aria-expanded"), "false");
       }
@@ -294,7 +388,7 @@ async function measure(width, run) {
       await settle();
     }
     console.log(JSON.stringify({ width, run, manual: checkpoints, requests, errors }));
-    assert(checkpoints[0].received + checkpoints[0].sent < 40000);
+    assert(checkpoints[0].received + checkpoints[0].sent < 30000);
     assert.deepEqual(errors, []);
     for (const entry of checkpoints) {
       assert.equal(entry.overflow, 0, entry.phase);

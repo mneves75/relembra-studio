@@ -65,8 +65,13 @@ export function createAssetSender(dir: string) {
     if (!body) {
       body =
         coding === "br"
-          ? brotliCompressSync(asset.identity, { params: { [constants.BROTLI_PARAM_QUALITY]: 6 } })
-          : gzipSync(asset.identity);
+          ? brotliCompressSync(asset.identity, {
+              params: {
+                [constants.BROTLI_PARAM_QUALITY]: 11,
+                [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
+              },
+            })
+          : gzipSync(asset.identity, { level: 9 });
       asset[coding] = body;
     }
     if (coding !== "identity") res.setHeader("Content-Encoding", coding);
