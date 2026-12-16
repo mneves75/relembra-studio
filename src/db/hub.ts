@@ -3225,12 +3225,6 @@ export class StudioHub {
 
       const memFailed =
         [...memResults.values()].filter((ok) => !ok).length + inFlightPromIds.length;
-      const redactedCount = (
-        this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as { redacted: number }
-      ).redacted;
-      this.db
-        .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
-        .run(redactedCount);
 
       // Step 4: VACUUM + initial checkpoint + audit + ledger writes, THEN final truncate checkpoint!
       this.db.exec("VACUUM");
@@ -3288,8 +3282,23 @@ export class StudioHub {
       });
 
       // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
-      const walFinal = this.studioDb.walCheckpointTruncate();
-      const finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
+      let walFinal = this.studioDb.walCheckpointTruncate();
+      let finalOk = walPurged && walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
+      if (finalOk) {
+        const scrubRow = this.db
+          .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
+          .get() as {
+          redacted: number;
+          scrubbed: number;
+        };
+        if (scrubRow.scrubbed < scrubRow.redacted) {
+          this.db
+            .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
+            .run(scrubRow.redacted);
+          walFinal = this.studioDb.walCheckpointTruncate();
+          finalOk = walFinal[0] === 0 && walFinal[1] === 0 && walFinal[2] === 0;
+        }
+      }
       if (walPurged && !finalOk) {
         const failAt = this.clock.now();
         this.db
@@ -3530,11 +3539,6 @@ export class StudioHub {
               }
               this.db.prepare("DELETE FROM artifact WHERE id = ?").run(meta.artifactId as string);
               this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
-              this.db
-                .prepare(
-                  "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
-                )
-                .run();
             });
           }
         }
@@ -3593,8 +3597,21 @@ export class StudioHub {
             outcome: "ok",
             detail: `resumed ledger ${row.id}`,
           });
-          const walPost = this.studioDb.walCheckpointTruncate();
-          if (walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0) {
+          let walPost = this.studioDb.walCheckpointTruncate();
+          let resumeClean = walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0;
+          if (resumeClean) {
+            const scrubRow = this.db
+              .prepare("SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1")
+              .get() as { redacted: number; scrubbed: number };
+            if (scrubRow.scrubbed < scrubRow.redacted) {
+              this.db
+                .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
+                .run(scrubRow.redacted);
+              walPost = this.studioDb.walCheckpointTruncate();
+              resumeClean = walPost[0] === 0 && walPost[1] === 0 && walPost[2] === 0;
+            }
+          }
+          if (resumeClean) {
             completed += 1;
           } else {
             this.db
@@ -3780,11 +3797,6 @@ export class StudioHub {
     if (tombstones.length > 0) {
       if (artifactsRemoved > 0 || memoriesRedacted > 0) {
         this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
-        this.db
-          .prepare(
-            "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
-          )
-          .run();
       }
       this.db.exec("VACUUM");
       this.recordSecurityEvent({
@@ -3795,7 +3807,21 @@ export class StudioHub {
         detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
       });
     }
-    const walCheck = this.studioDb.walCheckpointTruncate();
+    let walCheck = this.studioDb.walCheckpointTruncate();
+    if (
+      tombstones.length > 0 &&
+      (artifactsRemoved > 0 || memoriesRedacted > 0) &&
+      walCheck[0] === 0 &&
+      walCheck[1] === 0 &&
+      walCheck[2] === 0
+    ) {
+      this.db
+        .prepare(
+          "UPDATE wal_scrub SET scrubbed = max(scrubbed, (SELECT redacted FROM wal_scrub WHERE id = 1)) WHERE id = 1",
+        )
+        .run();
+      walCheck = this.studioDb.walCheckpointTruncate();
+    }
     return {
       tombstonesProcessed: tombstones.length,
       artifactsRemoved,

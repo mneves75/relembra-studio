@@ -183,19 +183,21 @@ export class IngestJobRunner {
       this.releaseJobSlot(taskId);
     }
     const now = Date.now();
-    this.hub.db
+    const cancelled = this.hub.db
       .prepare(
         `UPDATE ingest_job
          SET state = 'cancelled', stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
-         WHERE task_id = ?`,
+         WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
       )
       .run(now, taskId);
-    this.onEvent?.({
-      kind: "job_upsert",
-      scope: existing.scope,
-      id: taskId,
-      principalId: existing.principalId,
-    });
+    if (cancelled.changes === 1) {
+      this.onEvent?.({
+        kind: "job_upsert",
+        scope: existing.scope,
+        id: taskId,
+        principalId: existing.principalId,
+      });
+    }
     return this.getJob(principal, taskId) as IngestJob;
   }
 
@@ -374,8 +376,10 @@ export class IngestJobRunner {
       this.activeControllers.set(taskId, controller);
 
       try {
-        this.updateProgress(taskId, "working", 25, "extracting");
-        if (controller.signal.aborted) {
+        if (
+          !this.updateProgress(taskId, "working", 25, "extracting") ||
+          controller.signal.aborted
+        ) {
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
 
@@ -468,12 +472,12 @@ export class IngestJobRunner {
         }
 
         if (extracted.kind === "input_required") {
-          this.hub.db
+          const paused = this.hub.db
             .prepare(
               `UPDATE ingest_job
              SET state = 'input_required', progress_pct = 50, stage = ?,
                  ssrf_policy_ok = ?, error_code = ?, error_detail = ?, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state = 'working'`,
             )
             .run(
               extracted.reason,
@@ -483,23 +487,25 @@ export class IngestJobRunner {
               Date.now(),
               taskId,
             );
-          this.onEvent?.({
-            kind: "job_upsert",
-            scope: req.scope,
-            id: taskId,
-            principalId: principal.id,
-          });
+          if (paused.changes === 1) {
+            this.onEvent?.({
+              kind: "job_upsert",
+              scope: req.scope,
+              id: taskId,
+              principalId: principal.id,
+            });
+          }
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
 
         if (extracted.kind === "not_modified") {
-          this.hub.db
+          const refreshed = this.hub.db
             .prepare(
               `UPDATE ingest_job
              SET state = 'completed', progress_pct = 100, stage = 'not_modified_304',
                  extractor_used = 'local_refresh', ssrf_policy_ok = ?,
                  result_json = ?, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state = 'working'`,
             )
             .run(
               extracted.ssrfPolicyOk ? 1 : 0,
@@ -507,12 +513,14 @@ export class IngestJobRunner {
               Date.now(),
               taskId,
             );
-          this.onEvent?.({
-            kind: "job_upsert",
-            scope: req.scope,
-            id: taskId,
-            principalId: principal.id,
-          });
+          if (refreshed.changes === 1) {
+            this.onEvent?.({
+              kind: "job_upsert",
+              scope: req.scope,
+              id: taskId,
+              principalId: principal.id,
+            });
+          }
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
 
@@ -527,6 +535,12 @@ export class IngestJobRunner {
 
         const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
         if (!committer) throw new ScopeDeniedError("write");
+        const latestBeforeCommit = this.hub.db
+          .prepare("SELECT state FROM ingest_job WHERE task_id = ?")
+          .get(taskId) as { state: JobState } | undefined;
+        if (controller.signal.aborted || latestBeforeCommit?.state !== "working") {
+          return { job: this.getJob(principal, taskId) as IngestJob };
+        }
         const ingested = this.hub.ingestExtractedArtifact(committer, {
           ...extracted.data,
           ...(extraMeta ? { metadata: extraMeta } : {}),
@@ -540,13 +554,13 @@ export class IngestJobRunner {
           ssrfPolicyOk: extracted.ssrfPolicyOk,
         });
 
-        this.hub.db
+        const completed = this.hub.db
           .prepare(
             `UPDATE ingest_job
            SET state = 'completed', progress_pct = 100, stage = 'indexed',
                artifact_id = ?, capture_event_id = ?, extractor_used = ?,
                ssrf_policy_ok = ?, result_json = ?, updated_at = ?
-           WHERE task_id = ?`,
+           WHERE task_id = ? AND state = 'working'`,
           )
           .run(
             ingested.artifact.id,
@@ -563,22 +577,25 @@ export class IngestJobRunner {
             taskId,
           );
 
-        this.onEvent?.({
-          kind: "artifact_upsert",
-          scope: req.scope,
-          id: ingested.artifact.id,
-          principalId: principal.id,
-        });
-        this.onEvent?.({
-          kind: "job_upsert",
-          scope: req.scope,
-          id: taskId,
-          principalId: principal.id,
-        });
+        if (completed.changes === 1) {
+          this.onEvent?.({
+            kind: "artifact_upsert",
+            scope: req.scope,
+            id: ingested.artifact.id,
+            principalId: principal.id,
+          });
+          this.onEvent?.({
+            kind: "job_upsert",
+            scope: req.scope,
+            id: taskId,
+            principalId: principal.id,
+          });
+        }
 
+        const finalJob = this.getJob(principal, taskId) as IngestJob;
         return {
-          job: this.getJob(principal, taskId) as IngestJob,
-          artifact: ingested.artifact,
+          job: finalJob,
+          ...(finalJob.state === "completed" ? { artifact: ingested.artifact } : {}),
         };
       } catch (err) {
         const current = this.getJob(principal, taskId);
@@ -594,20 +611,22 @@ export class IngestJobRunner {
                   : err instanceof Error
                     ? err.name
                     : "ingest_error";
-          this.hub.db
+          const failed = this.hub.db
             .prepare(
               `UPDATE ingest_job
              SET state = 'failed', stage = 'error', error_code = ?, error_detail = ?,
                  retriable = 0, updated_at = ?
-             WHERE task_id = ?`,
+             WHERE task_id = ? AND state IN ('queued', 'working')`,
             )
             .run(code, message, Date.now(), taskId);
-          this.onEvent?.({
-            kind: "job_upsert",
-            scope: req.scope,
-            id: taskId,
-            principalId: principal.id,
-          });
+          if (failed.changes === 1) {
+            this.onEvent?.({
+              kind: "job_upsert",
+              scope: req.scope,
+              id: taskId,
+              principalId: principal.id,
+            });
+          }
         }
         throw err;
       } finally {
@@ -654,12 +673,13 @@ export class IngestJobRunner {
     }
   }
 
-  private updateProgress(taskId: string, state: JobState, pct: number, stage: string): void {
-    this.hub.db
+  private updateProgress(taskId: string, state: JobState, pct: number, stage: string): boolean {
+    const res = this.hub.db
       .prepare(
-        "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ?",
+        "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
       )
       .run(state, pct, stage, Date.now(), taskId);
+    return res.changes === 1;
   }
 
   private mapJob(r: Record<string, unknown>): IngestJob {

@@ -6,7 +6,7 @@ Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.9 from the reposi
 Each normal config must exit 0. Each negative control disables one guard and must exit 12.
 
 ```sh
-for model in FactReview PanelRefresh ItemRevision; do
+for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess; do
   file="docs/formal/$model"
   everystate -workers 1 -config "$file.cfg" "$file.tla" || exit 1
   for control in "$file"-*.cfg; do
@@ -23,6 +23,9 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | FactReview | One fact, two reviewers, unacknowledged commit, recovery, source hiding | 27 / 16 | 5 | Start A → start B leaves both promotions running |
 | PanelRefresh | One resource, two successive sessions, one late request, success or failure | 127 / 36 | 8 | Refresh → replace session → finish old request displays old data |
 | ItemRevision | One logical item, five revisions, one or two occurrences per capture | 775 / 543 | 11 | Reserve draft → capture reuses its number. Two occurrences leave the primary on the first. A historical query returns a draft. |
+| IngestJob | One ingest job, cancel race, pause/input-required, abort cleanup, rate-limit slot | 19 / 10 | 4 | Cancel while worker extracts → late worker commits artifact over cancelled job (`CancelledIsFinal`) |
+| PurgeLifecycle | One artifact purge lifecycle: plan, redact, delete, shred, VACUUM+truncate, wal_scrub | 22 / 12 | 7 | Shred before SQLite delete (`DeleteBeforeShred`); advance `wal_scrub.scrubbed` before `[0,0,0]` WAL truncate (`ScrubAfterTruncate`) |
+| MemberAccess | Active/disabled/removed member lifecycle, bearer token, ticket, grant, in-flight job refresh | 132 / 32 | 8 | Disable/remove without dropping credentials (`DisabledOrRemovedHasNoCreds`); commit without re-checking member/grant (`NoCommitAfterRevoke`) |
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
@@ -78,8 +81,8 @@ references for both earlier and newer bridges. The HTTP regression in
 | --- | --- | --- |
 | Fact review | Proposed → promoting → accepted, proposed → rejected, failed note → proposed | `StudioHub.ownedFact` checks the owner first. Under an immediate transaction, `requireOpenReview` permits only a proposed fact without a running promotion. The existing ledger reserves it across the asynchronous note. A second decision returns HTTP 409. A hidden source leads to compensation instead of a bridge. |
 | Promotion recovery | Running → done, pending compensation → done or failed | `reconcilePendingPromotions` identifies orphan notes by operation ID and retries redaction. Hubs in the same JS runtime share active promotion UUIDs. Recovery assumes absent UUIDs are interrupted operations. Do not run recovery in a second process while a writer is active. |
-| Erasure | Plan → claimed and hidden → unindexed → envelope shredded → WAL purged, or partial / failed → resume | `planPurge`, `executePurge`, `resumePartialPurges` in `src/db/hub.ts` check the owner, artifact and five-minute deadline, consume the plan once and verify the final checkpoint after writing the proof. |
-| Ingestion | Queued → working → completed, input required, failed or cancelled | `src/connectors/runner.ts` coordinates slots and aborts. A repeated operation must match the stored request hash for that principal and operation ID. An older job without a hash cannot be replayed. A deferred write refreshes the member before commit. |
+| Erasure | Plan → claimed and hidden → unindexed → envelope shredded → WAL purged → `wal_scrub.scrubbed` updated, or partial / failed → resume | `planPurge`, `executePurge`, `resumePartialPurges`, `replayErasureTombstones` in `src/db/hub.ts` consume the plan once, only shred after SQLite delete, and only advance `wal_scrub.scrubbed` after `VACUUM` + `walCheckpointTruncate` returns `[0,0,0]`. |
+| Ingestion | Queued → working → completed, input required, failed or cancelled (final) | `src/connectors/runner.ts` coordinates slots and aborts, guards every state transition with `WHERE state = ...`, re-checks state/abort before commit, and refreshes member access before writing. |
 | Ingest capacity | Available → reserved → executing → released, or reserved → cancelled and released | `releaseJobSlot` removes the reservation before decrementing counters. Cancelling a running extraction holds its slot until cleanup. |
 | Evidence | Draft → canonical → superseded, or soft-hidden → removed | `ingestExtractedArtifact` and `sql/schema.sql` retain revision identity. Search filters scope, revision, time, freshness and license before scoring. A citation uses the commit on the matched item. Frozen evaluation queries use the persisted first revision as their time reference. |
 | Source freshness | Fresh → stale, superseded, unreachable or archived-only. Recheck or recapture can restore freshness | `src/connectors/github.ts` and `artifact` store freshness separately from revision status. |
