@@ -93,6 +93,9 @@ export function runOrgCommand(
 ): unknown {
   const group = argv[1];
   const action = argv[2];
+  for (const name of ["member", "team"]) {
+    if (flag(name)?.trim() === "") throw new Error(`--${name} must be non-empty`);
+  }
   const need = (name: string): string => {
     const value = flag(name);
     if (value === undefined || value.trim() === "") throw new Error(`--${name} is required`);

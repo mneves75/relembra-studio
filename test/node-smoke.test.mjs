@@ -39,20 +39,29 @@ test("unknown commands and missing operands cannot initialize SQLite or the vaul
     ["org", "grant", "--scope", "local", "--access", "read"],
     ["org", "revoke", "--scope", "local"],
     ["org", "member", "add"],
+    ["org", "access", "--member", "   "],
+    ["org", "grants", "--member", ""],
+    ["org", "grants", "--team", "  "],
     ["org", "token", "issue", "--member", "alpha", "--ttl-days", "0"],
     ["org", "events", "--limit", "invalid"],
     ["search"],
+    ["search", "  "],
     ["brief"],
+    ["brief", " "],
     ["purge"],
+    ["purge", " "],
     ["refresh"],
+    ["refresh", " "],
     ["add"],
     ["add", "--why", "Missing capture source"],
+    ["add", "--text", "sample", "--why", "   "],
+    ["add", "--text", "sample", "--why-saved", "too short"],
   ]) {
     const result = spawnSync(process.execPath, [cliPath, ...args, ...paths], { encoding: "utf8" });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Unknown|required|requires|must be/);
     assert.equal(existsSync(db), false, args.join(" "));
     assert.equal(existsSync(vault), false, args.join(" "));
+    assert.match(result.stderr, /Unknown|required|requires|must be|must contain/);
   }
   assert.equal(JSON.parse(runCli(["init", ...paths, "--json"])).ok, true);
   assert.equal(existsSync(db), true);

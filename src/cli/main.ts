@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
-import { StudioHub } from "../db/hub.js";
+import { assertValidWhySaved, StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
@@ -270,9 +270,10 @@ async function main(): Promise<void> {
         const title = flag("title");
         const whySaved = flag("why") ?? flag("why-saved");
         const modality = flag("modality") as Modality | undefined;
-        if (!whySaved) {
+        if (!whySaved?.trim()) {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
+        assertValidWhySaved(whySaved);
         if (!url?.trim() && !filePath?.trim() && !text?.trim()) {
           throw new Error("add requires --url, --file or --text");
         }
@@ -301,7 +302,7 @@ async function main(): Promise<void> {
 
       case "search": {
         const query = argv[1];
-        if (!query) throw new Error("search <query> requires query string");
+        if (!query?.trim()) throw new Error("search <query> requires query string");
         const { hub, owner, searchScopes } = openStore();
         const limit = Number.parseInt(flag("limit") ?? "10", 10);
         const res = await hub.search(owner, {
@@ -315,7 +316,7 @@ async function main(): Promise<void> {
 
       case "brief": {
         const topic = argv[1];
-        if (!topic) throw new Error("brief <topic> requires topic string");
+        if (!topic?.trim()) throw new Error("brief <topic> requires topic string");
         const { hub, owner, searchScopes } = openStore();
         const budget = Number.parseInt(flag("budget") ?? "9500", 10);
         const searchRes = await hub.search(owner, {
@@ -334,7 +335,7 @@ async function main(): Promise<void> {
 
       case "refresh": {
         const artifactId = argv[1];
-        if (!artifactId) throw new Error("refresh <artifactId> requires artifactId");
+        if (!artifactId?.trim()) throw new Error("refresh <artifactId> requires artifactId");
         const { hub, owner } = openStore();
         const runner = new IngestJobRunner({ hub });
         const out = await runner.refreshArtifact(owner, artifactId);
@@ -344,7 +345,7 @@ async function main(): Promise<void> {
 
       case "purge": {
         const artifactId = argv[1];
-        if (!artifactId)
+        if (!artifactId?.trim())
           throw new Error("purge <artifactId> [--confirm TOKEN] requires artifactId");
         const { hub, owner } = openStore();
         const plan = hub.planPurge(owner, artifactId);
