@@ -2,7 +2,7 @@
 
 ## What was checked
 
-Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.9 from the repository root.
+Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.12 from the repository root.
 Each normal config must exit 0. Each negative control disables one guard and must exit 12.
 
 ```sh

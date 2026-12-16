@@ -93,6 +93,7 @@ async function apiFetch(path, options = {}) {
   if (!token) {
     throw new Error("Sem token. Conecte-se primeiro.");
   }
+  const reqEpoch = sessionEpoch;
   const headers = new Headers(options.headers || {});
   headers.set("Authorization", `Bearer ${token}`);
   if (options.body && !headers.has("Content-Type")) {
@@ -112,6 +113,13 @@ async function apiFetch(path, options = {}) {
   }
   if (!res.ok) {
     throw new Error((parsed && (parsed.message || parsed.error)) || `HTTP ${res.status}`);
+  }
+  if (isSessionCurrent(reqEpoch) && (!options.method || options.method.toUpperCase() === "GET")) {
+    const rawSeq = res.headers.get("X-Event-Seq");
+    if (rawSeq !== null) {
+      const seq = Number(rawSeq);
+      if (Number.isFinite(seq) && seq > seenSeq) seenSeq = seq;
+    }
   }
   return parsed;
 }
@@ -1393,13 +1401,18 @@ async function connectSession() {
 // ---------------------------------------------------------------- Live updates
 let sseController = null;
 let sseRefreshTimer = 0;
-let suppressSseUntil = 0;
+let seenSeq = 0;
+let pendingSseSeq = 0;
 let activeMutations = 0;
 
-function scheduleRefresh() {
-  if (activeMutations > 0 || performance.now() < suppressSseUntil) return;
+function scheduleRefresh(seq = Number.POSITIVE_INFINITY) {
+  if (seq <= seenSeq) return;
+  if (Number.isFinite(seq) && seq > pendingSseSeq) pendingSseSeq = seq;
+  if (activeMutations > 0) return;
   clearTimeout(sseRefreshTimer);
-  sseRefreshTimer = setTimeout(() => void refreshVisible(true), 250);
+  sseRefreshTimer = setTimeout(() => {
+    if (!Number.isFinite(seq) || pendingSseSeq > seenSeq) void refreshVisible(true);
+  }, 250);
 }
 
 function clearProtectedViews() {
@@ -1407,6 +1420,9 @@ function clearProtectedViews() {
   currentPrincipal = null;
   bumpSessionEpoch();
   clearTimeout(sseRefreshTimer);
+  seenSeq = 0;
+  pendingSseSeq = 0;
+  activeMutations = 0;
   if (sseController) {
     sseController.abort();
     sseController = null;
@@ -1492,7 +1508,11 @@ async function connectSse(expectedEpoch = sessionEpoch) {
         buf = frames.pop() || "";
         for (const frame of frames) {
           if (!isSessionCurrent(expectedEpoch)) break;
-          if (frame.includes("event: upsert") || frame.includes("event: purge")) scheduleRefresh();
+          if (frame.includes("event: upsert") || frame.includes("event: purge")) {
+            const idMatch = frame.match(/^id:\s*(\d+)$/m);
+            const seq = idMatch ? Number(idMatch[1]) : Number.POSITIVE_INFINITY;
+            scheduleRefresh(seq);
+          }
         }
       }
     }
@@ -1595,15 +1615,17 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
-    if (out.artifact) suppressSseUntil = performance.now() + 600;
     clearTimeout(sseRefreshTimer);
     await refreshVisible(true);
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`, "error");
   } finally {
-    activeMutations--;
+    activeMutations = Math.max(0, activeMutations - 1);
     submitBtn?.removeAttribute("aria-busy");
+    if (activeMutations === 0 && pendingSseSeq > seenSeq && isSessionCurrent(epoch)) {
+      scheduleRefresh(pendingSseSeq);
+    }
   }
 });
 

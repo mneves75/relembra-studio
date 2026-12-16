@@ -8,18 +8,18 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ### Performance & Wire Bytes
 
-- Negotiate Brotli (`q=5`) and gzip compression on API JSON payloads `>= 256` bytes (`Vary: Accept-Encoding`) and serve pre-compressed static UI assets (`BROTLI_MODE_TEXT` quality 11 / gzip level 9) from an in-memory startup cache (`src/server/assets.ts`), reducing 100-source Chrome flow wire transfers from `146,059 B` to `62,707 B` (`-57.1%` total, `-64.3%` rx).
-- Cache prepared SQLite statements per connection in `StudioDatabase`, project slim summary rows for `/api/overview` and `/api/inbox` without loading unrendered item/span bodies, pass `includeText: false` on structured search queries, and coalesce self-triggered SSE refreshes after capture mutations (`26 -> 25` requests).
+- Negotiate Brotli (`q=4`) and gzip compression on API JSON payloads (`Vary: Accept-Encoding`, compressing at `>= 256` bytes or when `identity;q=0` forbids uncompressed responses and returning `406` when no acceptable encoding exists) and lazily compress and cache static UI assets (`BROTLI_MODE_TEXT` quality 11 / gzip level 9) in memory on first request (`src/server/assets.ts`), reducing 100-source Chrome flow wire transfers from `146,059 B` to `63,076 B` (`-56.8%` total, `-64.0%` rx).
+- Cache prepared SQLite statements per connection in `StudioDatabase`, project slim summary rows for `/api/overview` and `/api/inbox` without loading unrendered item/span bodies, pass `includeText: false` on structured search queries, and coalesce self-triggered SSE refreshes using monotonic `id:` / `X-Event-Seq` watermarks (`26 -> 25` requests) without dropping concurrent external updates.
 
 ### UI, Accessibility & Zero Layout Shifts
 
 - Integrate `@ui-sdk/core` primitives (`prepareAnnouncements`, `announce`, `bindLayer`, `isComposing`, `matchesShortcut`) across workspace tabs, mobile navigation disclosure, IME-safe shortcuts, and live screen-reader announcements; verify ARIA/keyboard behavior across workspace tabs and mobile drawers (`scripts/ui-patterns.js`).
 - Add native `<dialog>` transitions via `@starting-style`, `transition-behavior: allow-discrete`, and `overlay` behind `prefers-reduced-motion`.
-- Eliminate all measured CLS shifts across load, slow-network hydration, and interactions at `375 px` and `1440 px` (`scrollbar-gutter: stable` on scroll containers, reserved 2-line validation track under `#purge-token-input`, pre-rendered 8-slot `#eval-summary`, `visibility: hidden` count badge reservation, `font-variant-numeric: tabular-nums`, and top-aligned search bar); fix `measure-ui.mjs` overflow calculation to use `documentElement.clientWidth` for classic scrollbar gutters on Linux.
+- Eliminate all measured CLS shifts across load, slow-network hydration, and interactions at `375 px` and `1440 px` (`scrollbar-gutter: stable` on scroll containers, reserved 2-line validation track under `#purge-token-input`, pre-rendered 8-slot `#eval-summary`, `visibility: hidden` count badge reservation, `font-variant-numeric: tabular-nums`, and top-aligned search bar); fix `measure-ui.mjs` overflow calculation to clamp classic 15 px `scrollbar-gutter: stable` gutters against `clientWidth` and `document.body.scrollWidth - document.body.clientWidth`.
 
 ### Formal Verification, Properties & Maintainability
 
-- Formalize `IngestJob`, `PurgeLifecycle`, and `MemberAccess` TLA+ state machines alongside existing models and verify all 6 models plus negative controls with EveryState `0.4.9`; harden state-transition SQL guards, cancel-vs-commit races, member grant refresh before commit, and `wal_scrub` checkpoint ordering (`docs/formal/README.md`).
+- Formalize `IngestJob`, `PurgeLifecycle`, and `MemberAccess` TLA+ state machines alongside existing models and verify all 6 models plus negative controls with EveryState `0.4.12`; harden state-transition SQL guards, cancel-vs-commit races, member grant refresh before commit, and `wal_scrub` checkpoint ordering (`docs/formal/README.md`).
 - Deduplicate repetitive HTTP route/header parsing, UI async action handlers, and DB helper logic (`src/server/http.ts`, `src/ui/app.js`, `src/db/hub.ts`), and add mutation-verified property tests in `test/properties-hub.test.ts` documented in `docs/bug-properties.md`.
 - Update dev tooling and CI (`@biomejs/biome` `2.6.11`, `actions/setup-node` `v7.2.0`) and tighten UI transfer budgets (`docs/performance.md`).
 

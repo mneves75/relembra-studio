@@ -33,6 +33,11 @@ export class SseBroker {
   private readonly clients = new Map<string, SseClient>();
   private readonly heartbeat: ReturnType<typeof setInterval>;
   private readonly beforePublish: (() => void) | undefined;
+  private seq = 0;
+
+  currentSeq(): number {
+    return this.seq;
+  }
 
   constructor(options: SseBrokerOptions = {}) {
     this.beforePublish = options.beforePublish;
@@ -116,6 +121,7 @@ export class SseBroker {
 
   publish(msg: SseEventMessage): void {
     this.beforePublish?.();
+    const seq = ++this.seq;
     for (const client of this.clients.values()) {
       let allowed = false;
       if (msg.ownerOnly === true) {
@@ -139,14 +145,16 @@ export class SseBroker {
                 entityKind: msg.entityKind,
                 data: msg.data,
               },
+          seq,
         );
       }
     }
   }
 
-  private sendRaw(client: SseClient, event: string, data: unknown): void {
+  private sendRaw(client: SseClient, event: string, data: unknown, seq?: number): void {
     try {
-      client.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      const prefix = seq !== undefined ? `id: ${seq}\n` : "";
+      client.res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     } catch {
       this.clients.delete(client.id);
     }

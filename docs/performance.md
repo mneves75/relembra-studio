@@ -7,19 +7,19 @@ Compared against the `0.6.1` baseline (`98f7425`, matching `0.5.0` on wire metri
 | 100 initial sources | 0.6.1 (baseline) | 0.7.0 | Change |
 | --- | ---: | ---: | ---: |
 | Cold requests | 7 | 7 | 0% |
-| Cold bytes sent + received (desktop) | 4,436 + 27,021 | 4,436 + 27,539 | +1.6% (`@ui-sdk/core` in bundle) |
+| Cold bytes sent + received (desktop) | 4,436 + 27,021 | 4,436 + 27,707 | +2.2% (`@ui-sdk/core` + SSE watermarks) |
 | Full requests | 26 | 25 | -1 req |
-| Full bytes sent + received (desktop) | 17,317 + 128,742 | 16,699 + 46,008 | **-57.1%** (**-64.3% rx**) |
-| Full bytes sent + received (375 px) | 17,317 + 128,755 | 16,699 + 46,018 | **-57.1%** (**-64.3% rx**) |
+| Full bytes sent + received (desktop) | 17,317 + 128,742 | 16,699 + 46,377 | **-56.8%** (**-64.0% rx**) |
+| Full bytes sent + received (375 px) | 17,317 + 128,755 | 16,699 + 46,386 | **-56.8%** (**-64.0% rx**) |
 | Ready, 375 × 812 | 2,473 ms | 2,535 ms | +62 ms |
-| Ready, 1440 × 900 | 2,417 ms | 2,528 ms | +111 ms |
+| Ready, 1440 × 900 | 2,417 ms | 2,533 ms | +116 ms |
 | First contentful paint, phone | 1,164 ms | 1,084 ms | **-6.9%** |
-| First contentful paint, desktop | 1,168 ms | 1,080 ms | **-7.5%** |
+| First contentful paint, desktop | 1,168 ms | 1,088 ms | **-6.8%** |
 
-An empty workspace start used `16,699 + 37,197 = 53,896` bytes (`1440 px`, down from `56,624`). The manual used `3,108 + 20,358 = 23,466` bytes (down from `25,187`).
+An empty workspace start used `16,699 + 37,576 = 54,275` bytes (`1440 px`, down from `56,624`). The manual used `3,108 + 20,358 = 23,466` bytes (down from `25,187`).
 
-- **Wire compression & payload slimming:** API JSON responses `>= 256` bytes negotiate Brotli (`q=5`) and gzip (`Vary: Accept-Encoding`), leaving small `/api/health` responses uncompressed. Static UI assets use one-time in-memory Brotli (`q=11`, text mode) and gzip (`level=9`) in [assets.ts](../src/server/assets.ts). `/api/overview` and `/api/inbox` read slim SQL summary projections without unrendered item/span bodies, and search requests pass `includeText: false` to `/api/relembra/find` when displaying structured cards.
-- **SSE mutation coalescing:** `ingest-form` increments `activeMutations` before `POST /api/ingest` and extends `suppressSseUntil` after completion so self-triggered upserts do not schedule a duplicate `/api/inbox` + `/api/overview` refresh (`26 -> 25` requests).
+- **Wire compression & payload slimming:** API JSON responses negotiate Brotli (`q=4`) and gzip (`Vary: Accept-Encoding`), compressing at `>= 256` bytes or when `identity;q=0` rejects uncompressed payloads and returning `406` when no acceptable encoding exists, while leaving small `/api/health` responses uncompressed by default. Static UI assets lazily compress on first request and stay cached in memory (`BROTLI_MODE_TEXT` quality 11 and gzip level 9) in [assets.ts](../src/server/assets.ts). `/api/overview` and `/api/inbox` read slim SQL summary projections without unrendered item/span bodies, and search requests pass `includeText: false` to `/api/relembra/find` when displaying structured cards.
+- **SSE mutation coalescing:** Published SSE frames emit monotonic `id: <seq>` sequence numbers while panel/list `GET` endpoints return an `X-Event-Seq` snapshot header taken right before reading SQLite. During `POST /api/ingest`, `app.js` holds `activeMutations` without dropping newer sequence numbers in `pendingSseSeq`, advancing `seenSeq` from refreshed snapshots so self-triggered upserts avoid a duplicate refresh (`26 -> 25` requests) while concurrent external updates still refresh cleanly.
 - **UI SDK & Modern Web standards:** `src/ui/app.js` uses `@ui-sdk/core` (`prepareAnnouncements`, `announce`, `bindLayer`, `isComposing`, `matchesShortcut`) and `checkPattern` verifies the workspace tabs, mobile navigation disclosure, and manual TOC disclosure. Dialogs use native CSS `@starting-style`, `transition-behavior: allow-discrete`, and `overlay` behind `prefers-reduced-motion`.
 - **Root-cause layout-shift fixes (all recorded shifts = 0, overflow = 0):**
   - **Scrollbars & containers:** Added `scrollbar-gutter: stable` on `html`, `.stage .table-wrap`, `#search-results-list`, `#dossiers-list`, `#matrices-list`, `#facts-list`, and mobile `.manual-rail`, plus uniform scrollable heights on `.stage .table-wrap` and `#matrices-list`.

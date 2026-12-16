@@ -187,20 +187,31 @@ function sendJson(
   acceptEncoding?: string,
 ): void {
   applySecurityHeaders(res);
+  const coding = acceptEncoding !== undefined ? encodingFor(acceptEncoding) : "identity";
+  if (coding === null) {
+    res.writeHead(406, {
+      "Cache-Control": "no-store",
+      Vary: "Accept-Encoding",
+      ...extraHeaders,
+    });
+    res.end();
+    return;
+  }
   const raw = Buffer.from(JSON.stringify(body), "utf8");
-  const coding =
-    raw.length >= 256 && acceptEncoding !== undefined ? encodingFor(acceptEncoding) : "identity";
+  const identityAllowed =
+    acceptEncoding === undefined ||
+    encodingFor(`${acceptEncoding}, br;q=0, gzip;q=0`) === "identity";
   let wire: Buffer = raw;
   let contentEncoding: "br" | "gzip" | undefined;
-  if (coding === "br") {
+  if (coding === "br" && (raw.length >= 256 || !identityAllowed)) {
     const br = brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } });
-    if (br.length < raw.length) {
+    if (br.length < raw.length || !identityAllowed) {
       wire = br;
       contentEncoding = "br";
     }
-  } else if (coding === "gzip") {
+  } else if (coding === "gzip" && (raw.length >= 256 || !identityAllowed)) {
     const gz = gzipSync(raw);
-    if (gz.length < raw.length) {
+    if (gz.length < raw.length || !identityAllowed) {
       wire = gz;
       contentEncoding = "gzip";
     }
@@ -395,6 +406,10 @@ export async function startStudioHttpServer(
       body: unknown,
       extraHeaders?: Readonly<Record<string, string>>,
     ) => sendJson(res, status, body, extraHeaders, req.headers["accept-encoding"]);
+    const replySnapshotJson = (load: () => unknown) => {
+      const snapshotSeq = sse.currentSeq();
+      replyJson(200, load(), { "X-Event-Seq": String(snapshotSeq) });
+    };
     try {
       const rawHost = req.headers["host"];
       const viaPublic =
@@ -630,12 +645,12 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/overview") {
-        replyJson(200, overview(options.hub, principal));
+        replySnapshotJson(() => overview(options.hub, principal));
         return;
       }
 
       if (method === "GET" && pathname === "/api/inbox") {
-        replyJson(200, {
+        replySnapshotJson(() => ({
           jobs: options.hub.listJobSummaries(principal).map((job) => ({
             taskId: job.taskId,
             scope: job.scope,
@@ -654,18 +669,19 @@ export async function startStudioHttpServer(
             license: item.licenseSpdx || item.cleanRoomTier,
             freshnessStatus: item.freshnessStatus,
           })),
-        });
+        }));
         return;
       }
 
       if (method === "GET" && pathname === "/api/artifacts") {
         const scope = urlObj.searchParams.get("scope");
         const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
-        const artifacts = options.hub.listArtifacts(principal, {
-          scopes: scope ? [scope] : undefined,
-          limit: Number.isFinite(limit) ? limit : 100,
-        });
-        replyJson(200, { artifacts });
+        replySnapshotJson(() => ({
+          artifacts: options.hub.listArtifacts(principal, {
+            scopes: scope ? [scope] : undefined,
+            limit: Number.isFinite(limit) ? limit : 100,
+          }),
+        }));
         return;
       }
 
@@ -693,7 +709,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/jobs") {
-        replyJson(200, { jobs: options.hub.listJobs(principal, 100) });
+        replySnapshotJson(() => ({ jobs: options.hub.listJobs(principal, 100) }));
         return;
       }
 
@@ -777,7 +793,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/dossiers") {
-        replyJson(200, { dossiers: options.hub.listDossiers(principal) });
+        replySnapshotJson(() => ({ dossiers: options.hub.listDossiers(principal) }));
         return;
       }
 
@@ -802,7 +818,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/matrices") {
-        replyJson(200, { matrices: options.hub.listComparisonMatrices(principal) });
+        replySnapshotJson(() => ({ matrices: options.hub.listComparisonMatrices(principal) }));
         return;
       }
 
@@ -821,7 +837,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/facts") {
-        replyJson(200, { facts: options.hub.listProposedFacts(principal) });
+        replySnapshotJson(() => ({ facts: options.hub.listProposedFacts(principal) }));
         return;
       }
 
@@ -868,7 +884,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/policies") {
-        replyJson(200, { policies: options.hub.listScopePolicies(principal) });
+        replySnapshotJson(() => ({ policies: options.hub.listScopePolicies(principal) }));
         return;
       }
 
@@ -898,10 +914,10 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        replyJson(200, {
+        replySnapshotJson(() => ({
           audit: options.hub.listAuditReads(principal, 100),
           securityEvents: options.hub.listSecurityEvents(principal, 100),
-        });
+        }));
         return;
       }
 
@@ -936,17 +952,17 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/cemetery") {
-        replyJson(200, {
+        replySnapshotJson(() => ({
           stats: options.hub.getCemeteryStats(principal),
           purgeTrail: options.hub.getDerivedPurgeTrail(principal),
-        });
+        }));
         return;
       }
 
       if (method === "GET" && pathname === "/api/eval/runs") {
         requireOwner(principal);
         const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
-        replyJson(200, { runs: lister(options.hub) });
+        replySnapshotJson(() => ({ runs: lister(options.hub) }));
         return;
       }
 
