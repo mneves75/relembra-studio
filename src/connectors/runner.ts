@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import { OpConflictError, ScopeDeniedError } from "relembra";
 import { sha256Hex } from "../db/chunker.js";
+import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
@@ -153,7 +154,7 @@ export class IngestJobRunner {
   }
 
   getJob(principal: StudioPrincipal, taskId: string): IngestJob | undefined {
-    const row = this.hub.db.prepare("SELECT * FROM ingest_job WHERE task_id = ?").get(taskId) as
+    const row = cachedStmt(this.hub.db, "SELECT * FROM ingest_job WHERE task_id = ?").get(taskId) as
       | Record<string, unknown>
       | undefined;
     if (!row) return undefined;
@@ -183,13 +184,12 @@ export class IngestJobRunner {
       this.releaseJobSlot(taskId);
     }
     const now = Date.now();
-    const cancelled = this.hub.db
-      .prepare(
-        `UPDATE ingest_job
-         SET state = 'cancelled', stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
-         WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
-      )
-      .run(now, taskId);
+    const cancelled = cachedStmt(
+      this.hub.db,
+      `UPDATE ingest_job
+       SET state = 'cancelled', stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
+       WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
+    ).run(now, taskId);
     if (cancelled.changes === 1) {
       this.onEvent?.({
         kind: "job_upsert",
@@ -297,9 +297,10 @@ export class IngestJobRunner {
         req.expectedLastModified,
       ]),
     );
-    const existingOpJob = this.hub.db
-      .prepare("SELECT * FROM ingest_job WHERE principal_id = ? AND op_id = ?")
-      .get(principal.id, req.opId) as Record<string, unknown> | undefined;
+    const existingOpJob = cachedStmt(
+      this.hub.db,
+      "SELECT * FROM ingest_job WHERE principal_id = ? AND op_id = ?",
+    ).get(principal.id, req.opId) as Record<string, unknown> | undefined;
     if (existingOpJob) {
       // Older jobs lack the input needed to establish that a retry is identical.
       if (existingOpJob["request_hash"] !== requestHash) throw new OpConflictError();
@@ -535,9 +536,10 @@ export class IngestJobRunner {
 
         const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
         if (!committer) throw new ScopeDeniedError("write");
-        const latestBeforeCommit = this.hub.db
-          .prepare("SELECT state FROM ingest_job WHERE task_id = ?")
-          .get(taskId) as { state: JobState } | undefined;
+        const latestBeforeCommit = cachedStmt(
+          this.hub.db,
+          "SELECT state FROM ingest_job WHERE task_id = ?",
+        ).get(taskId) as { state: JobState } | undefined;
         if (controller.signal.aborted || latestBeforeCommit?.state !== "working") {
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
@@ -554,28 +556,27 @@ export class IngestJobRunner {
           ssrfPolicyOk: extracted.ssrfPolicyOk,
         });
 
-        const completed = this.hub.db
-          .prepare(
-            `UPDATE ingest_job
+        const completed = cachedStmt(
+          this.hub.db,
+          `UPDATE ingest_job
            SET state = 'completed', progress_pct = 100, stage = 'indexed',
                artifact_id = ?, capture_event_id = ?, extractor_used = ?,
                ssrf_policy_ok = ?, result_json = ?, updated_at = ?
            WHERE task_id = ? AND state = 'working'`,
-          )
-          .run(
-            ingested.artifact.id,
-            ingested.captureEvent.id,
-            extracted.extractorUsed,
-            extracted.ssrfPolicyOk ? 1 : 0,
-            JSON.stringify({
-              artifactId: ingested.artifact.id,
-              canonicalKey: ingested.artifact.canonicalKey,
-              spanCount: ingested.spanCount,
-              secretsBlocked: ingested.secretsBlocked,
-            }),
-            Date.now(),
-            taskId,
-          );
+        ).run(
+          ingested.artifact.id,
+          ingested.captureEvent.id,
+          extracted.extractorUsed,
+          extracted.ssrfPolicyOk ? 1 : 0,
+          JSON.stringify({
+            artifactId: ingested.artifact.id,
+            canonicalKey: ingested.artifact.canonicalKey,
+            spanCount: ingested.spanCount,
+            secretsBlocked: ingested.secretsBlocked,
+          }),
+          Date.now(),
+          taskId,
+        );
 
         if (completed.changes === 1) {
           this.onEvent?.({
@@ -674,11 +675,10 @@ export class IngestJobRunner {
   }
 
   private updateProgress(taskId: string, state: JobState, pct: number, stage: string): boolean {
-    const res = this.hub.db
-      .prepare(
-        "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
-      )
-      .run(state, pct, stage, Date.now(), taskId);
+    const res = cachedStmt(
+      this.hub.db,
+      "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
+    ).run(state, pct, stage, Date.now(), taskId);
     return res.changes === 1;
   }
 

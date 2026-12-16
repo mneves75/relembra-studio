@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
-function encodingFor(accept = "") {
+export function encodingFor(accept = "") {
   const weights = new Map<string, number>();
   for (const item of accept.toLowerCase().split(",")) {
     const [name, parameter] = item.split(";").map((part) => part.trim());

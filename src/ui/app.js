@@ -1376,8 +1376,11 @@ async function connectSession() {
 // ---------------------------------------------------------------- Live updates
 let sseController = null;
 let sseRefreshTimer = 0;
+let suppressSseUntil = 0;
+let activeMutations = 0;
 
 function scheduleRefresh() {
+  if (activeMutations > 0 || performance.now() < suppressSseUntil) return;
   clearTimeout(sseRefreshTimer);
   sseRefreshTimer = setTimeout(() => void refreshVisible(true), 250);
 }
@@ -1553,6 +1556,8 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const submitBtn = ev.submitter instanceof HTMLButtonElement ? ev.submitter : null;
   submitBtn?.setAttribute("aria-busy", "true");
   const epoch = sessionEpoch;
+  activeMutations++;
+  clearTimeout(sseRefreshTimer);
   try {
     const out = await apiFetch("/api/ingest", {
       method: "POST",
@@ -1573,11 +1578,14 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
-    await refreshVisible();
+    if (out.artifact) suppressSseUntil = performance.now() + 600;
+    clearTimeout(sseRefreshTimer);
+    await refreshVisible(true);
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`, "error");
   } finally {
+    activeMutations--;
     submitBtn?.removeAttribute("aria-busy");
   }
 });
@@ -1608,7 +1616,11 @@ document.getElementById("search-form")?.addEventListener("submit", async (ev) =>
       }),
       apiFetch("/api/relembra/find", {
         method: "POST",
-        body: JSON.stringify({ query, ...(scopeVal ? { scope: scopeVal } : {}) }),
+        body: JSON.stringify({
+          query,
+          ...(scopeVal ? { scope: scopeVal } : {}),
+          includeText: false,
+        }),
       }),
     ]);
     if (!isSessionCurrent(epoch)) return;
