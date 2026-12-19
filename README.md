@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.7.0`)
+# Relembra Studio (`v0.7.1`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
 
@@ -20,7 +20,7 @@ bun run build
 node dist/cli/main.js --version
 ```
 
-Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.7.0`.
+Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.7.1`.
 
 Conectar diretamente ao banco atual do `relembra` (`~/.relembra/relembra.db`) mantendo o cofre de snapshots separado em `~/.relembra-studio/vault`, e abrir o Google Chrome autenticado via código descartável de 60 s sem imprimir tokens em stdout:
 

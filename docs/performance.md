@@ -1,5 +1,26 @@
 # Studio performance and layout stability
 
+## 0.7.1 console
+
+After a frozen install and build with Bun 1.5.0, run `bun run measure:ui 3` and
+`UI_SEED_COUNT=100 bun run measure:ui 3` in uncached Chrome. The same throttling
+as 0.7.0 applies. Each row reports three-run medians. Both fixtures ran concurrently
+on the same host, so small timing differences may reflect machine load.
+
+| Sources | Width (px) | Cold HTTP bytes | Full HTTP bytes | Full requests | Ready (ms) | First contentful paint (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 375 | 31652 | 54033 | 25 | 2524 | 1084 |
+| 0 | 1440 | 31652 | 54038 | 25 | 2476 | 1064 |
+| 100 | 375 | 31908 | 62807 | 25 | 2533 | 1088 |
+| 100 | 1440 | 31906 | 62777 | 25 | 2512 | 1064 |
+
+All twelve runs recorded zero shifts and zero horizontal overflow. After the timed
+flow, the first run at each width holds the overview request until a second writer
+saves a note after the inbox snapshot. The earlier console missed that event.
+The check now requires a newer inbox response, the note visible in the inbox,
+and just one overview read. A response from one resource cannot acknowledge events
+on behalf of another. See [SnapshotCoverage](formal/README.md).
+
 ## 0.7.0 console
 
 Compared against the `0.6.1` baseline (`98f7425`, matching `0.5.0` on wire metrics) using the same uncached Chrome configuration (`400 ms` RTT, `500 kbit/s` down, `250 kbit/s` up, 3 runs per viewport). Each cell is the median of three runs per width.

@@ -1,6 +1,6 @@
 {
   "name": "relembra-studio",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
   "license": "MIT",
   "author": "mneves75",
@@ -40,10 +40,10 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "@types/node": "26.6.12",
-    "@ui-sdk/core": "0.1.0-beta.25",
-    "playwright-core": "1.66.0",
-    "typescript": "7.0.2"
+    "@ui-sdk/core": "0.1.0-beta.26",
+    "playwright-core": "1.66.1",
+    "typescript": "7.1.2"
   }
 }

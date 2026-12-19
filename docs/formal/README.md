@@ -2,17 +2,19 @@
 
 ## What was checked
 
-Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.12 from the repository root.
-Each normal config must exit 0. Each negative control disables one guard and must exit 12.
+Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.13 from the repository root.
+Each normal config must exit 0. Negative controls must exit 12 for an invariant or 13 for an action property.
 
 ```sh
-for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess; do
+for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess SnapshotCoverage; do
   file="docs/formal/$model"
   everystate -workers 1 -config "$file.cfg" "$file.tla" || exit 1
   for control in "$file"-*.cfg; do
     result=0
     everystate -workers 1 -config "$control" "$file.tla" || result=$?
-    test "$result" = 12 || exit 1
+    expected=12
+    if [ "$control" = docs/formal/SnapshotCoverage-stale.cfg ]; then expected=13; fi
+    test "$result" = "$expected" || exit 1
   done
 done
 env -u NODE_OPTIONS bun test test/properties-hub.test.ts
@@ -22,10 +24,17 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | --- | --- | ---: | ---: | --- |
 | FactReview | One fact, two reviewers, unacknowledged commit, recovery, source hiding | 27 / 16 | 5 | Start A → start B leaves both promotions running |
 | PanelRefresh | One resource, two successive sessions, one late request, success or failure | 127 / 36 | 8 | Refresh → replace session → finish old request displays old data |
+| SnapshotCoverage | Two resources, two event numbers, a current submission and one late completion | 217 / 84 | 8 | A newer response suppresses the other read (`ExactReads`). An old completion releases a new session’s mutation (`NoForeignFinish`). |
 | ItemRevision | One logical item, five revisions, one or two occurrences per capture | 775 / 543 | 11 | Reserve draft → capture reuses its number. Two occurrences leave the primary on the first. A historical query returns a draft. |
 | IngestJob | One ingest job, cancel race, pause/input-required, abort cleanup, rate-limit slot | 19 / 10 | 4 | Cancel while worker extracts → late worker commits artifact over cancelled job (`CancelledIsFinal`) |
 | PurgeLifecycle | One artifact purge lifecycle: plan, redact, delete, shred, VACUUM+truncate, wal_scrub | 22 / 12 | 7 | Shred before SQLite delete (`DeleteBeforeShred`); advance `wal_scrub.scrubbed` before `[0,0,0]` WAL truncate (`ScrubAfterTruncate`) |
 | MemberAccess | Active/disabled/removed member lifecycle, bearer token, ticket, grant, in-flight job refresh | 132 / 32 | 8 | Disable/remove without dropping credentials (`DisabledOrRemovedHasNoCreds`); commit without re-checking member/grant (`NoCommitAfterRevoke`) |
+
+The console stores each resource’s lowest response sequence when its loader succeeds.
+For event 2, a badge response at 2 and an inbox at 1 require only the inbox again.
+The model follows the dispatch decision. The seeded property separately checks how
+multiple responses become one sequence, including a rejected read. Browser checks
+exercise a second writer after the first inbox response and before the badge response.
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
