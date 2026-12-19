@@ -82,6 +82,8 @@ const STATIC_MIME: Readonly<Record<string, string>> = {
   "/index.html": "text/html; charset=utf-8",
   "/styles.css": "text/css; charset=utf-8",
   "/app.js": "application/javascript; charset=utf-8",
+  "/doc-inspector.js": "application/javascript; charset=utf-8",
+  "/doc-inspector.css": "text/css; charset=utf-8",
   "/theme-init.js": "application/javascript; charset=utf-8",
   "/manual.html": "text/html; charset=utf-8",
   "/manual.css": "text/css; charset=utf-8",
@@ -139,6 +141,23 @@ function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
   };
 }
 
+function parseOptionalNonNegInt(body: Record<string, unknown>, key: string): number | undefined {
+  if (!(key in body) || body[key] === undefined) return undefined;
+  const val = body[key];
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    throw new RangeError(`${key} must be a non-negative integer`);
+  }
+  return val;
+}
+
+function parseRequiredPosInt(body: Record<string, unknown>, key: string): number {
+  const val = body[key];
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
+    throw new RangeError(`${key} must be a positive integer`);
+  }
+  return val;
+}
+
 function overview(hub: StudioHub, principal: StudioPrincipal) {
   const artifacts = hub.listArtifactSummaries(principal);
   const jobs = hub.listJobSummaries(principal);
@@ -147,9 +166,11 @@ function overview(hub: StudioHub, principal: StudioPrincipal) {
   );
   const failed = jobs.filter((j) => j.state === "failed");
   const proposed = hub.listFactSummaries(principal);
-  const fact =
-    principal.actorKind === "human" && principal.trustCeiling === "owner" ? proposed[0] : undefined;
-  const job = fact ? undefined : (failed[0] ?? active[0]);
+  const openDraftsInfo = hub.getOpenDraftOverview(principal);
+  const ownerRole = principal.actorKind === "human" && principal.trustCeiling === "owner";
+  const fact = ownerRole ? proposed[0] : undefined;
+  const draft = !fact && ownerRole ? openDraftsInfo.first : undefined;
+  const job = fact || draft ? undefined : (failed[0] ?? active[0]);
   return {
     stats: memoryStats(hub, principal),
     total: artifacts.length,
@@ -166,6 +187,16 @@ function overview(hub: StudioHub, principal: StudioPrincipal) {
     active: active.length,
     failed: failed.length,
     proposed: proposed.length,
+    ...(openDraftsInfo.count > 0 ? { openDrafts: openDraftsInfo.count } : {}),
+    draft:
+      draft &&
+      ({
+        itemId: draft.itemId,
+        artifactId: draft.artifactId,
+        scope: draft.scope,
+        path: draft.path ?? draft.canonicalKey,
+        title: draft.title,
+      } as const),
     job: job && {
       scope: job.scope,
       submittedUrl: job.submittedUrl,
@@ -669,7 +700,194 @@ export async function startStudioHttpServer(
             license: item.licenseSpdx || item.cleanRoomTier,
             freshnessStatus: item.freshnessStatus,
           })),
+          drafts: options.hub.listDocumentDrafts(principal).map((d) => ({
+            itemId: d.itemId,
+            artifactId: d.artifactId,
+            scope: d.scope,
+            path: d.path ?? d.canonicalKey,
+            title: d.title,
+            draftRevision: d.draftRevision,
+            basedOnRevision: d.basedOnRevision,
+            currentHeadRevision: d.currentHeadRevision,
+            staleBase: d.staleBase,
+            proposedBy: d.proposedBy,
+            whySaved: d.whySaved,
+            addedLines: d.addedLines,
+            removedLines: d.removedLines,
+          })),
         }));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/docs") {
+        const scope = urlObj.searchParams.get("scope") ?? undefined;
+        const prefix = urlObj.searchParams.get("prefix") ?? undefined;
+        const limit = Number.parseInt(urlObj.searchParams.get("limit") ?? "100", 10);
+        replySnapshotJson(() => ({
+          documents: options.hub.listLivingDocuments(principal, {
+            scopes: scope ? [scope] : undefined,
+            prefix,
+            limit: Number.isFinite(limit) ? limit : 100,
+          }),
+        }));
+        return;
+      }
+
+      if (
+        method === "GET" &&
+        pathname.startsWith("/api/artifacts/") &&
+        pathname.endsWith("/revisions")
+      ) {
+        const artifactId = segmentBetween(pathname, "/api/artifacts/", "/revisions");
+        replySnapshotJson(() => options.hub.listArtifactRevisions(principal, { artifactId }));
+        return;
+      }
+
+      if (
+        method === "GET" &&
+        pathname.startsWith("/api/artifacts/") &&
+        pathname.endsWith("/diff")
+      ) {
+        const artifactId = segmentBetween(pathname, "/api/artifacts/", "/diff");
+        const fromParam = urlObj.searchParams.get("from");
+        const toParam = urlObj.searchParams.get("to");
+        const draftItemId = urlObj.searchParams.get("draftItemId") ?? undefined;
+        let fromRevision: number | undefined;
+        if (fromParam !== null && fromParam !== "") {
+          if (!/^\d+$/.test(fromParam)) {
+            replyJson(400, { error: "invalid_from_revision" });
+            return;
+          }
+          fromRevision = Number.parseInt(fromParam, 10);
+        }
+        let toRevision: number | undefined;
+        if (toParam !== null && toParam !== "") {
+          if (!/^\d+$/.test(toParam) || Number.parseInt(toParam, 10) < 1) {
+            replyJson(400, { error: "invalid_to_revision" });
+            return;
+          }
+          toRevision = Number.parseInt(toParam, 10);
+        }
+        replyJson(200, {
+          diff: options.hub.diffArtifactRevisions(
+            principal,
+            { artifactId },
+            { fromRevision, toRevision, draftItemId },
+          ),
+        });
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname.startsWith("/api/artifacts/") &&
+        pathname.endsWith("/rollback")
+      ) {
+        const artifactId = segmentBetween(pathname, "/api/artifacts/", "/rollback");
+        const body = await readJsonBody(req);
+        const out = options.hub.rollbackArtifactRevision(principal, {
+          artifactId,
+          toRevision: parseRequiredPosInt(body, "toRevision"),
+          whySaved: String(body["whySaved"] ?? ""),
+          expectedRevision: parseOptionalNonNegInt(body, "expectedRevision"),
+          opId: trimmedString(body, "opId"),
+        });
+        sse.publish({
+          event: "upsert",
+          scope: out.artifact.scope,
+          entityKind: "artifact_upsert",
+          data: { id: out.artifact.id },
+        });
+        replyJson(200, out);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/drafts") {
+        const scope = urlObj.searchParams.get("scope") ?? undefined;
+        const artifactId = urlObj.searchParams.get("artifactId") ?? undefined;
+        replySnapshotJson(() => ({
+          drafts: options.hub.listDocumentDrafts(principal, {
+            scopes: scope ? [scope] : undefined,
+            artifactId,
+          }),
+        }));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/drafts") {
+        const body = await readJsonBody(req);
+        if (body["docPath"] !== undefined && typeof body["docPath"] !== "string") {
+          throw new RangeError("docPath must be a string");
+        }
+        const reqScope = String(body["scope"] ?? principal.writable[0] ?? "research/global");
+        const opId = String(
+          body["opId"] ?? `webdraft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        );
+        const out = options.hub.proposeDocumentDraft(principal, {
+          scope: reqScope,
+          docPath: String(body["docPath"] ?? ""),
+          title: trimmedString(body, "title"),
+          text: typeof body["text"] === "string" ? body["text"] : "",
+          whySaved: String(body["whySaved"] ?? ""),
+          expectedRevision: parseOptionalNonNegInt(body, "expectedRevision"),
+          taskContext: trimmedString(body, "taskContext"),
+          tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
+          opId,
+        });
+        sse.publish({
+          event: "upsert",
+          scope: out.artifact.scope,
+          entityKind: "draft",
+          data: { id: out.draft.itemId, artifactId: out.artifact.id },
+        });
+        replyJson(201, out);
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname.startsWith("/api/drafts/") &&
+        pathname.endsWith("/publish")
+      ) {
+        const draftItemId = segmentBetween(pathname, "/api/drafts/", "/publish");
+        const body = await readJsonBody(req);
+        const out = options.hub.publishDocumentDraft(principal, {
+          draftItemId,
+          expectedRevision: parseOptionalNonNegInt(body, "expectedRevision"),
+          force: body["force"] === true,
+          whySaved: trimmedString(body, "whySaved"),
+          opId: trimmedString(body, "opId"),
+        });
+        sse.publish({
+          event: "upsert",
+          scope: out.artifact.scope,
+          entityKind: "artifact_upsert",
+          data: { id: out.artifact.id },
+        });
+        sse.publish({
+          event: "upsert",
+          scope: out.artifact.scope,
+          entityKind: "draft",
+          data: { id: draftItemId, artifactId: out.artifact.id },
+        });
+        replyJson(200, out);
+        return;
+      }
+
+      if (
+        method === "POST" &&
+        pathname.startsWith("/api/drafts/") &&
+        pathname.endsWith("/discard")
+      ) {
+        const draftItemId = segmentBetween(pathname, "/api/drafts/", "/discard");
+        const out = options.hub.discardDocumentDraft(principal, draftItemId);
+        sse.publish({
+          event: "upsert",
+          scope: out.scope,
+          entityKind: "draft",
+          data: { id: draftItemId, artifactId: out.artifactId },
+        });
+        replyJson(200, out);
         return;
       }
 
@@ -687,13 +905,51 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/ingest") {
         const body = await readJsonBody(req);
+        if (body["docPath"] !== undefined && typeof body["docPath"] !== "string") {
+          throw new RangeError("docPath must be a string");
+        }
         const reqScope = String(body["scope"] ?? principal.writable[0] ?? "research/global");
         const opId = String(
           body["opId"] ?? `webop_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         );
+        const docPath = trimmedString(body, "docPath");
+        const expectedRevision = parseOptionalNonNegInt(body, "expectedRevision");
+        if (body["asDraft"] !== undefined && typeof body["asDraft"] !== "boolean") {
+          throw new RangeError("asDraft must be a boolean");
+        }
+        if (body["asDraft"] === true) {
+          if (!docPath) {
+            replyJson(400, {
+              error: "RangeError",
+              message: "docPath is required when proposing a draft",
+            });
+            return;
+          }
+          const out = options.hub.proposeDocumentDraft(principal, {
+            scope: reqScope,
+            docPath,
+            title: trimmedString(body, "title"),
+            text: typeof body["text"] === "string" ? body["text"] : "",
+            whySaved: String(body["whySaved"] ?? ""),
+            expectedRevision,
+            taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
+            tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
+            opId,
+          });
+          sse.publish({
+            event: "upsert",
+            scope: out.artifact.scope,
+            entityKind: "draft",
+            data: { id: out.draft.itemId, artifactId: out.artifact.id },
+          });
+          replyJson(201, out);
+          return;
+        }
         const out = await runner.submitAndWait(principal, {
           scope: reqScope,
           opId,
+          docPath,
+          expectedRevision,
           modality: typeof body["modality"] === "string" ? (body["modality"] as never) : undefined,
           url: trimmedString(body, "url"),
           filePath: trimmedString(body, "filePath"),
@@ -983,6 +1239,39 @@ export async function startStudioHttpServer(
         const scope = urlObj.searchParams.get("scope") ?? undefined;
         const rendered = await options.hub.relembra.wake(principal, scope ? { scope } : {});
         replyJson(200, rendered);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/relembra/supersede") {
+        const body = await readJsonBody(req);
+        const memoryId = trimmedString(body, "memoryId") ?? "";
+        const text = typeof body["text"] === "string" ? body["text"] : "";
+        if (!memoryId || !text.trim()) {
+          replyJson(400, {
+            error: "RangeError",
+            message: "memoryId and text are required",
+          });
+          return;
+        }
+        const mem = await options.hub.relembra.supersede(principal, {
+          memoryId,
+          text,
+          opId:
+            trimmedString(body, "opId") ??
+            `websup_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          ...(typeof body["pinned"] === "boolean" ? { pinned: body["pinned"] } : {}),
+          provenance: {
+            ...principal.provenance,
+            trust: principal.trustCeiling === "owner" ? "owner" : "agent",
+          },
+        });
+        sse.publish({
+          event: "upsert",
+          scope: mem.scope,
+          entityKind: "memory",
+          data: { id: mem.id, superseded: memoryId },
+        });
+        replyJson(200, { superseded: memoryId, memory: mem });
         return;
       }
 

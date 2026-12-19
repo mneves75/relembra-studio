@@ -22,6 +22,8 @@ const UI_ASSETS: ReadonlyArray<readonly [string, string]> = [
   ["/", "text/html"],
   ["/index.html", "text/html"],
   ["/app.js", "application/javascript"],
+  ["/doc-inspector.js", "application/javascript"],
+  ["/doc-inspector.css", "text/css"],
   ["/styles.css", "text/css"],
   ["/theme-init.js", "application/javascript"],
   ["/manual.html", "text/html"],
@@ -393,6 +395,43 @@ describe("console markup contract", () => {
         found: true,
       });
     }
+  });
+
+  test("living-doc draft UI assets stay CSP-safe and inbox/overview expose draft counts per role", async () => {
+    for (const id of ["ingest-doc-path", "ingest-as-draft", "drafts-tbody", "drafts-count"]) {
+      expect(indexHtml.split(`id="${id}"`).length - 1).toBe(1);
+    }
+    const inspectorJs = readFileSync(join(uiDir, "doc-inspector.js"), "utf8");
+    expect(inspectorJs).not.toContain("innerHTML");
+    expect(inspectorJs).toContain('href = "/doc-inspector.css"');
+    expect(inspectorJs).toContain("isOwner() && canOwn(art.scope)");
+
+    await withServer({}, async ({ hub, srv, ownerToken, memberToken }) => {
+      hub.proposeDocumentDraft(ownerPrincipal(), {
+        scope: "empresa/geral",
+        docPath: "editorial/guia.md",
+        text: "# Guia\n\nRascunho inicial.",
+        whySaved: "Testar visibilidade de rascunhos na UI por papel",
+        opId: "ui-draft-role-1",
+      });
+      const ownerOv = await rawGet(srv.port, "/api/overview", {
+        Host: `127.0.0.1:${srv.port}`,
+        Authorization: `Bearer ${ownerToken}`,
+      });
+      const memberOv = await rawGet(srv.port, "/api/overview", {
+        Host: `127.0.0.1:${srv.port}`,
+        Authorization: `Bearer ${memberToken}`,
+      });
+      expect(JSON.parse(ownerOv.body).openDrafts).toBe(1);
+      expect(JSON.parse(ownerOv.body).draft).toBeTruthy();
+      expect(JSON.parse(memberOv.body).openDrafts).toBe(1);
+      expect(JSON.parse(memberOv.body).draft).toBeFalsy();
+      const memberInbox = await rawGet(srv.port, "/api/inbox", {
+        Host: `127.0.0.1:${srv.port}`,
+        Authorization: `Bearer ${memberToken}`,
+      });
+      expect(JSON.parse(memberInbox.body).drafts.length).toBe(1);
+    });
   });
 });
 

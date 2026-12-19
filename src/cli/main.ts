@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
 import { assertValidWhySaved, StudioHub } from "../db/hub.js";
+import { normalizeDocPath } from "../docs/path.js";
+import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../docs/sync.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
@@ -119,7 +121,26 @@ Comandos:
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
   mcp [--scope research/global] [--use-relembra | --db ...]
                                                Executa transporte MCP 2026-07-28 via stdio
-  add [--url u | --text t | --file f] --why .. Captura artefato ou nota com why_saved obrigatório
+  add [--url u | --text t | --file f] --why .. [--path p] [--expected-rev n] [--draft]
+                                               Captura artefato, documento vivo ou rascunho
+  doc list [--scope s] [--prefix p]            Lista documentos vivos
+  doc put --path p (--file f | --text t) --why .. [--expected-rev n]
+                                               Cria ou atualiza documento vivo (nova revisão)
+  doc history (<artifactId> | --path p)        Mostra histórico de revisões e rascunhos
+  doc diff (<artifactId> | --path p) [--from-rev n] [--to-rev m] [--draft-id id]
+                                               Mostra diff unificado linha a linha
+  doc propose --path p (--file f | --text t) --why .. [--expected-rev n]
+                                               Propõe rascunho invisível na busca até aprovação
+  doc drafts [--scope s]                       Lista rascunhos abertos para revisão
+  doc publish <draftItemId> [--expected-rev n] [--force] [--why ..]
+                                               Aprova e publica rascunho como nova revisão
+  doc discard <draftItemId>                    Descarta rascunho aberto
+  doc rollback (<artifactId> | --path p) --to-rev n --why ..
+                                               Restaura revisão anterior como nova revisão
+  export --out <dir> [--scope s]               Exporta documentos, dossiês e memórias em Markdown
+  import-dir <dir> --why .. [--scope s] [--prefix p] [--dry-run]
+                                               Importa pasta .md/.txt de forma idempotente
+  supersede <memoryId> <texto> [--pinned]      Substitui memória curada ativa na Camada 3
   search <query> [--scope s] [--limit 10]      Busca lexical isolada com citações exatas
   brief <topic> [--scope s] [--budget 9500]    Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
@@ -195,7 +216,10 @@ async function main(): Promise<void> {
   if (gitScope && (manualScope !== undefined || hasFlag("owner"))) {
     throw new Error("--git-scope não aceita --scope ou --owner");
   }
-  if (gitScope && !["add", "search", "brief", "mcp", "mcp-config"].includes(cmd)) {
+  if (
+    gitScope &&
+    !["add", "search", "brief", "mcp", "mcp-config", "doc", "export", "import-dir"].includes(cmd)
+  ) {
     throw new Error("Este comando não aceita --git-scope");
   }
   const scope = gitScope ? await gitProjectScope() : (manualScope ?? "research/global");
@@ -268,14 +292,52 @@ async function main(): Promise<void> {
         const filePath = flag("file");
         const text = flag("text");
         const title = flag("title");
+        const docPathRaw = flag("path");
+        const expectedRevRaw = flag("expected-rev");
+        const asDraft = hasFlag("draft");
         const whySaved = flag("why") ?? flag("why-saved");
         const modality = flag("modality") as Modality | undefined;
         if (!whySaved?.trim()) {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
         assertValidWhySaved(whySaved);
+        const docPath = docPathRaw !== undefined ? normalizeDocPath(docPathRaw) : undefined;
+        if (docPath !== undefined && url?.trim()) {
+          throw new RangeError("docPath cannot be combined with url");
+        }
+        if (expectedRevRaw !== undefined && !/^\d+$/.test(expectedRevRaw)) {
+          throw new Error("--expected-rev must be a non-negative integer");
+        }
+        const expectedRevision =
+          expectedRevRaw !== undefined ? Number.parseInt(expectedRevRaw, 10) : undefined;
+        if (asDraft && !docPath) {
+          throw new Error("--draft requires --path <docPath>");
+        }
         if (!url?.trim() && !filePath?.trim() && !text?.trim()) {
           throw new Error("add requires --url, --file or --text");
+        }
+        if (asDraft) {
+          let draftText: string | undefined;
+          if (text !== undefined) {
+            draftText = text;
+          } else if (filePath !== undefined) {
+            const buf = readFileSync(resolve(filePath));
+            if (buf.includes(0)) throw new Error("binary file rejected for living document");
+            draftText = buf.toString("utf8");
+          }
+          if (!draftText?.trim()) throw new Error("--draft requires --text or --file");
+          const { hub, owner } = openStore();
+          const out = hub.proposeDocumentDraft(owner, {
+            scope,
+            docPath: docPath as string,
+            title,
+            text: draftText,
+            whySaved,
+            expectedRevision,
+            opId: flag("op-id") ?? `cli_draft_${Date.now()}`,
+          });
+          console.log(JSON.stringify(out, null, 2));
+          return;
         }
         const allowedImportDirs = filePath ? [realpathSync(dirname(resolve(filePath)))] : undefined;
         const { hub, owner } = openStore();
@@ -290,6 +352,8 @@ async function main(): Promise<void> {
           scope,
           opId: flag("op-id") ?? `cli_${Date.now()}`,
           modality,
+          docPath,
+          expectedRevision,
           url,
           filePath,
           title,
@@ -297,6 +361,245 @@ async function main(): Promise<void> {
           whySaved,
         });
         console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+
+      case "doc": {
+        const sub = argv[1];
+        const parseNonNegInt = (raw: string | undefined, name: string): number | undefined => {
+          if (raw === undefined) return undefined;
+          if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer`);
+          return Number.parseInt(raw, 10);
+        };
+        const parsePosInt = (raw: string | undefined, name: string): number | undefined => {
+          if (raw === undefined) return undefined;
+          if (!/^\d+$/.test(raw) || Number.parseInt(raw, 10) < 1) {
+            throw new Error(`${name} must be a positive integer`);
+          }
+          return Number.parseInt(raw, 10);
+        };
+        const readDocText = (): string => {
+          const inline = flag("text");
+          const fpath = flag("file");
+          let raw: string;
+          if (inline !== undefined) {
+            raw = inline;
+          } else if (fpath !== undefined) {
+            const buf = readFileSync(resolve(fpath));
+            if (buf.includes(0)) throw new Error("binary file rejected for living document");
+            raw = buf.toString("utf8");
+          } else {
+            throw new Error("requires --text or --file");
+          }
+          if (raw.trim() === "") throw new Error("document text cannot be empty");
+          return raw;
+        };
+        const resolveDocTarget = () => {
+          const artifactId = argv[2];
+          const pathArg = flag("path");
+          if (!artifactId && !pathArg) {
+            throw new Error("requires <artifactId> or --path <docPath>");
+          }
+          return {
+            artifactId: artifactId || undefined,
+            scope: gitScope || manualScope !== undefined ? scope : undefined,
+            docPath: pathArg ? normalizeDocPath(pathArg) : undefined,
+          };
+        };
+
+        switch (sub) {
+          case "list": {
+            const prefix = flag("prefix");
+            if (prefix) normalizeDocPath(prefix.replace(/\/+$/, ""));
+            const { hub, owner, searchScopes } = openStore();
+            const docs = hub.listLivingDocuments(owner, { scopes: searchScopes, prefix });
+            console.log(JSON.stringify({ documents: docs }, null, 2));
+            return;
+          }
+          case "put":
+          case "propose": {
+            const pathRaw = flag("path");
+            if (!pathRaw) throw new Error(`doc ${sub} requires --path <docPath>`);
+            const docPath = normalizeDocPath(pathRaw);
+            const whySaved = flag("why") ?? flag("why-saved");
+            if (!whySaved?.trim())
+              throw new Error(`doc ${sub} requires --why <motivo >= 12 chars>`);
+            assertValidWhySaved(whySaved);
+            const expectedRevision = parseNonNegInt(flag("expected-rev"), "--expected-rev");
+            const text = readDocText();
+            const { hub, owner } = openStore();
+            if (sub === "propose") {
+              const out = hub.proposeDocumentDraft(owner, {
+                scope,
+                docPath,
+                title: flag("title"),
+                text,
+                whySaved,
+                expectedRevision,
+                opId: flag("op-id") ?? `cli_draft_${Date.now()}`,
+              });
+              console.log(JSON.stringify(out, null, 2));
+              return;
+            }
+            const runner = new IngestJobRunner({ hub });
+            const out = await runner.submitAndWait(owner, {
+              scope,
+              opId: flag("op-id") ?? `cli_doc_${Date.now()}`,
+              modality: "local_doc",
+              docPath,
+              title: flag("title") ?? docPath,
+              text,
+              whySaved,
+              expectedRevision,
+            });
+            console.log(JSON.stringify(out, null, 2));
+            return;
+          }
+          case "history": {
+            const target = resolveDocTarget();
+            const { hub, owner } = openStore();
+            console.log(JSON.stringify(hub.listArtifactRevisions(owner, target), null, 2));
+            return;
+          }
+          case "diff": {
+            const target = resolveDocTarget();
+            const fromRevision = parseNonNegInt(flag("from-rev"), "--from-rev");
+            const toRevision = parsePosInt(flag("to-rev"), "--to-rev");
+            const draftItemId = flag("draft-id");
+            const { hub, owner } = openStore();
+            const diff = hub.diffArtifactRevisions(owner, target, {
+              fromRevision,
+              toRevision,
+              draftItemId,
+            });
+            console.log(JSON.stringify({ diff }, null, 2));
+            return;
+          }
+          case "drafts": {
+            const { hub, owner, searchScopes } = openStore();
+            console.log(
+              JSON.stringify(
+                { drafts: hub.listDocumentDrafts(owner, { scopes: searchScopes }) },
+                null,
+                2,
+              ),
+            );
+            return;
+          }
+          case "publish": {
+            const draftItemId = argv[2] ?? flag("draft-id");
+            if (!draftItemId) throw new Error("doc publish requires <draftItemId>");
+            const expectedRevision = parseNonNegInt(flag("expected-rev"), "--expected-rev");
+            const whyOpt = flag("why") ?? flag("why-saved");
+            if (whyOpt !== undefined) assertValidWhySaved(whyOpt);
+            const { hub, owner } = openStore();
+            const out = hub.publishDocumentDraft(owner, {
+              draftItemId,
+              expectedRevision,
+              force: hasFlag("force"),
+              whySaved: whyOpt,
+              opId: flag("op-id"),
+            });
+            console.log(JSON.stringify(out, null, 2));
+            return;
+          }
+          case "discard": {
+            const draftItemId = argv[2] ?? flag("draft-id");
+            if (!draftItemId) throw new Error("doc discard requires <draftItemId>");
+            const { hub, owner } = openStore();
+            console.log(JSON.stringify(hub.discardDocumentDraft(owner, draftItemId), null, 2));
+            return;
+          }
+          case "rollback": {
+            const target = resolveDocTarget();
+            const toRevision = parsePosInt(flag("to-rev"), "--to-rev");
+            if (toRevision === undefined) throw new Error("doc rollback requires --to-rev <n>");
+            const whySaved = flag("why") ?? flag("why-saved");
+            if (!whySaved?.trim())
+              throw new Error("doc rollback requires --why <motivo >= 12 chars>");
+            assertValidWhySaved(whySaved);
+            const expectedRevision = parseNonNegInt(flag("expected-rev"), "--expected-rev");
+            const { hub, owner } = openStore();
+            const out = hub.rollbackArtifactRevision(owner, {
+              ...target,
+              toRevision,
+              whySaved,
+              expectedRevision,
+              opId: flag("op-id"),
+            });
+            console.log(JSON.stringify(out, null, 2));
+            return;
+          }
+          default:
+            throw new Error(
+              `Unknown doc subcommand "${sub ?? ""}". Use list|put|history|diff|propose|drafts|publish|discard|rollback.`,
+            );
+        }
+      }
+
+      case "export": {
+        const outDir = flag("out") ?? argv[1];
+        if (!outDir?.trim()) throw new Error("export requires --out <dir>");
+        const resolvedOut = resolve(outDir);
+        const st = lstatSync(resolvedOut, { throwIfNoEntry: false });
+        if (st) {
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new RangeError("export output path must be a real directory");
+          }
+        }
+        const { hub, owner, searchScopes } = openStore();
+        const result = exportWorkspaceMarkdown(hub, owner, {
+          outDir: resolvedOut,
+          scopes: searchScopes,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      case "import-dir": {
+        const dir = argv[1] ?? flag("dir");
+        if (!dir?.trim()) throw new Error("import-dir requires <dir>");
+        const whySaved = flag("why") ?? flag("why-saved");
+        if (!whySaved?.trim()) throw new Error("import-dir requires --why <motivo >= 12 chars>");
+        assertValidWhySaved(whySaved);
+        const prefix = flag("prefix");
+        if (prefix) normalizeDocPath(prefix.replace(/\/+$/, ""));
+        const resolvedDir = resolve(dir);
+        const dirStat = lstatSync(resolvedDir);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+          throw new RangeError("import source must be a real directory");
+        }
+        const { hub, owner } = openStore();
+        const runner = new IngestJobRunner({ hub });
+        const result = await importDirectoryToStudio(hub, runner, owner, {
+          dir: resolvedDir,
+          scope,
+          whySaved,
+          prefix,
+          dryRun: hasFlag("dry-run"),
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      case "supersede": {
+        const memoryId = argv[1] ?? flag("memory-id");
+        const text = argv[2] ?? flag("text");
+        if (!memoryId?.trim() || !text?.trim()) {
+          throw new Error("supersede requires <memoryId> <newText>");
+        }
+        const { hub, owner } = openStore();
+        const mem = await hub.relembra.supersede(owner, {
+          memoryId: memoryId.trim(),
+          text,
+          opId: flag("op-id") ?? `cli_sup_${Date.now()}`,
+          ...(hasFlag("pinned") ? { pinned: true } : {}),
+          provenance: {
+            ...owner.provenance,
+            trust: "owner",
+          },
+        });
+        console.log(JSON.stringify({ superseded: memoryId.trim(), memory: mem }, null, 2));
         return;
       }
 

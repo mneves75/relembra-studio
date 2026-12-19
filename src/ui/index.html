@@ -2,8 +2,10 @@
 <html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
     <title>Relembra Studio</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
@@ -318,6 +320,22 @@
                     <span id="err-ingest-url" class="field-error" hidden></span>
                   </div>
                   <div class="field">
+                    <label for="ingest-doc-path">Caminho do documento</label>
+                    <input
+                      id="ingest-doc-path"
+                      name="docPath"
+                      type="text"
+                      maxlength="240"
+                      autocapitalize="none"
+                      autocorrect="off"
+                      spellcheck="false"
+                      placeholder="editorial/newsletter.md"
+                      aria-describedby="err-ingest-doc-path hint-ingest-doc-path"
+                    />
+                    <span id="hint-ingest-doc-path" class="field-hint">Mesmo caminho cria nova revisão.</span>
+                    <span id="err-ingest-doc-path" class="field-error" hidden></span>
+                  </div>
+                  <div class="field">
                     <label for="ingest-title">Título</label>
                     <input id="ingest-title" name="title" type="text" maxlength="300" />
                   </div>
@@ -340,6 +358,10 @@
                     <span id="err-ingest-why" class="field-error" hidden></span>
                   </div>
                   <div class="actions-row">
+                    <label class="check-label" for="ingest-as-draft">
+                      <input id="ingest-as-draft" name="asDraft" type="checkbox" />
+                      <span>Propor como rascunho</span>
+                    </label>
                     <button type="submit" class="btn-primary">Capturar</button>
                   </div>
                 </form>
@@ -392,6 +414,28 @@
                 </table>
               </div>
             </section>
+
+            <section class="stage" id="drafts-stage" aria-labelledby="h-drafts">
+              <div class="stage-head">
+                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-dossier" /></svg></span>
+                <h2 id="h-drafts">Rascunhos</h2>
+                <span class="chip chip-quiet" id="drafts-count" hidden></span>
+              </div>
+              <div class="card table-wrap drafts-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Caminho</th>
+                      <th scope="col">Escopo</th>
+                      <th scope="col">Autor</th>
+                      <th scope="col">Mudança</th>
+                      <th scope="col"><span class="sr-only">Ações</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="drafts-tbody"></tbody>
+                </table>
+              </div>
+            </section>
           </section>
 
           <!-- Pesquisa -->
@@ -408,6 +452,7 @@
                     id="search-query"
                     name="query"
                     type="search"
+                    enterkeyhint="search"
                     required
                     maxlength="1000"
                     placeholder="Ex.: política de reajuste anual"
@@ -646,6 +691,8 @@
             data-agent-secret
             name="confirmToken"
             type="text"
+            autocapitalize="none"
+            autocorrect="off"
             required
             autocomplete="off"
             spellcheck="false"

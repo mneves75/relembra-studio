@@ -1,4 +1,4 @@
-# Relembra Studio (`v0.7.1`)
+# Relembra Studio (`v0.8.0`)
 
 Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
 
@@ -20,7 +20,7 @@ bun run build
 node dist/cli/main.js --version
 ```
 
-Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.7.1`.
+Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.8.0`.
 
 Conectar diretamente ao banco atual do `relembra` (`~/.relembra/relembra.db`) mantendo o cofre de snapshots separado em `~/.relembra-studio/vault`, e abrir o Google Chrome autenticado via código descartável de 60 s sem imprimir tokens em stdout:
 
@@ -41,8 +41,12 @@ env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open
 
 - `relembra-studio init [--db path | --use-relembra] [--vault dir]` — inicializa schema v3.1 e cofre privado (`0700`).
 - `relembra-studio serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok] [--agent-token tok]` — sobe UI Web + SSE + Streamable HTTP `/mcp` estritamente em `127.0.0.1` com separação entre `ownerToken` e `mcpAgentToken` e códigos one-shot em `GET /auth/launch`. O manual do usuário fica em `/manual.html`, com link na própria interface.
-- `relembra-studio mcp [--scope research/global] [--use-relembra | --owner]` — transporte MCP `2026-07-28` em `stdio` (14 ferramentas: `wake`, `find`, `brief`, `note`, `retract` + `kb_ingest`, `kb_status`, `kb_search`, `kb_brief`, `kb_zoom`, `kb_compare`, `kb_dossier`, `kb_refresh`, `kb_promote_candidate`).
-- `relembra-studio add [--url u | --text t | --file f] --why "<motivo >= 12 chars>"` — captura manual local.
+- `relembra-studio mcp [--scope research/global] [--use-relembra | --owner]` — transporte MCP `2026-07-28` em `stdio` (16 ferramentas: `wake`, `find`, `brief`, `note`, `retract`, `supersede` + `kb_ingest`, `kb_status`, `kb_search`, `kb_brief`, `kb_zoom`, `kb_compare`, `kb_dossier`, `kb_refresh`, `kb_promote_candidate`, `kb_doc`).
+- `relembra-studio add [--url u | --text t | --file f] [--path docPath] [--expected-rev n] [--draft] --why "<motivo >= 12 chars>"` — captura manual local (ou revisão/rascunho de documento vivo).
+- `relembra-studio doc <list|put|history|diff|propose|drafts|publish|discard|rollback> ...` — documentos vivos versionados por caminho (`doc:<path>`), diff unificado, rascunhos revisáveis pelo dono e rollback para frente ([`docs/living-documents.md`](docs/living-documents.md)).
+- `relembra-studio export --out <dir> [--scope nome]` — exportação portátil em Markdown puro + `manifest.json` (apenas CLI, sem symlinks, à prova de colisões).
+- `relembra-studio import-dir <dir> --scope nome --why "<motivo >= 12 chars>" [--prefix p] [--dry-run]` — importação idempotente de `.md`/`.txt` por SHA-256 pós-redação (apenas CLI).
+- `relembra-studio supersede <memoryId> "<novoTexto>" [--pinned]` — substitui uma memória curta da Camada 3 no `relembra`.
 - `relembra-studio search <consulta> [--scope nome | --git-scope]` — pesquisa no escopo escolhido. Sem uma dessas opções, pesquisa em todos os escopos do dono.
 - `relembra-studio brief <tema> [--scope nome | --git-scope] [--budget 9500]` — aplica o mesmo filtro e reúne evidências com citações. Cada revisão de um repositório cita o commit da captura.
 - `relembra-studio refresh <artifactId>` — verifica upstream por `ETag` ou `git ls-remote` via proxy anti-SSRF.

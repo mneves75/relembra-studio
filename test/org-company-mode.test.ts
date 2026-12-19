@@ -628,7 +628,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         sweep.push(
           (await api(srv, c.anaToken, "POST", "/api/relembra/find", { query: probe })).text,
         );
-        expect(STUDIO_TOOL_MANIFEST.length).toBe(14);
+        expect(STUDIO_TOOL_MANIFEST.length).toBe(16);
         for (const tool of STUDIO_TOOL_MANIFEST) {
           const res = await mcpTool(srv, c.anaToken, tool.name, { query: probe, topic: probe });
           sweep.push(res.text);

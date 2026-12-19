@@ -104,7 +104,7 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           });
           expect(mcpResp.status).toBe(200);
           const mcpBody = (await mcpResp.json()) as { result: { tools: unknown[] } };
-          expect(mcpBody.result.tools.length).toBe(14);
+          expect(mcpBody.result.tools.length).toBe(16);
 
           // 4. Open SSE stream, verify initial snapshot, then ingest and verify live upsert!
           const ac = new AbortController();

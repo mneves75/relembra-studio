@@ -1,0 +1,94 @@
+.doc-inspector {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+.doc-inspector .evidence-card {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.doc-inspector .evidence-meta {
+  min-width: 0;
+}
+
+.doc-inspector .chip {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  line-height: 26px;
+}
+
+.doc-section-box,
+.doc-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-soft);
+}
+
+.doc-details summary {
+  cursor: pointer;
+  font-weight: 560;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.doc-subhead {
+  font-size: 0.9375rem;
+  font-weight: 560;
+}
+
+.rev-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.diff-view {
+  max-height: 280px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.diff-line {
+  padding: 0 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-add {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.diff-del {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.diff-meta {
+  color: var(--ink-soft);
+  background: var(--surface-soft);
+}

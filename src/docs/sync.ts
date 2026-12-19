@@ -1,0 +1,521 @@
+import { randomUUID } from "node:crypto";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { ScopeDeniedError } from "relembra";
+import type { IngestJobRunner } from "../connectors/runner.js";
+import { sha256Hex } from "../db/chunker.js";
+import { assertValidWhySaved, type StudioHub } from "../db/hub.js";
+import { scanAndRedactSecrets } from "../security/secrets.js";
+import type { DirectoryImportResult, MarkdownExportResult, StudioPrincipal } from "../types.js";
+import { STUDIO_VERSION } from "../version.js";
+import { docCanonicalKey, normalizeDocPath } from "./path.js";
+
+const MAX_IMPORT_FILE_BYTES = 4 * 1024 * 1024;
+const SKIP_DIRS = new Set([".git", "node_modules", ".scratch"]);
+
+const PLAIN_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+
+function isPlainSegment(raw: string): boolean {
+  return PLAIN_SEGMENT_RE.test(raw) && raw !== "." && raw !== ".." && !raw.includes("--");
+}
+
+function encodeSegment(raw: string, fallback: string, forceHash = false): string {
+  const norm = raw.normalize("NFC");
+  if (!forceHash && isPlainSegment(norm)) return norm;
+  const cleaned = norm.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || fallback;
+  return `${cleaned}--${sha256Hex(raw).slice(0, 8)}`;
+}
+
+function foldPath(raw: string): string {
+  return raw.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+}
+
+function buildCollisionSafeSegmentMap(
+  values: readonly string[],
+  fallback: string,
+): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const raw of values) {
+    const fold = foldPath(encodeSegment(raw, fallback));
+    counts.set(fold, (counts.get(fold) ?? 0) + 1);
+  }
+  const map = new Map<string, string>();
+  const used = new Set<string>();
+  for (const raw of values) {
+    const base = encodeSegment(raw, fallback);
+    const fold = foldPath(base);
+    let candidate = (counts.get(fold) ?? 0) > 1 ? encodeSegment(raw, fallback, true) : base;
+    if (used.has(foldPath(candidate))) {
+      candidate = `${candidate.split("--")[0] || fallback}--${sha256Hex(raw).slice(0, 12)}`;
+    }
+    used.add(foldPath(candidate));
+    map.set(raw, candidate);
+  }
+  return map;
+}
+
+function assertNoPlannedPathCollisions(planned: readonly { readonly rel: string }[]): void {
+  const filesByFold = new Map<string, string>();
+  const dirPrefixes = new Map<string, string>();
+  for (const { rel } of planned) {
+    const fold = foldPath(rel);
+    const existingFile = filesByFold.get(fold);
+    if (existingFile !== undefined) {
+      throw new RangeError(`export path collision between "${existingFile}" and "${rel}"`);
+    }
+    const existingDir = dirPrefixes.get(fold);
+    if (existingDir !== undefined) {
+      throw new RangeError(`export file/directory conflict between "${rel}" and "${existingDir}"`);
+    }
+    const parts = fold.split("/");
+    let prefix = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${parts[i]}` : (parts[i] as string);
+      const conflictFile = filesByFold.get(prefix);
+      if (conflictFile !== undefined) {
+        throw new RangeError(
+          `export file/directory conflict between "${conflictFile}" and "${rel}"`,
+        );
+      }
+      if (!dirPrefixes.has(prefix)) dirPrefixes.set(prefix, rel);
+    }
+    filesByFold.set(fold, rel);
+  }
+}
+
+function assertNoSymlinkSegments(rootReal: string, relPosix: string): string {
+  const parts = relPosix.split("/").filter(Boolean);
+  let cur = rootReal;
+  for (const part of parts) {
+    if (part === "." || part === "..") {
+      throw new RangeError("export path traversal rejected");
+    }
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new RangeError(`refusing symlink path segment during export: ${relPosix}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  if (cur !== rootReal && !cur.startsWith(prefix)) {
+    throw new RangeError("export target escaped output directory");
+  }
+  return cur;
+}
+
+function safeWriteUnderOut(rootReal: string, relPosix: string, content: string): void {
+  const target = assertNoSymlinkSegments(rootReal, relPosix);
+  const parent = dirname(target);
+  mkdirSync(parent, { recursive: true });
+  const parentReal = realpathSync(parent);
+  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  if (parentReal !== rootReal && !parentReal.startsWith(prefix)) {
+    throw new RangeError("export parent escaped output directory");
+  }
+  writeFileSync(target, content, "utf8");
+}
+
+/**
+ * Exports living documents, dossiers, and live Layer-3 memories in the caller's
+ * authorized scopes to a portable plain-Markdown directory tree with a manifest.
+ * Strictly CLI-only (never exposed over HTTP) and refuses symlinks/path traversal.
+ */
+export function exportWorkspaceMarkdown(
+  hub: StudioHub,
+  principal: StudioPrincipal,
+  options: {
+    readonly outDir: string;
+    readonly scopes?: readonly string[] | undefined;
+    readonly includeMemories?: boolean | undefined;
+    readonly includeDossiers?: boolean | undefined;
+  },
+): MarkdownExportResult {
+  const scopes =
+    options.scopes && options.scopes.length > 0
+      ? options.scopes.map((s) => {
+          if (!principal.readable.includes(s)) throw new ScopeDeniedError("read");
+          return s;
+        })
+      : [...principal.readable];
+  const uniqueScopes = [...new Set(scopes)];
+  const preStat = lstatSync(options.outDir, { throwIfNoEntry: false });
+  if (preStat && (preStat.isSymbolicLink() || !preStat.isDirectory())) {
+    throw new RangeError("export output path must be a real directory");
+  }
+
+  const exportedAt = new Date().toISOString();
+  const scopeDirMap = buildCollisionSafeSegmentMap(uniqueScopes, "scope");
+  const docs = [];
+  let offset = 0;
+  for (;;) {
+    const page = hub.listLivingDocumentsPage(principal, {
+      scopes: uniqueScopes,
+      limit: 500,
+      offset,
+    });
+    docs.push(...page.documents);
+    if (!page.hasMore) break;
+    offset = page.nextOffset;
+  }
+
+  const plannedWrites: { rel: string; content: string }[] = [];
+  const exportedDocs: {
+    path: string;
+    scope: string;
+    artifactId: string;
+    revision: number;
+    textHash: string;
+    freshnessStatus: string;
+    file: string;
+  }[] = [];
+
+  for (const doc of docs) {
+    if (doc.currentRevision === 0) continue;
+    const revInfo = hub.listArtifactRevisions(principal, { artifactId: doc.artifactId });
+    const head = revInfo.revisions.find((r) => r.branchStatus === "canonical");
+    if (!head || head.text === null) continue;
+    const normPath = normalizeDocPath(doc.path);
+    const relOut = `docs/${scopeDirMap.get(doc.scope) as string}/${normPath}`;
+    plannedWrites.push({ rel: relOut, content: head.text });
+    exportedDocs.push({
+      path: normPath,
+      scope: doc.scope,
+      artifactId: doc.artifactId,
+      revision: head.revision,
+      textHash: head.textHash,
+      freshnessStatus: doc.freshnessStatus,
+      file: relOut,
+    });
+  }
+
+  const exportedDossiers: {
+    id: string;
+    scope: string;
+    slug: string;
+    status: string;
+    file: string;
+  }[] = [];
+  if (options.includeDossiers !== false) {
+    const dossiers = hub.listDossiers(principal, uniqueScopes);
+    const dossiersByScope = new Map<string, typeof dossiers>();
+    for (const d of dossiers) {
+      const list = dossiersByScope.get(d.scope) ?? [];
+      list.push(d);
+      dossiersByScope.set(d.scope, list);
+    }
+    for (const [scope, list] of dossiersByScope) {
+      const slugMap = buildCollisionSafeSegmentMap(
+        list.map((d) => d.slug),
+        "item",
+      );
+      const scopeDir = scopeDirMap.get(scope) ?? encodeSegment(scope, "scope", true);
+      for (const d of list) {
+        const relOut = `dossiers/${scopeDir}/${slugMap.get(d.slug) as string}.md`;
+        const body = [
+          `# ${d.title}`,
+          "",
+          `<!-- scope: ${d.scope} | slug: ${d.slug} | status: ${d.status} -->`,
+          "",
+          d.bodyMarkdown,
+          "",
+        ].join("\n");
+        plannedWrites.push({ rel: relOut, content: body });
+        exportedDossiers.push({
+          id: d.id,
+          scope: d.scope,
+          slug: d.slug,
+          status: d.status,
+          file: relOut,
+        });
+      }
+    }
+  }
+
+  let memoriesExported = 0;
+  const memoryFiles: { scope: string; count: number; file: string }[] = [];
+  if (options.includeMemories !== false && uniqueScopes.length > 0) {
+    const memRows = hub.db
+      .prepare(
+        `SELECT id, scope, text, pinned, noted_at, provenance
+         FROM memories
+         WHERE status = 'live' AND scope IN (${uniqueScopes.map(() => "?").join(", ")})
+         ORDER BY scope ASC, pinned DESC, noted_at DESC`,
+      )
+      .all(...uniqueScopes) as {
+      id: string;
+      scope: string;
+      text: string;
+      pinned: number;
+      noted_at: number;
+      provenance: string;
+    }[];
+    const byScope = new Map<string, typeof memRows>();
+    for (const row of memRows) {
+      const list = byScope.get(row.scope) ?? [];
+      list.push(row);
+      byScope.set(row.scope, list);
+    }
+    for (const [scope, list] of byScope) {
+      const scopeDir = scopeDirMap.get(scope) ?? encodeSegment(scope, "scope", true);
+      const relOut = `memories/${scopeDir}.md`;
+      const lines = [
+        `# Memórias — ${scope}`,
+        "",
+        ...list.map((m) => {
+          let trust = "unknown";
+          try {
+            const p = JSON.parse(m.provenance) as { trust?: string };
+            if (typeof p.trust === "string") trust = p.trust;
+          } catch {
+            // keep unknown
+          }
+          return `- ${m.pinned ? "[fixada] " : ""}${m.text} (\`${m.id}\`, trust: ${trust})`;
+        }),
+        "",
+      ];
+      plannedWrites.push({ rel: relOut, content: lines.join("\n") });
+      memoriesExported += list.length;
+      memoryFiles.push({ scope, count: list.length, file: relOut });
+    }
+  }
+
+  const manifest = {
+    studioVersion: STUDIO_VERSION,
+    exportedAt,
+    scopes: uniqueScopes,
+    documents: exportedDocs,
+    dossiers: exportedDossiers,
+    memories: memoryFiles,
+  };
+  plannedWrites.push({ rel: "manifest.json", content: `${JSON.stringify(manifest, null, 2)}\n` });
+  assertNoPlannedPathCollisions(plannedWrites);
+
+  mkdirSync(options.outDir, { recursive: true });
+  const outStat = lstatSync(options.outDir);
+  if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+    throw new RangeError("export output path must be a real directory");
+  }
+  const rootReal = realpathSync(options.outDir);
+  for (const write of plannedWrites) {
+    safeWriteUnderOut(rootReal, write.rel, write.content);
+  }
+  const manifestPath = assertNoSymlinkSegments(rootReal, "manifest.json");
+
+  return {
+    outDir: rootReal,
+    exportedAt,
+    scopes: uniqueScopes,
+    documentsExported: exportedDocs.length,
+    dossiersExported: exportedDossiers.length,
+    memoriesExported,
+    manifestPath,
+  };
+}
+
+function walkImportFiles(
+  rootReal: string,
+  currentDir: string,
+  skipped: { path: string; status: "skipped"; reason: string }[],
+  files: string[],
+): void {
+  const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) {
+      skipped.push({
+        path: relative(rootReal, join(currentDir, entry.name)).split(sep).join("/"),
+        status: "skipped",
+        reason: "ignored_dir_or_dotfile",
+      });
+      continue;
+    }
+    const full = join(currentDir, entry.name);
+    const st = lstatSync(full);
+    const rel = relative(rootReal, full).split(sep).join("/");
+    if (st.isSymbolicLink()) {
+      skipped.push({ path: rel, status: "skipped", reason: "symlink_refused" });
+      continue;
+    }
+    if (st.isDirectory()) {
+      walkImportFiles(rootReal, full, skipped, files);
+      continue;
+    }
+    if (!st.isFile()) {
+      skipped.push({ path: rel, status: "skipped", reason: "not_regular_file" });
+      continue;
+    }
+    const lower = entry.name.toLowerCase();
+    if (!lower.endsWith(".md") && !lower.endsWith(".txt")) {
+      skipped.push({ path: rel, status: "skipped", reason: "unsupported_extension" });
+      continue;
+    }
+    if (st.size === 0 || st.size > MAX_IMPORT_FILE_BYTES) {
+      skipped.push({ path: rel, status: "skipped", reason: "empty_or_too_large" });
+      continue;
+    }
+    files.push(full);
+  }
+}
+
+/**
+ * Idempotently imports a local folder of `.md` and `.txt` files into a scope as
+ * living documents (`doc:<relativePath>`). Unchanged files (by post-redaction SHA-256)
+ * are skipped without creating spurious revisions. Symlinks and dot-dirs are skipped.
+ */
+export async function importDirectoryToStudio(
+  hub: StudioHub,
+  runner: IngestJobRunner,
+  principal: StudioPrincipal,
+  options: {
+    readonly dir: string;
+    readonly scope: string;
+    readonly whySaved: string;
+    readonly prefix?: string | undefined;
+    readonly dryRun?: boolean | undefined;
+  },
+): Promise<DirectoryImportResult> {
+  if (!principal.writable.includes(options.scope)) {
+    throw new ScopeDeniedError("write");
+  }
+  const whySaved = assertValidWhySaved(options.whySaved);
+  const rootStat = lstatSync(options.dir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new RangeError("import source must be a real directory");
+  }
+  const rootReal = realpathSync(options.dir);
+  const normPrefix =
+    options.prefix && options.prefix.trim() !== ""
+      ? normalizeDocPath(options.prefix.replace(/\/+$/, ""))
+      : undefined;
+
+  const skipped: { path: string; status: "skipped"; reason: string }[] = [];
+  const candidates: string[] = [];
+  walkImportFiles(rootReal, rootReal, skipped, candidates);
+
+  const results: {
+    path: string;
+    status: "imported" | "updated" | "unchanged" | "skipped";
+    reason?: string | undefined;
+    revision?: number | undefined;
+  }[] = [...skipped];
+
+  let imported = 0;
+  let updated = 0;
+  let unchanged = 0;
+
+  for (const full of candidates) {
+    const rel = relative(rootReal, full).split(sep).join("/");
+    let docPath: string;
+    try {
+      docPath = normalizeDocPath(normPrefix ? `${normPrefix}/${rel}` : rel);
+    } catch (err) {
+      results.push({
+        path: rel,
+        status: "skipped",
+        reason: err instanceof Error ? err.message : "invalid_path",
+      });
+      continue;
+    }
+
+    const rawBuf = readFileSync(full);
+    if (rawBuf.includes(0)) {
+      results.push({ path: docPath, status: "skipped", reason: "binary_content" });
+      continue;
+    }
+    const text = rawBuf.toString("utf8").trim();
+    if (text === "") {
+      results.push({ path: docPath, status: "skipped", reason: "empty_text" });
+      continue;
+    }
+
+    const redactedHash = sha256Hex(scanAndRedactSecrets(text).redactedText);
+    const canonicalKey = docCanonicalKey(docPath);
+    const liveRow = hub.db
+      .prepare(
+        `SELECT i.revision, i.text_hash
+         FROM artifact a
+         JOIN item i ON i.id = a.current_item_id
+         WHERE a.scope = ? AND a.canonical_key = ? AND a.deleted_at IS NULL
+           AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
+      )
+      .get(options.scope, canonicalKey) as { revision: number; text_hash: string } | undefined;
+
+    if (liveRow && liveRow.text_hash === redactedHash) {
+      unchanged += 1;
+      results.push({ path: docPath, status: "unchanged", revision: liveRow.revision });
+      continue;
+    }
+
+    if (options.dryRun) {
+      if (liveRow) {
+        updated += 1;
+        results.push({ path: docPath, status: "updated", revision: liveRow.revision + 1 });
+      } else {
+        imported += 1;
+        results.push({ path: docPath, status: "imported", revision: 1 });
+      }
+      continue;
+    }
+
+    const expectedRev = liveRow?.revision ?? 0;
+    const opId = `import_${randomUUID()}`;
+    const submitted = await runner.submitAndWait(principal, {
+      scope: options.scope,
+      opId,
+      modality: "local_doc",
+      docPath,
+      expectedRevision: expectedRev,
+      title: docPath,
+      text,
+      whySaved,
+    });
+    if (submitted.job.state !== "completed") {
+      throw new Error(
+        `import failed for ${docPath}: job ended in state ${submitted.job.state}${submitted.job.errorDetail ? ` (${submitted.job.errorDetail})` : ""}`,
+      );
+    }
+    const nextRow = hub.db
+      .prepare(
+        `SELECT i.revision, i.text_hash
+         FROM artifact a
+         JOIN item i ON i.id = a.current_item_id
+         WHERE a.scope = ? AND a.canonical_key = ? AND a.deleted_at IS NULL
+           AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
+      )
+      .get(options.scope, canonicalKey) as { revision: number; text_hash: string } | undefined;
+    if (!nextRow || nextRow.text_hash !== redactedHash || nextRow.revision <= expectedRev) {
+      throw new Error(
+        `import verification failed for ${docPath}: head did not advance as expected`,
+      );
+    }
+    if (liveRow) {
+      updated += 1;
+      results.push({ path: docPath, status: "updated", revision: nextRow.revision });
+    } else {
+      imported += 1;
+      results.push({ path: docPath, status: "imported", revision: nextRow.revision });
+    }
+  }
+
+  return {
+    scope: options.scope,
+    dryRun: Boolean(options.dryRun),
+    imported,
+    updated,
+    unchanged,
+    skipped: results.filter((r) => r.status === "skipped").length,
+    files: results,
+  };
+}

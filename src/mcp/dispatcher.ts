@@ -55,6 +55,29 @@ function asOptionalNumber(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
+function asOptionalNonNegInt(v: unknown, field: string): number | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+    throw new RangeError(`${field} must be a non-negative integer`);
+  }
+  return v;
+}
+
+function asOptionalPosInt(v: unknown, field: string): number | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+    throw new RangeError(`${field} must be a positive integer`);
+  }
+  return v;
+}
+
+function asPosInt(v: unknown, field: string): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+    throw new RangeError(`${field} must be a positive integer`);
+  }
+  return v;
+}
+
 function asOptionalStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === "string" && x.trim() !== "");
@@ -441,6 +464,27 @@ export class StudioMcpDispatcher {
         };
       }
 
+      case "supersede": {
+        const memoryId = asString(args["memoryId"], "memoryId");
+        const text = asString(args["text"], "text");
+        const mem = await this.hub.relembra.supersede(principal, {
+          memoryId,
+          text,
+          opId: asOptionalString(args["opId"]) ?? `mcp_sup_${randomUUID()}`,
+          ...(typeof args["pinned"] === "boolean" ? { pinned: args["pinned"] } : {}),
+          provenance: {
+            ...principal.provenance,
+            trust: principal.trustCeiling === "owner" ? "owner" : "agent",
+          },
+        });
+        return {
+          content: [
+            { type: "text", text: `Superseded ${memoryId} with memory ${mem.id} in ${mem.scope}` },
+          ],
+          structuredContent: { superseded: memoryId, memory: mem },
+        };
+      }
+
       // ----------------------------------------------------------- Layer 1/2 Studio Hub tools
       case "kb_ingest": {
         const scope = asString(args["scope"], "scope");
@@ -450,6 +494,8 @@ export class StudioMcpDispatcher {
           scope,
           opId,
           whySaved,
+          docPath: asOptionalString(args["docPath"]),
+          expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
           modality: asOptionalString(args["modality"]) as
             | "web_article"
             | "link"
@@ -811,6 +857,172 @@ export class StudioMcpDispatcher {
           };
         }
         throw new RangeError(`Unsupported kb_promote_candidate action: ${action}`);
+      }
+
+      case "kb_doc": {
+        const action = asString(args["action"], "action");
+        const scope = asOptionalString(args["scope"]);
+        const docPath = asOptionalString(args["docPath"]);
+        const artifactId = asOptionalString(args["artifactId"]);
+        if (action === "list") {
+          const docs = this.hub.listLivingDocuments(principal, {
+            scopes: scope ? [scope] : undefined,
+            prefix: asOptionalString(args["prefix"]),
+            limit: asOptionalNumber(args["limit"]),
+          });
+          return {
+            content: [{ type: "text", text: `Found ${docs.length} living documents` }],
+            structuredContent: { documents: docs },
+          };
+        }
+        if (action === "put") {
+          const targetScope = asString(args["scope"], "scope");
+          const targetPath = asString(args["docPath"], "docPath");
+          const text = asString(args["text"], "text");
+          const whySaved = asString(args["whySaved"], "whySaved");
+          const out = await this.runner.submitAndWait(principal, {
+            scope: targetScope,
+            opId: asOptionalString(args["opId"]) ?? `mcp_doc_${randomUUID()}`,
+            modality: "local_doc",
+            docPath: targetPath,
+            title: asOptionalString(args["title"]) ?? targetPath,
+            text,
+            whySaved,
+            expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
+            taskContext: asOptionalString(args["taskContext"]),
+            tags: asOptionalStringArray(args["tags"]),
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: out.artifact
+                  ? `Saved ${out.artifact.canonicalKey} (${out.artifact.id}) via task ${out.job.taskId}`
+                  : `Task ${out.job.taskId} ended in state ${out.job.state}`,
+              },
+            ],
+            structuredContent: {
+              taskId: out.job.taskId,
+              job: out.job,
+              artifact: out.artifact ?? null,
+            },
+          };
+        }
+        if (action === "history") {
+          const history = this.hub.listArtifactRevisions(principal, { artifactId, scope, docPath });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${history.artifact.canonicalKey}: ${history.revisions.length} revisions`,
+              },
+            ],
+            structuredContent: history,
+          };
+        }
+        if (action === "diff") {
+          const diff = this.hub.diffArtifactRevisions(
+            principal,
+            { artifactId, scope, docPath },
+            {
+              fromRevision: asOptionalNonNegInt(args["fromRevision"], "fromRevision"),
+              toRevision: asOptionalPosInt(args["toRevision"], "toRevision"),
+              draftItemId: asOptionalString(args["draftItemId"]),
+            },
+          );
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  diff.unified ||
+                  `No changes between v${diff.fromRevision} and v${diff.toRevision}`,
+              },
+            ],
+            structuredContent: { diff },
+          };
+        }
+        if (action === "propose_draft") {
+          const proposed = this.hub.proposeDocumentDraft(principal, {
+            scope: asString(args["scope"], "scope"),
+            docPath: asString(args["docPath"], "docPath"),
+            title: asOptionalString(args["title"]),
+            text: asString(args["text"], "text"),
+            whySaved: asString(args["whySaved"], "whySaved"),
+            expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
+            taskContext: asOptionalString(args["taskContext"]),
+            tags: asOptionalStringArray(args["tags"]),
+            opId: asOptionalString(args["opId"]) ?? `mcp_draft_${randomUUID()}`,
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Proposed draft ${proposed.draft.itemId} for ${proposed.artifact.canonicalKey} (+${proposed.diff.addedLines}/-${proposed.diff.removedLines})`,
+              },
+            ],
+            structuredContent: proposed,
+          };
+        }
+        if (action === "list_drafts") {
+          const drafts = this.hub.listDocumentDrafts(principal, {
+            scopes: scope ? [scope] : undefined,
+            artifactId,
+          });
+          return {
+            content: [{ type: "text", text: `Found ${drafts.length} open drafts` }],
+            structuredContent: { drafts },
+          };
+        }
+        if (action === "publish_draft") {
+          const published = this.hub.publishDocumentDraft(principal, {
+            draftItemId: asString(args["draftItemId"], "draftItemId"),
+            expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
+            force: args["force"] === true,
+            whySaved: asOptionalString(args["whySaved"]),
+            opId: asOptionalString(args["opId"]),
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Published ${published.artifact.canonicalKey} revision v${published.publishedRevision}`,
+              },
+            ],
+            structuredContent: published,
+          };
+        }
+        if (action === "discard_draft") {
+          const discarded = this.hub.discardDocumentDraft(
+            principal,
+            asString(args["draftItemId"], "draftItemId"),
+          );
+          return {
+            content: [{ type: "text", text: `Discarded draft ${discarded.discarded}` }],
+            structuredContent: discarded,
+          };
+        }
+        if (action === "rollback") {
+          const rolled = this.hub.rollbackArtifactRevision(principal, {
+            artifactId,
+            scope,
+            docPath,
+            toRevision: asPosInt(args["toRevision"], "toRevision"),
+            whySaved: asString(args["whySaved"], "whySaved"),
+            expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
+            opId: asOptionalString(args["opId"]),
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Rolled back ${rolled.artifact.canonicalKey} to v${rolled.restoredFromRevision} as v${rolled.newRevision}`,
+              },
+            ],
+            structuredContent: rolled,
+          };
+        }
+        throw new RangeError(`Unsupported kb_doc action: ${action}`);
       }
 
       default:
