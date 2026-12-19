@@ -1,10 +1,4 @@
-import {
-  MCP_INSTRUCTIONS,
-  MCP_PROTOCOL_VERSION,
-  MCP_SUPPORTED_VERSIONS,
-  MCP_TOOL_MANIFEST,
-  type McpToolDefinition,
-} from "relembra";
+import { MCP_INSTRUCTIONS, MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from "relembra";
 
 export const STUDIO_MCP_PROTOCOL_VERSION = MCP_PROTOCOL_VERSION;
 export const STUDIO_MCP_SUPPORTED_VERSIONS = MCP_SUPPORTED_VERSIONS;
@@ -23,6 +17,121 @@ export interface StudioToolSchema {
     readonly openWorldHint: boolean;
   };
 }
+
+export const STUDIO_LAYER3_TOOLS: readonly StudioToolSchema[] = [
+  {
+    name: "note",
+    title: "Note a memory",
+    description:
+      "Writes one memory in the target writable scope: one fact on one line, at most 280 UTF-8 bytes, never a credential. Pass an opId to make retries idempotent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          minLength: 1,
+          description: "Target scope inside caller writable list",
+        },
+        text: {
+          type: "string",
+          minLength: 1,
+          description: "Fact to store (<= 280 UTF-8 bytes, one line)",
+        },
+        opId: {
+          type: "string",
+          minLength: 1,
+          description: "Optional caller idempotency operation key",
+        },
+        pinned: {
+          type: "boolean",
+          description: "Pin memory so wake renders it first",
+        },
+      },
+      required: ["scope", "text"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "find",
+    title: "Find memories",
+    description:
+      "Ranked search over authorized memories (or one scope when specified), best first, rendered as attributed evidence within a byte budget.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 1000 },
+        scope: { type: "string", minLength: 1 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        budgetBytes: { type: "integer", minimum: 1, maximum: 1000000 },
+        budget: { type: "integer", minimum: 1, maximum: 1000000 },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "brief",
+    title: "Brief on a topic",
+    description:
+      "Compiles a bounded memory brief for one topic across authorized scopes (or one scope when specified), rendered as attributed evidence.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: { type: "string", minLength: 1, maxLength: 1000 },
+        scope: { type: "string", minLength: 1 },
+        budgetBytes: { type: "integer", minimum: 1, maximum: 1000000 },
+        budget: { type: "integer", minimum: 1, maximum: 1000000 },
+      },
+      required: ["topic"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "wake",
+    title: "Wake",
+    description:
+      "Returns the bounded starting block (pinned memories, recent ones, summaries, and index) across authorized scopes or the requested scope.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", minLength: 1 },
+        budgetBytes: { type: "integer", minimum: 1, maximum: 1000000 },
+        budget: { type: "integer", minimum: 1, maximum: 1000000 },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "retract",
+    title: "Retract a memory",
+    description:
+      "Hides a memory from every agent along with derived summaries; the scope owner can still inspect the audit trail.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        memoryId: { type: "string", minLength: 1 },
+      },
+      required: ["memoryId"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+];
 
 export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
   {
@@ -55,6 +164,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
         },
         docPath: {
           type: "string",
+          minLength: 1,
           description:
             "Optional normalized relative POSIX path (e.g. editorial/newsletter.md) for living-document versioning",
         },
@@ -313,7 +423,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
           ],
         },
         scope: { type: "string" },
-        docPath: { type: "string" },
+        docPath: { type: "string", minLength: 1 },
         artifactId: { type: "string" },
         title: { type: "string" },
         text: { type: "string" },
@@ -336,7 +446,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
   },
 ];
 
-export const STUDIO_TOOL_MANIFEST: readonly (McpToolDefinition | StudioToolSchema)[] = [
-  ...MCP_TOOL_MANIFEST,
+export const STUDIO_TOOL_MANIFEST: readonly StudioToolSchema[] = [
+  ...STUDIO_LAYER3_TOOLS,
   ...STUDIO_HUB_TOOLS,
 ];

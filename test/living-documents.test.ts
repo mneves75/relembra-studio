@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -1637,5 +1637,193 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         agent,
       )) as JsonRpcResponse;
       expect(arrRes.error).toBeDefined();
+    }));
+
+  test("compiled stdio MCP enforces single-source tools/list schema parity and rejects blank docPath on MCP & HTTP", () =>
+    withStudio(async ({ dir, dbPath, vaultDir, hub }) => {
+      const owner = makeOwner(["p-mcp"]);
+      const child = spawn(
+        process.execPath,
+        [cliPath, "mcp", "--scope", "p-mcp", "--db", dbPath, "--vault", vaultDir],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stdoutBuf = "";
+      let nextLineResolve: ((line: string) => void) | null = null;
+      const queuedLines: string[] = [];
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        for (;;) {
+          const idx = stdoutBuf.indexOf("\n");
+          if (idx === -1) break;
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line) continue;
+          if (nextLineResolve) {
+            const resolveLine = nextLineResolve;
+            nextLineResolve = null;
+            resolveLine(line);
+          } else {
+            queuedLines.push(line);
+          }
+        }
+      });
+      const rpc = async (
+        id: number,
+        method: string,
+        params?: Record<string, unknown>,
+      ): Promise<JsonRpcResponse> => {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        const line =
+          queuedLines.length > 0
+            ? (queuedLines.shift() as string)
+            : await new Promise<string>((resolveLine, rejectLine) => {
+                const timer = setTimeout(
+                  () => rejectLine(new Error(`timeout waiting for rpc ${id}`)),
+                  5000,
+                );
+                nextLineResolve = (l) => {
+                  clearTimeout(timer);
+                  resolveLine(l);
+                };
+              });
+        return JSON.parse(line) as JsonRpcResponse;
+      };
+
+      try {
+        const init = await rpc(1, "initialize");
+        expect(init.error).toBeUndefined();
+
+        const list = await rpc(2, "tools/list");
+        const tools = (
+          list.result as {
+            tools: {
+              name: string;
+              inputSchema: {
+                required?: string[];
+                additionalProperties?: boolean;
+                properties?: Record<string, unknown>;
+              };
+            }[];
+          }
+        ).tools;
+        expect(tools.length).toBe(16);
+        for (const t of tools) {
+          expect(t.inputSchema.additionalProperties).toBe(false);
+        }
+        const byName = new Map(tools.map((t) => [t.name, t]));
+        expect(byName.get("note")?.inputSchema.required).toEqual(["scope", "text"]);
+        expect("scope" in (byName.get("wake")?.inputSchema.properties ?? {})).toBe(true);
+        expect("scope" in (byName.get("find")?.inputSchema.properties ?? {})).toBe(true);
+        expect("scope" in (byName.get("brief")?.inputSchema.properties ?? {})).toBe(true);
+
+        // Schema-compliant calls succeed
+        const okNote = await rpc(3, "tools/call", {
+          name: "note",
+          arguments: { scope: "p-mcp", text: "fato contratual" },
+        });
+        expect((okNote.result as { isError?: boolean }).isError).toBeUndefined();
+        const okWake = await rpc(4, "tools/call", { name: "wake", arguments: { scope: "p-mcp" } });
+        expect((okWake.result as { isError?: boolean }).isError).toBeUndefined();
+        const okFind = await rpc(5, "tools/call", {
+          name: "find",
+          arguments: { query: "fato", scope: "p-mcp" },
+        });
+        expect((okFind.result as { isError?: boolean }).isError).toBeUndefined();
+        const okBrief = await rpc(6, "tools/call", {
+          name: "brief",
+          arguments: { topic: "fato", scope: "p-mcp" },
+        });
+        expect((okBrief.result as { isError?: boolean }).isError).toBeUndefined();
+
+        // Missing scope on note, blank scope on wake, bogus key on wake all fail
+        for (const [id, call] of [
+          [7, { name: "note", arguments: { text: "sem escopo" } }],
+          [8, { name: "wake", arguments: { scope: "   " } }],
+          [9, { name: "wake", arguments: { bogus: 1 } }],
+        ] as const) {
+          const bad = await rpc(id, "tools/call", call);
+          expect((bad.result as { isError?: boolean }).isError).toBe(true);
+        }
+
+        // Blank and whitespace-only docPath on kb_ingest fail with 0 items and 0 ingest_job rows
+        const badEmpty = await rpc(10, "tools/call", {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-mcp",
+            opId: "mcp-blank-1",
+            whySaved: "motivo suficientemente longo",
+            text: "nao deve gravar",
+            docPath: "",
+          },
+        });
+        expect((badEmpty.result as { isError?: boolean }).isError).toBe(true);
+        const badSpace = await rpc(11, "tools/call", {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-mcp",
+            opId: "mcp-blank-2",
+            whySaved: "motivo suficientemente longo",
+            text: "nao deve gravar",
+            docPath: "   ",
+          },
+        });
+        expect((badSpace.result as { isError?: boolean }).isError).toBe(true);
+        const badDocList = await rpc(12, "tools/call", {
+          name: "kb_doc",
+          arguments: { action: "history", scope: "p-mcp", docPath: "   " },
+        });
+        expect((badDocList.result as { isError?: boolean }).isError).toBe(true);
+
+        const itemCount = Number(
+          (
+            hub.db.prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-mcp'").get() as {
+              c: number;
+            }
+          ).c,
+        );
+        const jobCount = Number(
+          (
+            hub.db.prepare("SELECT COUNT(*) AS c FROM ingest_job WHERE scope = 'p-mcp'").get() as {
+              c: number;
+            }
+          ).c,
+        );
+        expect(itemCount).toBe(0);
+        expect(jobCount).toBe(0);
+      } finally {
+        child.stdin.end();
+        child.kill("SIGTERM");
+        await new Promise<void>((r) => child.once("exit", () => r()));
+      }
+
+      // HTTP POST /api/ingest also rejects blank/whitespace docPath with 400
+      const tok = generateCsprngToken();
+      const store = new TokenPolicyStore();
+      store.register(tok, owner);
+      const srv = await startStudioHttpServer({
+        hub,
+        tokenStore: store,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      try {
+        const hdr = { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" };
+        for (const docPath of ["", "   "]) {
+          const res = await fetch(`${srv.url}/api/ingest`, {
+            method: "POST",
+            headers: hdr,
+            body: JSON.stringify({
+              scope: "p-mcp",
+              docPath,
+              text: "nao deve gravar",
+              whySaved: "motivo suficientemente longo",
+            }),
+          });
+          expect(res.status).toBe(400);
+        }
+      } finally {
+        await srv.close();
+      }
+      expect(dir.length).toBeGreaterThan(0);
     }));
 });
