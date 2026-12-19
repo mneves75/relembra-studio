@@ -1,6 +1,8 @@
-# Relembra Studio (`v0.8.1`)
+# Relembra Studio (`v0.9.0`)
 
-Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.15`) sem outras dependências externas de runtime.
+Hub local-first clean-room MIT de conhecimento e pesquisa multi-modal para agentes de IA, construído sobre [`relembra`](https://github.com/mneves75/relembra) (`relembra@1.0.0-beta.22`) sem outras dependências externas de runtime.
+
+Interface web (`src/ui/`), manual (`/manual.html`) e guia público (`site/`) agora funcionam integralmente em **português (`pt-BR`) e inglês (`en-US`)** com detecção automática do idioma do navegador/SO (`?lang=` → `localStorage` → `navigator.languages`) e seletor `PT`/`EN`.
 
 A visão geral mostra as seis capturas mais recentes e os totais da janela de até 100 registros. Os detalhes continuam disponíveis na aba Captura. Veja as [medições em rede lenta](docs/performance.md), os [modelos formais em TLA+/EveryState](docs/formal/README.md) e as [propriedades de regressão](docs/bug-properties.md).
 
@@ -20,7 +22,7 @@ bun run build
 node dist/cli/main.js --version
 ```
 
-Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.8.1`.
+Use `--version` ou `-v` para conferir a versão instalada sem abrir o banco ou criar o cofre. Por exemplo, esta versão imprime `0.9.0`.
 
 Conectar diretamente ao banco atual do `relembra` (`~/.relembra/relembra.db`) mantendo o cofre de snapshots separado em `~/.relembra-studio/vault`, e abrir o Google Chrome autenticado via código descartável de 60 s sem imprimir tokens em stdout:
 
@@ -102,7 +104,7 @@ relembra-studio serve --port 4318 --public-origin https://brain.empresa.com
 
 - **Anti-SSRF e DNS Rebinding:** `resolveAndPinFetch` e o proxy local `startSsrfPinningProxy` (usado por `git` e `yt-dlp`) bloqueiam loopback, RFC1918, Tailscale CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), IPv4-mapped/translated, NAT64 e redirecionamentos não-públicos.
 - **CVE-2025-66414 & Auth:** `validateHostAndOrigin` exige `Host`/`Origin` com porta exata em `127.0.0.1`/`localhost`; `GET /auth/launch` aceita apenas código CSPRNG de uso único (TTL 60 s) e redireciona com `Referrer-Policy: no-referrer`; tokens de agente são bloqueados para aprovação no `relembra`, `eval` e purga.
-- **CaMeL, SPDX & SQLite PRAGMAs:** saídas MCP aplicam escape XML unificado (`escapeCaMeLValue`) em conteúdo estruturado e texto plano; `PERMISSIVE_SPDX_ALLOWLIST` valida toda a expressão SPDX antes do ranking `OR` e falha fechado em `"unknown"`; a conexão SQLite do Studio (`StudioDatabase.db`) impõe todos os 5 PRAGMAs (`foreign_keys`, `recursive_triggers`, `WAL`, `synchronous=FULL`, `secure_delete`), enquanto o handle auxiliar Layer 3 (`relembra@1.0.0-beta.15`) opera sobre tabelas sem triggers com `foreign_keys`, `WAL`, `synchronous=FULL` e `secure_delete`.
+- **CaMeL, SPDX & SQLite PRAGMAs:** saídas MCP aplicam escape XML unificado (`escapeCaMeLValue`) em conteúdo estruturado e texto plano; `PERMISSIVE_SPDX_ALLOWLIST` valida toda a expressão SPDX antes do ranking `OR` e falha fechado em `"unknown"`; a conexão SQLite do Studio (`StudioDatabase.db`) impõe todos os 5 PRAGMAs (`foreign_keys`, `recursive_triggers`, `WAL`, `synchronous=FULL`, `secure_delete`), enquanto o handle auxiliar Layer 3 (`relembra@1.0.0-beta.22`) opera sobre tabelas sem triggers com `foreign_keys`, `WAL`, `synchronous=FULL` e `secure_delete`.
 - **Modelo completo de segurança, privacidade e resposta a incidentes:** consulte [SECURITY.md](./SECURITY.md) (inventário de dependências/binários locais, retenção/backup cifrado em disco, rotação de tokens CSPRNG e contato de divulgação).
 - **Backup e restauração do `relembra.db`:**
 
@@ -132,6 +134,7 @@ env -u NODE_OPTIONS bun run lint
 env -u NODE_OPTIONS bun run test
 env -u NODE_OPTIONS bun run test:node
 env -u NODE_OPTIONS bun run measure:ui 3
+env -u NODE_OPTIONS bun run measure:site
 gitleaks git --redact .
 ```
 

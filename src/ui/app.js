@@ -179,7 +179,30 @@ for (const btn of themeButtons) {
 }
 window.addEventListener("storage", (ev) => {
   if (ev.key === STORAGE_THEME_KEY) applyTheme(ev.newValue || "system");
+  else if (ev.key === "studio-lang") setLang(ev.newValue || "pt-BR", false);
 });
+
+const langBtns = [...document.querySelectorAll("[data-lang-choice]")];
+let applyEnMod = null;
+async function setLang(choice, persist = true) {
+  const lang = choice === "en" ? "en" : "pt-BR";
+  if (persist) {
+    try {
+      localStorage.setItem("studio-lang", lang);
+    } catch {}
+  }
+  for (const b of langBtns) {
+    b.setAttribute("aria-pressed", b.dataset.langChoice === lang ? "true" : "false");
+  }
+  if (lang === "en" || applyEnMod) {
+    applyEnMod ??= (await import("/i18n-en.js")).applyConsoleLang;
+    applyEnMod(lang);
+  }
+}
+for (const b of langBtns) {
+  b.addEventListener("click", () => setLang(b.dataset.langChoice || "pt-BR"));
+}
+if (document.documentElement.lang === "en") setLang("en", false);
 
 // ---------------------------------------------------------------- Navigation
 const sidebar = document.getElementById("sidebar");

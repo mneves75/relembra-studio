@@ -1,6 +1,6 @@
 {
   "name": "relembra-studio",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Local-first clean-room second brain and AI agent research hub built on relembra.",
   "license": "MIT",
   "author": "mneves75",
@@ -26,7 +26,7 @@
     }
   },
   "scripts": {
-    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs && bun build --minify --target browser --external /doc-inspector.js src/ui/app.js src/ui/doc-inspector.js src/ui/doc-inspector.css src/ui/theme-init.js src/ui/styles.css src/ui/manual.js src/ui/manual.css --outdir dist/ui",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs && bun build --minify --target browser --root src/ui --external /doc-inspector.js --external /i18n-en.js --external /manual-en.js src/ui/app.js src/ui/doc-inspector.js src/ui/doc-inspector.css src/ui/i18n-en.js src/ui/manual-en.js src/ui/theme-init.js src/ui/styles.css src/ui/manual.js src/ui/manual.css --outdir dist/ui",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
     "test": "bun test --parallel=4 --timeout 20000",
@@ -34,11 +34,11 @@
     "dev": "bun run src/cli/main.ts",
     "measure:ci": "UI_SEED_COUNT=100 node scripts/measure-ui.mjs 1",
     "measure:ui": "node scripts/measure-ui.mjs",
-    "build:site": "node scripts/build-site.mjs",
+    "build:site": "bun scripts/build-site.mjs",
     "measure:site": "node scripts/measure-site.mjs"
   },
   "dependencies": {
-    "relembra": "1.0.0-beta.15"
+    "relembra": "1.0.0-beta.22"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

@@ -23,7 +23,7 @@ Colors keep a minimum `4.5:1` contrast ratio for body text and `>= 3:1` for non-
 
 ## Typography
 
-- **Primary face:** Self-hosted `Inter Tight` (`300–600`, SIL OFL 1.1) in `src/ui/fonts/` and `site/assets/fonts/`. The public guide loads it with `font-display: optional` (without `crossorigin` preload so `file://` stays error-free) to guarantee zero layout shift.
+- **Display face:** Self-hosted static `Inter Tight` (`wght=600`, `7,148 B` WOFF2 subset covering PT-BR + EN display headings and brand mark) in `site/assets/fonts/` (full variable `300–600`, SIL OFL 1.1 preserved in `src/ui/fonts/`). The public guide loads it with `font-display: optional` (skipping download entirely on `saveData` / `slow-2g|2g|3g` via `.system-type`, and omitting `crossorigin` preload so `file://` stays error-free) while body copy uses `system-ui` to guarantee zero layout shift and minimize wire bytes.
 - **Monospace:** System monospace (`ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace`) reserved strictly for CLI commands, MCP tool names, scopes, hashes, IDs, and tabular metrics.
 - **Numerals:** `font-variant-numeric: tabular-nums` globally.
 
@@ -42,4 +42,4 @@ Colors keep a minimum `4.5:1` contrast ratio for body text and `>= 3:1` for non-
 ## Byte Budgets & Verification
 
 - **Console (`src/ui/`):** Verified by `bun run measure:ui 3` (see [docs/performance.md](docs/performance.md)).
-- **Public guide (`site/`):** Verified by `bun test test/site.test.ts` and `bun run measure:site`: `< 25,000 B` gzipped excluding `inter-tight.woff2`, `< 75,000 B` total including font, `0` CLS, `0` horizontal overflow at `1440×900` and `375×812` (light/dark HTTP + `file://`), and strict CSP with zero inline scripts or styles.
+- **Public guide (`site/`):** Verified by `bun test test/site.test.ts` and `bun run measure:site`: `< 27,000 B` Brotli-11 text-only (`26,060 B`), `< 34,617 B` Brotli-11 with display font (`33,208 B`, `> 50%` below `v0.8.1`'s `69,234 B` even with both `pt-BR` and `en` inline), `< 39,000 B` gzip-9 with display font, `0` CLS, `0` horizontal overflow at `1440×900` and `375×812` (`pt-BR` / `en-US`, light/dark, slow-network HTTP + `file://`), and strict CSP with zero inline scripts or styles.

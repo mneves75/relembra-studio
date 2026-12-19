@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
 
 const root = resolve(fileURLToPath(import.meta.url), "..", "..");
@@ -18,6 +20,13 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+const COMPRESSIBLE = new Set([".html", ".css", ".js", ".svg", ".txt"]);
+
+const sitePatterns = execFileSync("bun", ["build", "scripts/site-patterns.js", "--format=iife"], {
+  cwd: root,
+  encoding: "utf8",
+}).trim();
+
 function startStaticServer() {
   return new Promise((resolveStart, rejectStart) => {
     const server = createServer((req, res) => {
@@ -29,11 +38,19 @@ function startStaticServer() {
         return;
       }
       try {
-        const body = readFileSync(filePath);
-        res.writeHead(200, {
-          "Content-Type": MIME[extname(filePath)] || "application/octet-stream",
+        const ext = extname(filePath);
+        const raw = readFileSync(filePath);
+        const accept = String(req.headers["accept-encoding"] || "");
+        const useGz = COMPRESSIBLE.has(ext) && /\bgzip\b/i.test(accept);
+        const body = useGz ? gzipSync(raw, { level: 9 }) : raw;
+        const headers = {
+          "Content-Type": MIME[ext] || "application/octet-stream",
           "Cache-Control": "no-store",
-        });
+          Vary: "Accept-Encoding",
+          "Content-Length": String(body.length),
+        };
+        if (useGz) headers["Content-Encoding"] = "gzip";
+        res.writeHead(200, headers);
         res.end(body);
       } catch {
         res.writeHead(404).end();
@@ -93,14 +110,37 @@ async function attachErrorCollectors(page) {
 }
 
 async function checkViewport(browser, baseUrl, options) {
-  const { width, height, colorScheme, label, runFlows, screenshotName } = options;
-  const context = await browser.newContext({ viewport: { width, height }, colorScheme });
+  const { width, height, colorScheme, locale, label, runFlows, screenshotName, slowNetwork } =
+    options;
+  const isHttp = baseUrl.startsWith("http");
+  const context = await browser.newContext({ viewport: { width, height }, colorScheme, locale });
   const page = await context.newPage();
   const errors = await attachErrorCollectors(page);
+  let wireBytes = 0;
+  let reqCount = 0;
+  let cdp;
+  if (slowNetwork) {
+    cdp = await context.newCDPSession(page);
+    await cdp.send("Network.enable");
+    await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+    await cdp.send("Network.emulateNetworkConditions", {
+      offline: false,
+      latency: 400,
+      downloadThroughput: 500000 / 8,
+      uploadThroughput: 250000 / 8,
+    });
+    cdp.on("Network.loadingFinished", (ev) => {
+      wireBytes += ev.encodedDataLength || 0;
+      reqCount += 1;
+    });
+  }
+
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await page.evaluate(() => document.fonts.ready);
 
+  const expectedLang = locale.toLowerCase().startsWith("pt") ? "pt-BR" : "en";
   const metrics = await page.evaluate(() => ({
+    lang: document.documentElement.lang,
     scrollWidth: document.documentElement.scrollWidth,
     innerWidth: window.innerWidth,
     cls: window.__cls || 0,
@@ -109,6 +149,7 @@ async function checkViewport(browser, baseUrl, options) {
     title: document.title,
   }));
 
+  assert.equal(metrics.lang, expectedLang, `${label}: expected auto-detected lang ${expectedLang}`);
   assert(metrics.title.includes("Relembra Studio"), `${label}: unexpected title ${metrics.title}`);
   assert.equal(
     metrics.cspViolations.length,
@@ -131,6 +172,32 @@ async function checkViewport(browser, baseUrl, options) {
   }
 
   if (runFlows) {
+    // Check @ui-sdk/core tabs pattern on #workflow-tablist
+    await page.evaluate(sitePatterns);
+    await page.evaluate(() => globalThis.verifySiteTabs());
+
+    // Bilingual PT <-> EN toggle + URL sync on HTTP
+    const otherLang = expectedLang === "pt-BR" ? "en" : "pt-BR";
+    await page.click(`[data-set-lang="${otherLang}"]`);
+    assert.equal(await page.evaluate(() => document.documentElement.lang), otherLang);
+    assert.equal(await page.getAttribute(`[data-set-lang="${otherLang}"]`, "aria-pressed"), "true");
+    if (isHttp) {
+      assert(
+        page.url().includes(`lang=${otherLang}`),
+        `${label}: URL missing lang=${otherLang}: ${page.url()}`,
+      );
+    }
+    const switchedTitle = await page.evaluate(() => document.title);
+    assert(
+      otherLang === "en"
+        ? switchedTitle.includes("second brain")
+        : switchedTitle.includes("segundo cérebro"),
+      `${label}: title did not switch for ${otherLang}: ${switchedTitle}`,
+    );
+    // Switch back to pt-BR for deterministic assertions below
+    await page.click('[data-set-lang="pt-BR"]');
+    assert.equal(await page.evaluate(() => document.documentElement.lang), "pt-BR");
+
     // Mobile/tablet navigation disclosure check (<= 1020px)
     if (width <= 1020) {
       await page.click("#mobile-nav > summary");
@@ -149,39 +216,39 @@ async function checkViewport(browser, baseUrl, options) {
 
     // Hero layer buttons
     await page.click('[data-layer="2"]');
-    assert((await page.textContent("#layer-readout-title"))?.includes("Camada 2"));
+    assert((await page.textContent("#layer-t"))?.includes("Camada 2"));
     await page.click('[data-layer="3"]');
-    assert((await page.textContent("#layer-readout-title"))?.includes("Camada 3"));
+    assert((await page.textContent("#layer-t"))?.includes("Camada 3"));
     await page.click('[data-layer="1"]');
 
     // Bad input: short --why
     await page.fill("#sim-why", "curto");
-    await page.click('#sim-capture-form button[type="submit"]');
-    assert.equal(await page.getAttribute("#sim-capture-verdict", "data-state"), "blocked");
-    assert((await page.textContent("#sim-verdict-title"))?.includes("--why"));
+    await page.click('#sim-form button[type="submit"]');
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked");
+    assert((await page.textContent("#sim-v-title"))?.includes("--why"));
 
     // Preset: SSRF Tailscale CGNAT block
     await page.click('[data-preset="ssrf"]');
-    assert.equal(await page.getAttribute("#sim-capture-verdict", "data-state"), "blocked");
-    assert((await page.textContent("#sim-verdict-detail"))?.includes("100.64.0.0/10"));
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked");
+    assert((await page.textContent("#sim-v-detail"))?.includes("100.64.0.0/10"));
 
     // Preset: SPDX AGPL-3.0 fail-closed block
     await page.click('[data-preset="agpl"]');
-    assert.equal(await page.getAttribute("#sim-capture-verdict", "data-state"), "blocked");
-    assert((await page.textContent("#sim-verdict-title"))?.includes("SPDX"));
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked");
+    assert((await page.textContent("#sim-v-title"))?.includes("SPDX"));
 
     // Preset: Draft capture requires doc:* modality
     await page.check("#sim-as-draft");
-    await page.selectOption("#sim-kind", "Artigo web");
+    await page.selectOption("#sim-kind", "web");
     await page.fill("#sim-source", "https://example.org/post");
     await page.fill("#sim-why", "Testar bloqueio de draft fora de doc:*");
-    await page.click('#sim-capture-form button[type="submit"]');
-    assert.equal(await page.getAttribute("#sim-capture-verdict", "data-state"), "blocked");
-    assert((await page.textContent("#sim-verdict-title"))?.includes("doc:*"));
+    await page.click('#sim-form button[type="submit"]');
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked");
+    assert((await page.textContent("#sim-v-title"))?.includes("doc:*"));
 
     // Preset: Draft capture -> hidden from keyword search until owner publishes
     await page.click('[data-preset="draft"]');
-    assert.equal(await page.getAttribute("#sim-capture-verdict", "data-state"), "draft");
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "draft");
     await page.fill("#sim-search", "checklist-release");
     assert.equal(await page.locator("#sim-results .sim-empty").count(), 1);
     await page.fill("#sim-search", "");
@@ -191,21 +258,21 @@ async function checkViewport(browser, baseUrl, options) {
     const agentText = await page.textContent("#sim-results");
     assert(!agentText?.includes("contrato Acme"), `${label}: agent leaked cliente/acme`);
     await page.locator('#sim-results button:has-text("Publicar rascunho")').first().click();
-    assert((await page.textContent("#sim-receipt-title"))?.includes("403"));
+    assert((await page.textContent("#sim-r-title"))?.includes("403"));
 
     // Owner publishes draft -> searchable -> promotes -> purges in 4 stages
     await page.click('[data-principal="owner"]');
     await page.locator('#sim-results button:has-text("Publicar rascunho")').first().click();
-    assert((await page.textContent("#sim-receipt-title"))?.includes("Rascunho publicado"));
+    assert((await page.textContent("#sim-r-title"))?.includes("Rascunho publicado"));
     await page.fill("#sim-search", "checklist-release");
     assert.equal(await page.locator("#sim-results .sim-item").count(), 1);
     await page
       .locator('#sim-results button:has-text("Aprovar fato para Camada 3")')
       .first()
       .click();
-    assert((await page.textContent("#sim-receipt-body"))?.includes("<memory "));
+    assert((await page.textContent("#sim-r-body"))?.includes("<memory "));
     await page.locator('#sim-results button:has-text("Purgar em 4 etapas")').first().click();
-    assert((await page.textContent("#sim-receipt-body"))?.includes("[0, 0, 0]"));
+    assert((await page.textContent("#sim-r-body"))?.includes("[0, 0, 0]"));
     await page.click("#sim-reset");
 
     // Tabs click + ArrowRight keyboard check
@@ -213,7 +280,6 @@ async function checkViewport(browser, baseUrl, options) {
     await page.focus("#tab-capturar");
     await page.keyboard.press("ArrowRight");
     assert.equal(await page.getAttribute("#tab-docs", "aria-selected"), "true");
-    assert.equal(await page.getAttribute("#tab-docs", "tabindex"), null);
 
     // FAQ expand all / collapse all
     const faqToggle = page.locator('[command="--toggle-all"][commandfor="faq-list"]');
@@ -252,9 +318,13 @@ async function checkViewport(browser, baseUrl, options) {
   await context.close();
   return {
     label,
+    locale,
+    lang: metrics.lang,
     scrollWidth: metrics.scrollWidth,
     innerWidth: metrics.innerWidth,
     cls: metrics.cls,
+    wireBytes,
+    reqCount,
   };
 }
 
@@ -267,9 +337,23 @@ try {
       width: 1440,
       height: 900,
       colorScheme: "light",
-      label: "http-desktop-light",
+      locale: "pt-BR",
+      label: "http-desktop-light-pt",
       runFlows: true,
-      screenshotName: "desktop-light.png",
+      slowNetwork: true,
+      screenshotName: "desktop-pt.png",
+    }),
+  );
+  results.push(
+    await checkViewport(browser, server.url, {
+      width: 1440,
+      height: 900,
+      colorScheme: "light",
+      locale: "en-US",
+      label: "http-desktop-light-en",
+      runFlows: true,
+      slowNetwork: true,
+      screenshotName: "desktop-en.png",
     }),
   );
   results.push(
@@ -277,8 +361,10 @@ try {
       width: 1440,
       height: 900,
       colorScheme: "dark",
-      label: "http-desktop-dark",
+      locale: "pt-BR",
+      label: "http-desktop-dark-pt",
       runFlows: false,
+      slowNetwork: false,
       screenshotName: "desktop-dark.png",
     }),
   );
@@ -287,19 +373,23 @@ try {
       width: 375,
       height: 812,
       colorScheme: "light",
-      label: "http-mobile-light",
+      locale: "pt-BR",
+      label: "http-mobile-light-pt",
       runFlows: true,
-      screenshotName: "mobile-light.png",
+      slowNetwork: true,
+      screenshotName: "mobile-pt.png",
     }),
   );
   results.push(
     await checkViewport(browser, server.url, {
       width: 375,
       height: 812,
-      colorScheme: "dark",
-      label: "http-mobile-dark",
+      colorScheme: "light",
+      locale: "en-US",
+      label: "http-mobile-light-en",
       runFlows: false,
-      screenshotName: "",
+      slowNetwork: true,
+      screenshotName: "mobile-en.png",
     }),
   );
   const fileUrl = pathToFileURL(join(siteDir, "index.html")).href;
@@ -308,8 +398,10 @@ try {
       width: 1440,
       height: 900,
       colorScheme: "light",
-      label: "file-desktop-light",
+      locale: "pt-BR",
+      label: "file-desktop-light-pt",
       runFlows: true,
+      slowNetwork: false,
       screenshotName: "",
     }),
   );
