@@ -8,7 +8,6 @@ import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import {
-  STUDIO_HUB_TOOLS,
   STUDIO_MCP_INSTRUCTIONS,
   STUDIO_MCP_PROTOCOL_VERSION,
   STUDIO_MCP_SUPPORTED_VERSIONS,
@@ -56,65 +55,8 @@ interface StrictToolSchema {
   readonly required: readonly string[];
 }
 
-const TOOL_SCHEMAS = new Map<string, StrictToolSchema>([
-  [
-    "wake",
-    {
-      properties: {
-        scope: { type: "string" },
-        budgetBytes: { type: "integer", minimum: 1 },
-        budget: { type: "integer", minimum: 1 },
-      },
-      required: [],
-    },
-  ],
-  [
-    "find",
-    {
-      properties: {
-        query: { type: "string", minLength: 1 },
-        scope: { type: "string" },
-        limit: { type: "integer", minimum: 1 },
-        budgetBytes: { type: "integer", minimum: 1 },
-        budget: { type: "integer", minimum: 1 },
-      },
-      required: ["query"],
-    },
-  ],
-  [
-    "brief",
-    {
-      properties: {
-        topic: { type: "string", minLength: 1 },
-        scope: { type: "string" },
-        budgetBytes: { type: "integer", minimum: 1 },
-        budget: { type: "integer", minimum: 1 },
-      },
-      required: ["topic"],
-    },
-  ],
-  [
-    "note",
-    {
-      properties: {
-        scope: { type: "string", minLength: 1 },
-        text: { type: "string", minLength: 1 },
-        opId: { type: "string" },
-        pinned: { type: "boolean" },
-      },
-      required: ["scope", "text"],
-    },
-  ],
-  [
-    "retract",
-    {
-      properties: {
-        memoryId: { type: "string", minLength: 1 },
-      },
-      required: ["memoryId"],
-    },
-  ],
-  ...STUDIO_HUB_TOOLS.map((tool): [string, StrictToolSchema] => {
+const TOOL_SCHEMAS = new Map<string, StrictToolSchema>(
+  STUDIO_TOOL_MANIFEST.map((tool): [string, StrictToolSchema] => {
     const schema = tool.inputSchema as {
       readonly properties?: Readonly<Record<string, JsonSchemaProperty>>;
       readonly required?: readonly string[];
@@ -127,7 +69,7 @@ const TOOL_SCHEMAS = new Map<string, StrictToolSchema>([
       },
     ];
   }),
-]);
+);
 
 function validatePropertyValue(
   toolName: string,
@@ -142,9 +84,9 @@ function validatePropertyValue(
     if (typeof val !== "string") {
       throw new RangeError(`Argument "${key}" in tool "${toolName}" must be a string`);
     }
-    if (spec.minLength !== undefined && val.length < spec.minLength) {
+    if (spec.minLength !== undefined && val.trim().length < spec.minLength) {
       throw new RangeError(
-        `Argument "${key}" in tool "${toolName}" must be at least ${spec.minLength} characters`,
+        `Argument "${key}" in tool "${toolName}" must be at least ${spec.minLength} non-whitespace characters`,
       );
     }
     if (spec.maxLength !== undefined && val.length > spec.maxLength) {
@@ -232,6 +174,14 @@ function asString(v: unknown, field: string): string {
 
 function asOptionalString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim() !== "" ? v : undefined;
+}
+
+function asOptionalNonEmptyString(v: unknown, field: string): string | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== "string" || v.trim() === "") {
+    throw new RangeError(`${field} must be a non-empty string`);
+  }
+  return v;
 }
 
 function asOptionalNumber(v: unknown): number | undefined {
@@ -688,7 +638,7 @@ export class StudioMcpDispatcher {
           scope,
           opId,
           whySaved,
-          docPath: asOptionalString(args["docPath"]),
+          docPath: asOptionalNonEmptyString(args["docPath"], "docPath"),
           expectedRevision: asOptionalNonNegInt(args["expectedRevision"], "expectedRevision"),
           modality: asOptionalString(args["modality"]) as
             | "web_article"
@@ -1056,7 +1006,7 @@ export class StudioMcpDispatcher {
       case "kb_doc": {
         const action = asString(args["action"], "action");
         const scope = asOptionalString(args["scope"]);
-        const docPath = asOptionalString(args["docPath"]);
+        const docPath = asOptionalNonEmptyString(args["docPath"], "docPath");
         const artifactId = asOptionalString(args["artifactId"]);
         if (action === "list") {
           const docs = this.hub.listLivingDocuments(principal, {

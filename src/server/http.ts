@@ -916,8 +916,10 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/ingest") {
         const body = await readJsonBody(req);
-        if (body["docPath"] !== undefined && typeof body["docPath"] !== "string") {
-          throw new RangeError("docPath must be a string");
+        if (body["docPath"] !== undefined) {
+          if (typeof body["docPath"] !== "string" || body["docPath"].trim() === "") {
+            throw new RangeError("docPath must be a non-empty string");
+          }
         }
         const reqScope = String(body["scope"] ?? principal.writable[0] ?? "research/global");
         const opId = String(
