@@ -95,7 +95,13 @@
   color: var(--graphite-ink);
   text-decoration: none;
   touch-action: manipulation;
-  transition: border-color 160ms var(--ease-out);
+  transition:
+    border-color 160ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.path-card:active {
+  transform: scale(0.97);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -348,6 +354,12 @@
   .def-list > div,
   .ui-map {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .path-card:active {
+    transform: none;
   }
 }
 
