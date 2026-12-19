@@ -88,6 +88,8 @@ const STATIC_MIME: Readonly<Record<string, string>> = {
   "/manual.html": "text/html; charset=utf-8",
   "/manual.css": "text/css; charset=utf-8",
   "/manual.js": "application/javascript; charset=utf-8",
+  "/i18n-en.js": "application/javascript; charset=utf-8",
+  "/manual-en.js": "application/javascript; charset=utf-8",
   "/session-handoff.js": "application/javascript; charset=utf-8",
   "/fonts/inter-tight.woff2": "font/woff2",
 };

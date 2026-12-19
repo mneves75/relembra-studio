@@ -126,7 +126,10 @@ async function measure(width, run) {
     host: "127.0.0.1",
     port: 0,
   });
-  const page = await browser.newPage({ viewport: { width, height: width < 600 ? 812 : 900 } });
+  const page = await browser.newPage({
+    viewport: { width, height: width < 600 ? 812 : 900 },
+    locale: "pt-BR",
+  });
   // Include HTTP headers and the still-open SSE stream without recording their contents.
   const sockets = new Set();
   const network = channel("http.server.request.start");
@@ -451,9 +454,78 @@ async function measure(width, run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+async function checkEnglishLocale() {
+  const dir = mkdtempSync(join(tmpdir(), "rst-ui-en-"));
+  const studioDb = openStudioDatabase({
+    dbPath: join(dir, "studio.db"),
+    vaultDir: join(dir, "vault"),
+  });
+  const tokenStore = new TokenPolicyStore();
+  tokenStore.register(generateCsprngToken(), {
+    id: "owner",
+    scopes: ["research/global"],
+    readable: ["research/global"],
+    writable: ["research/global"],
+    owned: ["research/global"],
+    promotable: ["research/global"],
+    pinnable: ["research/global"],
+    trustCeiling: "owner",
+    cleanRoomMode: "standard",
+    actorKind: "human",
+    provenance: { agent: "fixture", harness: "browser", model: "fixture", host: "local" },
+  });
+  const srv = await startStudioHttpServer({
+    hub: new StudioHub({ studioDb }),
+    tokenStore,
+    host: "127.0.0.1",
+    port: 0,
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "en-US" });
+  try {
+    const errs = [];
+    page.on("pageerror", (e) => errs.push(e.message));
+    await page.addInitScript(() => {
+      window.enShifts = [];
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) if (!e.hadRecentInput) window.enShifts.push(e.value);
+      }).observe({ type: "layout-shift", buffered: true });
+    });
+    await page.goto(srv.url, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => document.documentElement.lang === "en");
+    await page.waitForFunction(
+      () => document.getElementById("h-connect")?.textContent === "Sign in to Studio",
+    );
+    await page.click('[data-lang-choice="pt-BR"]');
+    await page.waitForFunction(() => document.documentElement.lang === "pt-BR");
+    await page.waitForFunction(
+      () => document.getElementById("h-connect")?.textContent === "Entre no Studio",
+    );
+    await page.click('[data-lang-choice="en"]');
+    await page.waitForFunction(
+      () => document.getElementById("h-connect")?.textContent === "Sign in to Studio",
+    );
+    assert.deepEqual(await page.evaluate(() => window.enShifts), []);
+    await page.goto(`${srv.url}/manual.html`, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => document.querySelector("h1")?.textContent === "User manual");
+    await page.click('[data-lang-choice="pt-BR"]');
+    await page.waitForFunction(
+      () => document.querySelector("h1")?.textContent === "Manual do usuário",
+    );
+    await page.click('[data-lang-choice="en"]');
+    await page.waitForFunction(() => document.querySelector("h1")?.textContent === "User manual");
+    assert.deepEqual(errs, []);
+    console.log(JSON.stringify({ localeCheck: "en-US", ok: true }));
+  } finally {
+    await page.close();
+    await srv.close();
+    await studioDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 try {
   for (let run = 0; run < samples; run++)
     await Promise.all([measure(375, run), measure(1440, run)]);
+  await checkEnglishLocale();
 } finally {
   await browser.close();
 }

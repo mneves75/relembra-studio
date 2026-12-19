@@ -15,6 +15,17 @@ import {
   TokenPolicyStore,
 } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
+import {
+  applyOwnerAction,
+  evaluateCapture,
+  type Principal,
+  resolveInitialLang,
+  type SimRecord,
+  type StoredTheme,
+  type ThemeScheme,
+  toggleTheme,
+  visibleSimRecords,
+} from "../src/site/logic.js";
 import type { StudioPrincipal } from "../src/types.js";
 import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
 
@@ -908,3 +919,226 @@ test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surfac
       }
     }
   }));
+
+test("SitePreferences keeps query > storage > browser precedence and pins across OS flips", () => {
+  const next = samples(0x517e);
+  const queries = [null, undefined, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
+  const storedLangs = [null, undefined, "", "pt-BR", "en", "de"];
+  const browsers: (readonly string[] | undefined)[] = [
+    undefined,
+    [],
+    ["pt-BR", "en-US"],
+    ["en-US", "pt-BR"],
+    ["es-ES"],
+    ["fr-FR", "pt"],
+  ];
+
+  for (let i = 0; i < 200; i++) {
+    const queryLang = queries[next(queries.length)];
+    const storedLang = storedLangs[next(storedLangs.length)];
+    const browserLanguages = browsers[next(browsers.length)];
+    const got = resolveInitialLang({
+      queryLang,
+      storedLang,
+      browserLanguages,
+      browserLanguage: "en-US",
+    });
+    const norm = (v: string | null | undefined) => {
+      const s = v?.trim().toLowerCase() ?? "";
+      return s.startsWith("pt") ? "pt-BR" : s.startsWith("en") ? "en" : null;
+    };
+    const expectedBrowser =
+      browserLanguages && browserLanguages.length > 0
+        ? (browserLanguages.map((t) => norm(t)).find(Boolean) ?? "en")
+        : "en";
+    expect(got).toBe(norm(queryLang) ?? norm(storedLang) ?? expectedBrowser);
+  }
+
+  let storedTheme: StoredTheme = null;
+  let systemTheme: ThemeScheme = "light";
+  let metaContent: "light dark" | ThemeScheme = "light dark";
+  for (let i = 0; i < 200; i++) {
+    if (next(2) === 0) {
+      const res = toggleTheme(storedTheme, systemTheme);
+      storedTheme = res.storedTheme;
+      metaContent = res.metaContent;
+    } else {
+      const prevStored = storedTheme;
+      systemTheme = systemTheme === "dark" ? "light" : "dark";
+      // OS flips never clear an explicit user pin.
+      expect(storedTheme).toBe(prevStored);
+    }
+    expect(metaContent).toBe(storedTheme ?? "light dark");
+    if (storedTheme !== null) {
+      expect(metaContent).toBe(storedTheme);
+    }
+  }
+});
+
+test("SiteSimulator enforces SSRF, SPDX, draft isolation, scope boundaries, and owner-only actions", () => {
+  const next = samples(0x51a0);
+  const badSources: Array<{
+    kind: SimRecord["kind"];
+    source: string;
+    scope: string;
+    license: string;
+    asDraft: boolean;
+    why: string;
+  }> = [
+    {
+      kind: "web",
+      source: "http://100.64.0.42:8080/x",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "http://127.0.0.1/secret",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "http://192.168.1.5/admin",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "http://host.ts.net/api",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "ftp://example.org/file",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "https://user:pass@example.org/",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "repo",
+      source: "https://github.com/org/copyleft",
+      scope: "research/ia",
+      license: "AGPL-3.0-only",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "repo",
+      source: "https://github.com/org/unknown",
+      scope: "research/ia",
+      license: "unknown",
+      asDraft: false,
+      why: "Valid reason length",
+    },
+    {
+      kind: "web",
+      source: "https://example.org/post",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: true,
+      why: "Draft outside doc:*",
+    },
+    {
+      kind: "doc",
+      source: "doc:../escape.md",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: true,
+      why: "Traversal path attempt",
+    },
+    {
+      kind: "doc",
+      source: "doc:ok.md",
+      scope: "research/ia",
+      license: "MIT",
+      asDraft: true,
+      why: "short",
+    },
+  ];
+  for (const input of badSources) {
+    expect(evaluateCapture(input, 1).ok).toBe(false);
+  }
+
+  const scopesPool = ["research/ia", "projeto/api", "cliente/acme"];
+  const records: SimRecord[] = [];
+  let seq = 1;
+  for (let step = 0; step < 250; step++) {
+    const action = next(5);
+    if (action === 0) {
+      const asDraft = next(2) === 0;
+      const scope = scopesPool[next(scopesPool.length)] ?? "research/ia";
+      const token = `tok${step}uniq`;
+      const res = evaluateCapture(
+        asDraft
+          ? {
+              kind: "doc",
+              source: `doc:notes/${token}.md`,
+              license: "MIT",
+              scope,
+              why: `Draft note ${token}`,
+              asDraft: true,
+            }
+          : {
+              kind: "web",
+              source: `https://example.org/${token}`,
+              license: "MIT",
+              scope,
+              why: `Article reason ${token}`,
+              asDraft: false,
+            },
+        seq++,
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) records.push(res.record);
+    } else if (records.length > 0) {
+      const target = records[next(records.length)] as SimRecord;
+      const principal: Principal = next(2) === 0 ? "owner" : "agent";
+      const op = (["publish", "promote", "purge"] as const)[next(3)] ?? "publish";
+      const prevStatus = target.status;
+      const result = applyOwnerAction(target, op, principal);
+      if (principal === "agent") {
+        expect(result).toBe("denied");
+        expect(target.status).toBe(prevStatus);
+      } else if (prevStatus === "purged") {
+        expect(result).toBe("invalid_state");
+        expect(target.status).toBe("purged");
+      } else if (op === "purge") {
+        expect(result).toBe("ok");
+        expect(target.status).toBe("purged");
+        expect(target.spans).toBe(0);
+      }
+    }
+
+    for (const principal of ["owner", "agent"] as const) {
+      const all = visibleSimRecords(records, principal, "", "pt-BR");
+      const searched = visibleSimRecords(records, principal, "tok", "en");
+      for (const r of all) {
+        expect(r.status).not.toBe("purged");
+        if (principal === "agent") expect(r.scope).toBe("research/ia");
+      }
+      for (const r of searched) {
+        expect(r.status).toBe("live");
+        if (principal === "agent") expect(r.scope).toBe("research/ia");
+      }
+    }
+  }
+});

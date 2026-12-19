@@ -1,5 +1,42 @@
 # Studio performance and layout stability
 
+## 0.9.0 console & public guide
+
+After upgrading to `relembra@1.0.0-beta.22`, adding lazy bilingual `pt-BR`/`en-US` support
+across the console (`/i18n-en.js`, `3.22 KB`), manual (`/manual-en.js`, `3.10 KB`), and
+`theme-init.js`, removing dead `.stage-tools`/`.row-badge` CSS rules, and passing `--root src/ui`
+to `bun build`, run `bun run measure:ui 3` and `UI_SEED_COUNT=100 bun run measure:ui 3` in
+uncached Chrome (`400 ms` RTT, `500 kbit/s` down, `250 kbit/s` up). Each row reports three-run
+medians; the manual median stayed at `24,391` bytes (`< 30,000`).
+
+| Sources | Width (px) | Cold HTTP bytes | Full HTTP bytes | Full requests | Ready (ms) | First contentful paint (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 375 | 32683 | 58738 | 26 | 2523 | 1116 |
+| 0 | 1440 | 32683 | 58735 | 26 | 2499 | 1092 |
+| 100 | 375 | 32941 | 67515 | 26 | 2560 | 1120 |
+| 100 | 1440 | 32938 | 67556 | 26 | 2559 | 1124 |
+
+All twelve runs recorded zero layout shifts, zero horizontal overflow, and zero page errors,
+plus `{"localeCheck":"en-US","ok":true}` verifying automatic `en-US` detection and `EN -> PT -> EN`
+round-trips on both console and manual.
+
+### Public guide (`site/`) wire-byte hillclimb
+
+Measured with `bun test test/site.test.ts` and `bun run measure:site` (gzip HTTP, uncached
+CDP `400 ms` RTT, `500 kbit/s` down, `250 kbit/s` up, plus `file://`). The static `wght=600`
+`Inter Tight` display subset (`7,148 B`, down `-84.1%` from `44,916 B`) is skipped on
+`saveData`/`slow-2g|2g|3g` via `.system-type`.
+
+| Metric | `v0.8.1` (PT only, PR #11 base) | `v0.9.0` (PT + EN inline) | Change |
+| --- | ---: | ---: | ---: |
+| `site/assets/site.css` lines | 1,798 | 497 | **-72.4%** |
+| `site/index.html` lines | 923 | 594 | **-35.6%** |
+| `inter-tight.woff2` (WOFF2) | 44,916 B | 7,148 B | **-84.1%** |
+| Text-only wire bytes (Brotli-11) | 24,318 B (gz) | 26,060 B (br) | slow-3G w/o font: **-62.4%** vs total |
+| Total incl. display font (gzip-9) | 69,234 B | 37,032 B | **-46.5%** |
+| Total incl. display font (Brotli-11) | 69,234 B (gz baseline) | 33,208 B | **-52.0%** |
+| Chrome `measure:site` (6 viewports) | 5 viewports, 0 CLS | 6 viewports (`pt-BR`/`en-US`, HTTP + `file://`), 0 CLS, 0 overflow | APG tabs pass |
+
 ## 0.8.0 console
 
 After a frozen install and build, run `bun run measure:ui 3` and

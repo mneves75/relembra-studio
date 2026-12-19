@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+<meta name="referrer" content="no-referrer" />
+<meta name="color-scheme" content="light dark" />
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8" />
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
+<title>Relembra Studio: segundo cérebro local-first para agentes de IA</title>
+<meta name="description" content="Guia prático do Relembra Studio v0.9.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável." />
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="assets/site.min.css" />
+<script src="assets/boot.js"></script>
+<script defer src="assets/site.min.js"></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" focusable="false">
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8" /><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M5.6 18.4l1.3-1.3M17.1 6.9l1.3-1.3" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.2A7.5 7.5 0 0 1 9.8 4.5a7.5 7.5 0 1 0 9.7 9.7z" /></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></symbol>
+<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></symbol>
+</svg>
+
+<a class="skip" href="#conteudo"><span lang="pt-BR">Pular para o conteúdo</span><span lang="en">Skip to content</span></a>
+
+<header class="topbar" id="topo">
+<div class="wrap topbar-in">
+<a class="brand" href="#topo" aria-label="Relembra Studio" data-label-pt="Relembra Studio, início" data-label-en="Relembra Studio, home">
+<img class="brand-mark" src="assets/favicon.svg" alt="" width="30" height="30" />
+<span class="brand-name">Relembra Studio</span>
+<span class="brand-ver">v0.9.0</span>
+</a>
+
+<nav class="top-nav" aria-label="Seções" data-label-pt="Seções da página" data-label-en="Page sections">
+<a href="#camadas"><span lang="pt-BR">3 camadas</span><span lang="en">3 layers</span></a>
+<a href="#simulador"><span lang="pt-BR">Simulador</span><span lang="en">Simulator</span></a>
+<a href="#como-usar"><span lang="pt-BR">Como usar</span><span lang="en">Guide</span></a>
+<a href="#agentes"><span lang="pt-BR">Agentes MCP</span><span lang="en">MCP agents</span></a>
+<a href="#rotina"><span lang="pt-BR">Rotina</span><span lang="en">Routine</span></a>
+<a href="#provas"><span lang="pt-BR">Provas</span><span lang="en">Proof</span></a>
+</nav>
+
+<div class="top-actions">
+<div class="lang-seg" role="group" aria-label="Idioma" data-label-pt="Idioma" data-label-en="Language">
+<button type="button" data-set-lang="pt-BR" aria-pressed="true">PT</button>
+<button type="button" data-set-lang="en" aria-pressed="false">EN</button>
+</div>
+<button type="button" id="theme-toggle" class="icon-btn theme-toggle">
+<span class="to-dark"><svg class="icon" aria-hidden="true"><use href="#i-moon" /></svg><span class="sr"><span lang="pt-BR">Ativar tema escuro</span><span lang="en">Switch to dark theme</span></span></span>
+<span class="to-light"><svg class="icon" aria-hidden="true"><use href="#i-sun" /></svg><span class="sr"><span lang="pt-BR">Ativar tema claro</span><span lang="en">Switch to light theme</span></span></span>
+</button>
+<a class="top-gh" href="https://github.com/mneves75/relembra-studio" rel="noopener">GitHub</a>
+<a class="btn btn-prim" href="#comecar"><span class="i18n-slot"><span lang="pt-BR">Instalar</span><span lang="en">Install</span></span></a>
+<details class="mobile-nav" id="mobile-nav">
+<summary class="icon-btn" aria-label="Abrir navegação" data-label-pt="Abrir navegação" data-label-en="Open navigation"><svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg></summary>
+<nav class="mobile-nav-panel" aria-label="Seções" data-label-pt="Seções da página" data-label-en="Page sections">
+<a href="#camadas"><span lang="pt-BR">3 camadas</span><span lang="en">3 layers</span></a>
+<a href="#simulador"><span lang="pt-BR">Simulador</span><span lang="en">Simulator</span></a>
+<a href="#como-usar"><span lang="pt-BR">Como usar</span><span lang="en">Guide</span></a>
+<a href="#agentes"><span lang="pt-BR">Agentes MCP</span><span lang="en">MCP agents</span></a>
+<a href="#rotina"><span lang="pt-BR">Rotina</span><span lang="en">Routine</span></a>
+<a href="#provas"><span lang="pt-BR">Provas</span><span lang="en">Proof</span></a>
+<a href="#comecar"><span lang="pt-BR">Instalar</span><span lang="en">Install</span></a>
+<a href="https://github.com/mneves75/relembra-studio" rel="noopener">GitHub</a>
+</nav>
+</details>
+</div>
+</div>
+</header>
+
+<main id="conteudo" class="wrap" tabindex="-1">
+<section class="hero" id="camadas" aria-labelledby="hero-title">
+<div class="hero-copy">
+<h1 id="hero-title"><span lang="pt-BR">Seu segundo cérebro local para agentes de IA.</span><span lang="en">Your local second brain for AI agents.</span></h1>
+<p class="hero-lead">
+<span lang="pt-BR">Agentes como Claude, Codex e ChatGPT enviam artigos, links, PDFs, vídeos, repositórios GitHub e notas via MCP. O Relembra Studio guarda evidências imutáveis em SQLite com cofre AES-256-GCM, firewall SPDX e isolamento por escopo, e só o dono promove candidatos da pesquisa para memória curada (<code>trust: owner</code>) no <code>relembra</code>.</span>
+<span lang="en">Agents like Claude, Codex, and ChatGPT send articles, links, PDFs, videos, GitHub repos, and notes over MCP. Relembra Studio stores immutable evidence in SQLite with an AES-256-GCM vault, SPDX firewall, and scope isolation, and only the owner promotes research candidates to curated memory (<code>trust: owner</code>) in <code>relembra</code>.</span>
+</p>
+<div class="hero-acts">
+<a class="btn btn-dark" href="#comecar"><span class="i18n-slot"><span lang="pt-BR">Começar em 2 minutos</span><span lang="en">Start in 2 minutes</span></span></a>
+<a class="btn btn-ghost" href="#simulador"><span class="i18n-slot"><span lang="pt-BR">Testar no navegador</span><span lang="en">Try in browser</span></span></a>
+</div>
+<p class="hero-specs">
+<span lang="pt-BR">SQLite WAL + cofre AES-256-GCM · 16 ferramentas MCP · 0 dependências npm de terceiros · Licença MIT</span>
+<span lang="en">SQLite WAL + AES-256-GCM vault · 16 MCP tools · 0 third-party npm dependencies · MIT License</span>
+</p>
+</div>
+
+<div class="layer-map" aria-label="Arquitetura em três camadas" data-label-pt="Arquitetura em três camadas" data-label-en="Three-layer architecture">
+<div class="layer-list" role="group" aria-label="Escolha uma camada" data-label-pt="Escolha uma camada" data-label-en="Choose a layer">
+<button type="button" class="layer-btn" data-layer="1" aria-pressed="true">
+<span class="layer-t"><span lang="pt-BR">Camada 1: Fontes, snapshots e documentos vivos</span><span lang="en">Layer 1: Sources, snapshots, and living docs</span></span>
+<span class="layer-s"><span lang="pt-BR">Evidência bruta imutável com motivo salvo e cofre privado</span><span lang="en">Immutable raw evidence with saved reason and private vault</span></span>
+</button>
+<button type="button" class="layer-btn" data-layer="2" aria-pressed="false">
+<span class="layer-t"><span lang="pt-BR">Camada 2: Busca escopada, dossiês e matrizes</span><span lang="en">Layer 2: Scoped search, dossiers, and matrices</span></span>
+<span class="layer-s"><span lang="pt-BR">Trechos citados, rascunhos isolados e aviso auto-stale</span><span lang="en">Cited spans, isolated drafts, and auto-stale triggers</span></span>
+</button>
+<button type="button" class="layer-btn" data-layer="3" aria-pressed="false">
+<span class="layer-t"><span lang="pt-BR">Camada 3: Memória curada no relembra</span><span lang="en">Layer 3: Curated memory in relembra</span></span>
+<span class="layer-s"><span lang="pt-BR">Fatos de até 280 bytes; promoção curada (trust: owner) exige o dono</span><span lang="en">Up to 280-byte facts; curated promotion (trust: owner) requires owner</span></span>
+</button>
+</div>
+
+<div class="layer-out" aria-live="polite">
+<h2 id="layer-t"><span lang="pt-BR">Camada 1: Evidência bruta e documentos vivos</span><span lang="en">Layer 1: Raw evidence and living docs</span></h2>
+<p id="layer-s"><span lang="pt-BR">Guarda artigos web, PDFs/arXiv, vídeos com transcrição, repositórios GitHub e documentos versionados doc:* com motivo obrigatório (--why &gt;= 12 caracteres).</span><span lang="en">Stores web articles, PDFs/arXiv, captioned videos, GitHub repos, and versioned doc:* files with a mandatory reason (--why &gt;= 12 characters).</span></p>
+<dl>
+<div class="layer-row"><dt><span lang="pt-BR">Proteção</span><span lang="en">Guard</span></dt><dd id="layer-g">Proxy anti-SSRF, firewall SPDX fail-closed e cofre AES-256-GCM (0700)</dd></div>
+<div class="layer-row"><dt><span lang="pt-BR">Comandos</span><span lang="en">Commands</span></dt><dd id="layer-c">add, doc put/propose, kb_ingest, kb_doc, export/import-dir</dd></div>
+<div class="layer-row"><dt><span lang="pt-BR">Armazenamento</span><span lang="en">Storage</span></dt><dd id="layer-st">SQLite WAL (synchronous=FULL, secure_delete=ON) + snapshots cifrados</dd></div>
+</dl>
+</div>
+</div>
+</section>
+
+<section class="sec" id="simulador" aria-labelledby="sim-title">
+<div class="sec-head">
+<h2 id="sim-title"><span lang="pt-BR">Simulador local do segundo cérebro</span><span lang="en">Local second-brain simulator</span></h2>
+<p>
+<span lang="pt-BR">Simulação local em memória que reproduz as regras reais do Relembra Studio no navegador, sem fazer chamadas de rede nem gravar em disco. Teste entradas válidas e bloqueios propositais antes de instalar.</span>
+<span lang="en">In-memory simulation reproducing Relembra Studio’s real rules in your browser with zero network calls and no disk writes. Test valid captures and deliberate blocks before installing.</span>
+</p>
+</div>
+
+<div class="stage">
+<div class="sim-grid">
+<article class="surface" aria-labelledby="sim-cap-t">
+<h3 id="sim-cap-t"><span lang="pt-BR">Captura com guarda</span><span lang="en">Guarded capture</span></h3>
+<p class="note">
+<span lang="pt-BR">Experimente os cenários prontos ou altere os campos para testar anti-SSRF, firewall SPDX <code>strict_mit</code>, <code>--why</code> mínimo e isolamento de rascunhos.</span>
+<span lang="en">Try the presets or edit fields to test anti-SSRF, <code>strict_mit</code> SPDX firewall, minimum <code>--why</code>, and draft isolation.</span>
+</p>
+
+<div class="presets" role="group" aria-label="Cenários rápidos" data-label-pt="Cenários rápidos de captura" data-label-en="Capture presets">
+<button type="button" class="preset-btn" data-preset="ok"><span lang="pt-BR">Artigo público (MIT)</span><span lang="en">Public article (MIT)</span></button>
+<button type="button" class="preset-btn" data-preset="ssrf"><span lang="pt-BR">IP privado Tailscale</span><span lang="en">Tailscale private IP</span></button>
+<button type="button" class="preset-btn" data-preset="agpl"><span lang="pt-BR">Repo AGPL-3.0</span><span lang="en">AGPL-3.0 repo</span></button>
+<button type="button" class="preset-btn" data-preset="draft"><span lang="pt-BR">Rascunho doc:guia-mcp.md</span><span lang="en">Draft doc:guia-mcp.md</span></button>
+</div>
+
+<form id="sim-form" class="sim-form" novalidate>
+<div class="pair">
+<div class="field">
+<label for="sim-kind"><span lang="pt-BR">Tipo</span><span lang="en">Type</span></label>
+<select id="sim-kind">
+<option value="web" data-pt="Artigo web" data-en="Web article">Artigo web</option>
+<option value="repo" data-pt="Repositório GitHub" data-en="GitHub repo">Repositório GitHub</option>
+<option value="video" data-pt="Vídeo (yt-dlp)" data-en="Video (yt-dlp)">Vídeo (yt-dlp)</option>
+<option value="doc" data-pt="Documento vivo (doc:*)" data-en="Living doc (doc:*)">Documento vivo (doc:*)</option>
+</select>
+</div>
+<div class="field">
+<label for="sim-scope"><span lang="pt-BR">Escopo</span><span lang="en">Scope</span></label>
+<select id="sim-scope">
+<option value="research/ia">research/ia</option>
+<option value="projeto/api">projeto/api</option>
+<option value="cliente/acme">cliente/acme</option>
+</select>
+</div>
+</div>
+
+<div class="field">
+<label for="sim-source"><span lang="pt-BR">URL ou caminho <code>doc:*</code></span><span lang="en">URL or <code>doc:*</code> path</span></label>
+<input type="text" id="sim-source" value="https://example.org/mcp-2026-guia" autocomplete="off" spellcheck="false" required />
+</div>
+
+<div class="field">
+<label for="sim-license"><span lang="pt-BR">Licença SPDX simulada (modo <code>strict_mit</code>)</span><span lang="en">Simulated SPDX license (<code>strict_mit</code>)</span></label>
+<select id="sim-license">
+<option value="MIT">MIT</option>
+<option value="Apache-2.0">Apache-2.0</option>
+<option value="BSD-3-Clause">BSD-3-Clause</option>
+<option value="AGPL-3.0-only">AGPL-3.0-only</option>
+<option value="unknown">unknown</option>
+</select>
+</div>
+
+<div class="field">
+<label for="sim-why"><span lang="pt-BR">Motivo da captura (<code>--why</code>, mínimo 12 caracteres)</span><span lang="en">Why save (<code>--why</code>, min 12 chars)</span></label>
+<input type="text" id="sim-why" value="Referência técnica sobre transporte Streamable HTTP no MCP 2026" minlength="12" autocomplete="off" required />
+</div>
+
+<label class="check-row" for="sim-as-draft">
+<input type="checkbox" id="sim-as-draft" />
+<span><span lang="pt-BR">Enviar como rascunho de agente (0 spans na busca)</span><span lang="en">Submit as agent draft (0 spans in search)</span></span>
+</label>
+
+<button type="submit" class="btn btn-prim"><span lang="pt-BR">Testar captura</span><span lang="en">Test capture</span></button>
+</form>
+
+<div class="verdict" id="sim-verdict" data-state="idle" aria-live="polite">
+<strong id="sim-v-title"><span lang="pt-BR">Pronto para testar</span><span lang="en">Ready to test</span></strong>
+<span id="sim-v-detail"><span lang="pt-BR">Escolha um cenário acima ou preencha os campos para validar anti-SSRF, SPDX, --why e rascunhos.</span><span lang="en">Pick a preset above or edit fields to test anti-SSRF, SPDX, --why, and drafts.</span></span>
+</div>
+</article>
+
+<article class="surface" aria-labelledby="sim-s-t">
+<h3 id="sim-s-t"><span lang="pt-BR">Busca escopada, curadoria e purga</span><span lang="en">Scoped search, curation, and purge</span></h3>
+<div class="seg" role="group" aria-label="Identidade" data-label-pt="Identidade de acesso" data-label-en="Access identity">
+<button type="button" class="seg-btn" data-principal="owner" aria-pressed="true"><span lang="pt-BR">Dono (todos os escopos)</span><span lang="en">Owner (all scopes)</span></button>
+<button type="button" class="seg-btn" data-principal="agent" aria-pressed="false"><span lang="pt-BR">Agente (somente research/ia)</span><span lang="en">Agent (research/ia only)</span></button>
+</div>
+
+<div class="field">
+<label for="sim-search"><span lang="pt-BR">Buscar trechos indexados</span><span lang="en">Search indexed spans</span></label>
+<input type="search" id="sim-search" placeholder="Ex.: sqlite, mcp, acme" data-ph-pt="Ex.: sqlite, mcp, acme" data-ph-en="e.g. sqlite, mcp, acme" autocomplete="off" spellcheck="false" />
+</div>
+
+<p class="sim-meta" id="sim-meta" aria-live="polite"></p>
+<ul class="sim-list" id="sim-results"></ul>
+
+<div class="receipt" aria-live="polite">
+<strong id="sim-r-title"><span lang="pt-BR">Recibo e ações do dono</span><span lang="en">Receipt &amp; owner actions</span></strong>
+<pre id="sim-r-body">…</pre>
+</div>
+
+<div class="sim-foot">
+<span class="note"><span lang="pt-BR">Rascunhos ficam invisíveis na busca até publicação pelo dono.</span><span lang="en">Drafts stay invisible to search until the owner publishes them.</span></span>
+<button type="button" class="btn" id="sim-reset"><span lang="pt-BR">Restaurar simulação</span><span lang="en">Reset simulator</span></button>
+</div>
+</article>
+</div>
+</div>
+</section>
+
+<section class="sec" id="como-usar" aria-labelledby="howto-title">
+<div class="sec-head">
+<h2 id="howto-title"><span lang="pt-BR">Como usar como segundo cérebro</span><span lang="en">How to use it as a second brain</span></h2>
+<p>
+<span lang="pt-BR">O fluxo separa captura bruta, rascunhos revisáveis, pesquisa com citação verificável e memória curta curada. Percorra cada etapa abaixo.</span>
+<span lang="en">The workflow separates raw capture, reviewable drafts, cited research, and curated short-term memory. Step through each stage below.</span>
+</p>
+</div>
+
+<div class="tabs">
+<div class="tablist" id="workflow-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Etapas de uso" data-label-pt="Etapas de uso como segundo cérebro" data-label-en="Second-brain workflow steps">
+<button type="button" class="tab-btn" id="tab-capturar" role="tab" aria-selected="true" aria-controls="panel-capturar" tabindex="0" focusgroupstart><span lang="pt-BR">Capturar fontes</span><span lang="en">Capture sources</span></button>
+<button type="button" class="tab-btn" id="tab-docs" role="tab" aria-selected="false" aria-controls="panel-docs" tabindex="-1"><span lang="pt-BR">Documentos vivos</span><span lang="en">Living docs</span></button>
+<button type="button" class="tab-btn" id="tab-pesquisar" role="tab" aria-selected="false" aria-controls="panel-pesquisar" tabindex="-1"><span lang="pt-BR">Pesquisar com citação</span><span lang="en">Cited search</span></button>
+<button type="button" class="tab-btn" id="tab-camada3" role="tab" aria-selected="false" aria-controls="panel-camada3" tabindex="-1"><span lang="pt-BR">Dossiês e Camada 3</span><span lang="en">Dossiers &amp; Layer 3</span></button>
+<button type="button" class="tab-btn" id="tab-exportar" role="tab" aria-selected="false" aria-controls="panel-exportar" tabindex="-1"><span lang="pt-BR">Exportar e apagar</span><span lang="en">Export &amp; purge</span></button>
+</div>
+
+<div class="tab-panels">
+<div id="panel-capturar" role="tabpanel" aria-labelledby="tab-capturar" tabindex="0">
+<div class="tab-body">
+<div class="prose">
+<h3><span lang="pt-BR">Guarde o conteúdo e o motivo juntos</span><span lang="en">Save source and reason together</span></h3>
+<p><span lang="pt-BR">Toda captura exige <code>--why</code> com pelo menos 12 caracteres, registrando a decisão ou pesquisa que justificou salvar aquela fonte.</span><span lang="en">Every capture requires <code>--why</code> with at least 12 characters, recording the decision or question behind saving that source.</span></p>
+<ul>
+<li><span lang="pt-BR">URLs passam por <code>resolveAndPinFetch</code> (bloqueia loopback, RFC1918, Tailscale CGNAT e redirecionamentos privados).</span><span lang="en">URLs go through <code>resolveAndPinFetch</code> (blocks loopback, RFC1918, Tailscale CGNAT, and private redirects).</span></li>
+<li><span lang="pt-BR">Repositórios e vídeos rodam isolados pelo proxy local <code>startSsrfPinningProxy</code>.</span><span lang="en">Repos and videos run isolated behind the local <code>startSsrfPinningProxy</code>.</span></li>
+<li><span lang="pt-BR">Use <code>--git-scope</code> dentro de um repo para vincular a captura ao escopo do projeto.</span><span lang="en">Pass <code>--git-scope</code> inside a repo to bind captures to the project scope.</span></li>
+</ul>
+</div>
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Capturar URL ou repositório</span><span lang="en">Capture URL or repo</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-cap-url" data-label-pt="Copiar comandos de captura" data-label-en="Copy capture commands" aria-label="Copiar comandos de captura"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-cap-url" tabindex="0"><code>relembra-studio add --url https://example.org/artigo \
+  --scope research/ia \
+  --why "Referência para avaliação de busca híbrida local"
+
+relembra-studio add --url https://github.com/org/repo \
+  --git-scope \
+  --why "Arquitetura de referência com licença permissiva"</code></pre>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Repetir com segurança (--op-id)</span><span lang="en">Idempotent retry (--op-id)</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-cap-op" data-label-pt="Copiar comando com op-id" data-label-en="Copy op-id command" aria-label="Copiar comando com op-id"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-cap-op" tabindex="0"><code>relembra-studio add --text "Decisão sobre índice FTS5" \
+  --op-id "cap-2026-12-fts5" \
+  --why "Evitar duplicatas se a captura for reenviada"</code></pre>
+</div>
+</div>
+</div>
+</div>
+
+<div id="panel-docs" role="tabpanel" aria-labelledby="tab-docs" hidden="until-found">
+<div class="tab-body">
+<div class="prose">
+<h3><span lang="pt-BR">Documentos vivos com rascunhos revisáveis</span><span lang="en">Living docs with reviewable drafts</span></h3>
+<p><span lang="pt-BR">Notas contínuas em <code>doc:&lt;caminho&gt;</code> dentro do SQLite + cofre AES-256-GCM, com histórico imutável, diff unificado e rollback para frente (sem Git separado).</span><span lang="en">Continuous notes under <code>doc:&lt;path&gt;</code> inside SQLite + AES-256-GCM vault, with immutable history, unified diffs, and forward rollback (no separate Git repo).</span></p>
+<ul>
+<li><span lang="pt-BR">Rascunhos (<code>--draft</code> / <code>doc propose</code>) gravam zero linhas em <code>span_fts</code>.</span><span lang="en">Drafts (<code>--draft</code> / <code>doc propose</code>) write zero rows into <code>span_fts</code>.</span></li>
+<li><span lang="pt-BR">Ficam fora da busca ao vivo e consultas <code>asOf</code> até o dono publicar.</span><span lang="en">Excluded from live and <code>asOf</code> searches until the owner publishes.</span></li>
+<li><span lang="pt-BR"><code>--expected-rev</code> bloqueia sobrescrita concorrente (HTTP <code>409</code>).</span><span lang="en"><code>--expected-rev</code> prevents silent overwrites (HTTP <code>409</code>).</span></li>
+</ul>
+</div>
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Propor, comparar e publicar</span><span lang="en">Propose, diff, and publish</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-doc-flow" data-label-pt="Copiar fluxo de documentos vivos" data-label-en="Copy living-doc workflow" aria-label="Copiar fluxo de documentos vivos"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-doc-flow" tabindex="0"><code>relembra-studio doc propose --path editorial/guia.md \
+  --file guia.md --expected-rev 1 \
+  --why "Revisão de agente antes da publicação humana"
+
+relembra-studio doc diff --path editorial/guia.md --draft-id &lt;ITEM_ID&gt;
+relembra-studio doc publish &lt;ITEM_ID&gt; --expected-rev 1</code></pre>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Rollback para frente (dono)</span><span lang="en">Forward rollback (owner)</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-doc-rb" data-label-pt="Copiar comando de rollback" data-label-en="Copy rollback command" aria-label="Copiar comando de rollback"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-doc-rb" tabindex="0"><code>relembra-studio doc history --path editorial/guia.md
+relembra-studio doc rollback --path editorial/guia.md \
+  --to-rev 1 --why "Restaurar versão revisada mantendo histórico"</code></pre>
+</div>
+</div>
+</div>
+</div>
+
+<div id="panel-pesquisar" role="tabpanel" aria-labelledby="tab-pesquisar" hidden="until-found">
+<div class="tab-body">
+<div class="prose">
+<h3><span lang="pt-BR">Evidência citada, nunca resposta sem fonte</span><span lang="en">Cited evidence, never unsourced answers</span></h3>
+<p><span lang="pt-BR">A pesquisa filtra escopo, revisão, frescor e licença <strong>antes</strong> do ranking. Briefings respeitam um orçamento de bytes e citam artefato, revisão e commit Git.</span><span lang="en">Search filters scope, revision, freshness, and license <strong>before</strong> ranking. Briefs honor a byte budget and cite artifact, revision, and Git commit.</span></p>
+<ul>
+<li><span lang="pt-BR">Use <code>--scope</code> ou <code>--git-scope</code> para restringir o assunto.</span><span lang="en">Use <code>--scope</code> or <code>--git-scope</code> to narrow the topic.</span></li>
+<li><span lang="pt-BR"><code>kb_zoom</code> abre o trecho exato e <code>kb_refresh</code> checa mudanças upstream via <code>ETag</code> ou <code>git ls-remote</code>.</span><span lang="en"><code>kb_zoom</code> opens exact spans and <code>kb_refresh</code> checks upstream changes via <code>ETag</code> or <code>git ls-remote</code>.</span></li>
+</ul>
+</div>
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Pesquisar e montar briefing</span><span lang="en">Search and build brief</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-search" data-label-pt="Copiar comandos de busca" data-label-en="Copy search commands" aria-label="Copiar comandos de busca"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-search" tabindex="0"><code>relembra-studio search "fts5 trigram" --scope research/ia
+relembra-studio brief "busca lexical local" \
+  --scope research/ia --budget 9500
+relembra-studio refresh &lt;ARTIFACT_ID&gt;</code></pre>
+</div>
+</div>
+</div>
+</div>
+
+<div id="panel-camada3" role="tabpanel" aria-labelledby="tab-camada3" hidden="until-found">
+<div class="tab-body">
+<div class="prose">
+<h3><span lang="pt-BR">Dossiês vivos e promoção para o relembra</span><span lang="en">Living dossiers and relembra promotion</span></h3>
+<p><span lang="pt-BR">Dossiês reúnem afirmações ancoradas em trechos imutáveis e viram <code>stale</code> por triggers SQL quando uma fonte muda. Regras duráveis são promovidas para a Camada 3.</span><span lang="en">Dossiers gather claims anchored in immutable spans and turn <code>stale</code> via SQL triggers whenever a source changes. Durable rules promote to Layer 3.</span></p>
+<ul>
+<li><span lang="pt-BR">Agentes e membros com escrita podem usar <code>note</code> com <code>trust: "agent"</code> (sem fixar); somente o dono aprova candidatos via <code>kb_promote_candidate</code>, executa <code>supersede</code> ou grava com <code>trust: "owner"</code>.</span><span lang="en">Write-enabled agents and members may call <code>note</code> with <code>trust: "agent"</code> (unpinned); only the owner approves candidates via <code>kb_promote_candidate</code>, runs <code>supersede</code>, or writes <code>trust: "owner"</code>.</span></li>
+<li><span lang="pt-BR">Mudou uma regra? Use <code>supersede</code> para substituir com histórico.</span><span lang="en">Rule changed? Use <code>supersede</code> to replace with full audit trail.</span></li>
+</ul>
+</div>
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Substituir memória (supersede)</span><span lang="en">Replace memory (supersede)</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-sup" data-label-pt="Copiar comando supersede" data-label-en="Copy supersede command" aria-label="Copiar comando supersede"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-sup" tabindex="0"><code>relembra-studio supersede &lt;MEMORY_ID&gt; \
+  "Use bun run --parallel build lint typecheck antes do PR." \
+  --pinned</code></pre>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Rodar eval determinístico (40 × 13)</span><span lang="en">Run deterministic eval (40 × 13)</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-eval" data-label-pt="Copiar comando eval" data-label-en="Copy eval command" aria-label="Copiar comando eval"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-eval" tabindex="0"><code>relembra-studio eval --json</code></pre>
+</div>
+</div>
+</div>
+</div>
+
+<div id="panel-exportar" role="tabpanel" aria-labelledby="tab-exportar" hidden="until-found">
+<div class="tab-body">
+<div class="prose">
+<h3><span lang="pt-BR">Portabilidade Markdown e purga com recibo</span><span lang="en">Markdown portability and receipted purge</span></h3>
+<p><span lang="pt-BR">Exporte em Markdown puro com <code>manifest.json</code> (modos <code>0700</code>/<code>0600</code>, proteção contra symlinks e colisões) ou reimporte uma pasta de forma idempotente por SHA-256.</span><span lang="en">Export plain Markdown with <code>manifest.json</code> (<code>0700</code>/<code>0600</code> modes, symlink and collision guards) or idempotently import a folder by SHA-256.</span></p>
+<ul>
+<li><span lang="pt-BR">Purga em 4 etapas: plano 16-hex, tarja na Camada 3 + dossiês, shred pós-commit do envelope AES-256-GCM e <code>VACUUM + wal_checkpoint(TRUNCATE)</code>.</span><span lang="en">4-stage purge: 16-hex plan, Layer 3 redaction + dossiers, post-commit AES-256-GCM shred, and <code>VACUUM + wal_checkpoint(TRUNCATE)</code>.</span></li>
+</ul>
+</div>
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Exportar e reimportar Markdown</span><span lang="en">Export and import Markdown</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-export" data-label-pt="Copiar comandos export e import-dir" data-label-en="Copy export and import-dir commands" aria-label="Copiar comandos export e import-dir"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-export" tabindex="0"><code>relembra-studio export --out ./espelho-md --scope research/ia
+relembra-studio import-dir ./notas --scope research/ia \
+  --why "Importar pasta de referência local" --dry-run</code></pre>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Purga verificável em 4 etapas</span><span lang="en">Verifiable 4-stage purge</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-purge" data-label-pt="Copiar comandos de purga" data-label-en="Copy purge commands" aria-label="Copiar comandos de purga"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-purge" tabindex="0"><code>relembra-studio purge &lt;ARTIFACT_ID&gt;
+relembra-studio purge &lt;ARTIFACT_ID&gt; --confirm &lt;TOKEN_16_HEX&gt;</code></pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+
+<section class="sec" id="agentes" aria-labelledby="agents-title">
+<div class="sec-head">
+<h2 id="agents-title"><span lang="pt-BR">Conectar agentes de IA via MCP</span><span lang="en">Connect AI agents over MCP</span></h2>
+<p>
+<span lang="pt-BR">Protocolo MCP <code>2026-07-28</code> em <code>stdio</code> ou Streamable HTTP em <code>http://127.0.0.1:4318/mcp</code> com separação estrita entre <code>ownerToken</code> e <code>mcpAgentToken</code>. Todas as 16 ferramentas passam por validação estrita de schema.</span>
+<span lang="en">MCP <code>2026-07-28</code> over <code>stdio</code> or Streamable HTTP at <code>http://127.0.0.1:4318/mcp</code> separating <code>ownerToken</code> from <code>mcpAgentToken</code>. All 16 tools enforce strict schema validation.</span>
+</p>
+</div>
+
+<div class="split">
+<div class="code-stack">
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Gerar configuração MCP</span><span lang="en">Generate MCP config</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-mcp-cfg" data-label-pt="Copiar comando mcp-config" data-label-en="Copy mcp-config command" aria-label="Copiar comando mcp-config"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-mcp-cfg" tabindex="0"><code>relembra-studio mcp-config --port 4318
+# Or bound to the current Git repo / Ou preso ao repo Git:
+relembra-studio mcp-config --git-scope</code></pre>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Instrução para AGENTS.md ou CLAUDE.md</span><span lang="en">Snippet for AGENTS.md or CLAUDE.md</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-agents-snippet" data-label-pt="Copiar instrução para agentes" data-label-en="Copy agent instructions" aria-label="Copiar instrução para agentes"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-agents-snippet" tabindex="0"><code>1. Query kb_search / kb_brief in the project scope first.
+2. Save useful sources with kb_ingest and whySaved (&gt;= 12 chars).
+3. Propose long edits via kb_doc (propose_draft).
+4. Propose durable rules via kb_promote_candidate;
+   only the owner approves them.</code></pre>
+</div>
+</div>
+
+<div class="tool-groups">
+<div class="tool-group">
+<h3><span lang="pt-BR">Camada 3: Memória operacional (6 ferramentas)</span><span lang="en">Layer 3: Operational memory (6 tools)</span></h3>
+<ul class="tool-list">
+<li><code>wake</code><span><span lang="pt-BR">Bloco inicial da sessão</span><span lang="en">Session start block</span></span></li>
+<li><code>find</code><span><span lang="pt-BR">Busca rápida de memórias</span><span lang="en">Fast memory lookup</span></span></li>
+<li><code>brief</code><span><span lang="pt-BR">Resumo com orçamento</span><span lang="en">Budgeted summary</span></span></li>
+<li><code>note</code><span><span lang="pt-BR">Registrar fato curto</span><span lang="en">Record short fact</span></span></li>
+<li><code>retract</code><span><span lang="pt-BR">Retirar da busca</span><span lang="en">Hide from search</span></span></li>
+<li><code>supersede</code><span><span lang="pt-BR">Substituir com histórico</span><span lang="en">Replace with trail</span></span></li>
+</ul>
+</div>
+<div class="tool-group">
+<h3><span lang="pt-BR">Hub de pesquisa: Evidências (10 ferramentas)</span><span lang="en">Research hub: Evidence (10 tools)</span></h3>
+<ul class="tool-list">
+<li><code>kb_ingest</code><span><span lang="pt-BR">Capturar fonte ou nota</span><span lang="en">Capture source or note</span></span></li>
+<li><code>kb_status</code><span><span lang="pt-BR">Acompanhar job na fila</span><span lang="en">Check job status</span></span></li>
+<li><code>kb_search</code><span><span lang="pt-BR">Buscar spans escopados</span><span lang="en">Search scoped spans</span></span></li>
+<li><code>kb_brief</code><span><span lang="pt-BR">Montar briefing citado</span><span lang="en">Build cited brief</span></span></li>
+<li><code>kb_zoom</code><span><span lang="pt-BR">Abrir trecho e revisão</span><span lang="en">Open span &amp; revision</span></span></li>
+<li><code>kb_compare</code><span><span lang="pt-BR">Comparar em matriz</span><span lang="en">Compare in matrix</span></span></li>
+<li><code>kb_dossier</code><span><span lang="pt-BR">Ler ou compilar dossiê</span><span lang="en">Read/compile dossier</span></span></li>
+<li><code>kb_refresh</code><span><span lang="pt-BR">Checar mudança upstream</span><span lang="en">Check upstream delta</span></span></li>
+<li><code>kb_promote_candidate</code><span><span lang="pt-BR">Propor fato ao dono</span><span lang="en">Propose fact to owner</span></span></li>
+<li><code>kb_doc</code><span><span lang="pt-BR">Documentos vivos e drafts</span><span lang="en">Living docs &amp; drafts</span></span></li>
+</ul>
+</div>
+</div>
+</div>
+</section>
+
+<section class="sec" id="rotina" aria-labelledby="routine-title">
+<div class="sec-head">
+<h2 id="routine-title"><span lang="pt-BR">Rotina prática de segundo cérebro</span><span lang="en">Practical second-brain routine</span></h2>
+<p><span lang="pt-BR">Três hábitos curtos evitam que o acervo vire um depósito esquecido.</span><span lang="en">Three brief habits keep your knowledge base alive instead of turning into a forgotten dump.</span></p>
+</div>
+<dl class="routine">
+<div><dt><span lang="pt-BR">Por projeto</span><span lang="en">Per project</span></dt><dd><span lang="pt-BR">Use <code>--git-scope</code> no MCP do repositório. Checkpoints de sessão ficam em <code>relembra handoff save/resume/take/done</code>, fora do índice.</span><span lang="en">Use <code>--git-scope</code> in repo MCP config. Session checkpoints live in <code>relembra handoff save/resume/take/done</code>, outside the index.</span></dd></div>
+<div><dt><span lang="pt-BR">Revisão diária (5 min)</span><span lang="en">Daily review (5 min)</span></dt><dd><span lang="pt-BR">Abra <code>serve --use-relembra --open</code> e zere o card “Em foco”: publique ou descarte rascunhos <code>doc:*</code> e decida fatos candidatos.</span><span lang="en">Open <code>serve --use-relembra --open</code> and clear the focus card: publish or discard <code>doc:*</code> drafts and review fact candidates.</span></dd></div>
+<div><dt><span lang="pt-BR">Higiene periódica</span><span lang="en">Periodic hygiene</span></dt><dd><span lang="pt-BR">Rode <code>refresh</code> nas fontes críticas, <code>eval --json</code> para checar regressão, <code>export --out</code> em Markdown e <code>purge</code> no que deve sair.</span><span lang="en">Run <code>refresh</code> on key sources, <code>eval --json</code> for regressions, <code>export --out</code> for Markdown mirrors, and <code>purge</code> when removing data.</span></dd></div>
+</dl>
+</section>
+
+<section class="sec" id="empresa" aria-labelledby="company-title">
+<div class="sec-head">
+<h2 id="company-title"><span lang="pt-BR">Do uso pessoal ao Modo Empresa</span><span lang="en">From solo use to Company Mode</span></h2>
+<p><span lang="pt-BR">Cada pessoa recebe um token <code>rsm_…</code> com expiração absoluta (90 d, máx. 365) e por inatividade (30 d), vendo só os escopos concedidos. Desligar vale na chamada seguinte.</span><span lang="en">Each person gets an individual <code>rsm_…</code> token with absolute (90 d, max 365) and idle (30 d) expiry, scoped strictly to granted teams. Offboarding takes effect on the next request.</span></p>
+</div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Operação pela CLI (dono)</span><span lang="en">CLI operations (owner)</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-org" data-label-pt="Copiar comandos do Modo Empresa" data-label-en="Copy Company Mode commands" aria-label="Copiar comandos do Modo Empresa"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-org" tabindex="0"><code>relembra-studio org member import --csv pessoas.csv
+relembra-studio org grant --team unidade-poa --scope empresa/unidade-poa --access write
+relembra-studio org token issue --member ana@empresa.com
+relembra-studio org member disable ana@empresa.com
+relembra-studio serve --port 4318 --public-origin https://brain.empresa.com</code></pre>
+</div>
+<p class="honest">
+<strong><span lang="pt-BR">Fora desta versão:</span><span lang="en">Out of scope in this release:</span></strong>
+<span lang="pt-BR"> SSO/OIDC/SCIM, espelhamento de ACL de Drive/Slack/Notion, administração delegada e alta disponibilidade multi-nó. A UI pública exige <code>--public-ui</code> e aceita apenas tokens de membro.</span>
+<span lang="en"> SSO/OIDC/SCIM, Drive/Slack/Notion ACL mirroring, delegated admin, and multi-node HA. Public web UI requires opt-in <code>--public-ui</code> and accepts member tokens only.</span>
+</p>
+</section>
+
+<section class="sec" id="comecar" aria-labelledby="start-title">
+<div class="sec-head">
+<h2 id="start-title"><span lang="pt-BR">Instalar e começar agora</span><span lang="en">Install and start now</span></h2>
+<p><span lang="pt-BR">Requer Node <code>24.16+</code> ou <code>26.1+</code> e Bun para build/testes. O servidor fica em <code>127.0.0.1</code> e abre o navegador por código único de 60 s em <code>/auth/launch</code>.</span><span lang="en">Requires Node <code>24.16+</code> or <code>26.1+</code> and Bun for build/tests. Binds strictly to <code>127.0.0.1</code> and launches browsers via a 60 s one-shot <code>/auth/launch</code> code.</span></p>
+</div>
+<div class="install">
+<div class="step">
+<div><h3><span lang="pt-BR">Clonar e compilar</span><span lang="en">Clone and build</span></h3><p><span lang="pt-BR"><code>--version</code> não abre banco nem cria cofre.</span><span lang="en"><code>--version</code> opens no database or vault.</span></p></div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl">Terminal</span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-inst-1" data-label-pt="Copiar comandos de instalação" data-label-en="Copy install commands" aria-label="Copiar comandos de instalação"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-inst-1" tabindex="0"><code>git clone https://github.com/mneves75/relembra-studio.git
+cd relembra-studio
+bun install
+bun run build
+node dist/cli/main.js --version</code></pre>
+</div>
+</div>
+<div class="step">
+<div><h3><span lang="pt-BR">Conectar ao relembra atual</span><span lang="en">Connect to existing relembra</span></h3><p><span lang="pt-BR">Faça backup <code>0600</code> antes da primeira abertura.</span><span lang="en">Take a <code>0600</code> backup before first open.</span></p></div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Com backup prévio</span><span lang="en">With backup</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-inst-2" data-label-pt="Copiar comandos de backup e início" data-label-en="Copy backup and start commands" aria-label="Copiar comandos de backup e início"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-inst-2" tabindex="0"><code>sqlite3 ~/.relembra/relembra.db \
+  ".backup '~/.relembra-studio/backups/relembra-pre-studio.db'"
+chmod 0600 ~/.relembra-studio/backups/relembra-pre-studio.db
+env -u NODE_OPTIONS node dist/cli/main.js serve \
+  --use-relembra --port 4318 --open --browser chrome</code></pre>
+</div>
+</div>
+<div class="step">
+<div><h3><span lang="pt-BR">Ou começar isolado</span><span lang="en">Or start isolated</span></h3><p><span lang="pt-BR">Banco dedicado em <code>~/.relembra-studio/studio.db</code>.</span><span lang="en">Dedicated store at <code>~/.relembra-studio/studio.db</code>.</span></p></div>
+<div class="cmd">
+<div class="cmd-head"><span class="cmd-lbl"><span lang="pt-BR">Banco novo</span><span lang="en">Fresh store</span></span><span class="copy-wrap"><button type="button" class="copy-btn" command="--copy" commandfor="cmd-inst-3" data-label-pt="Copiar comandos de banco isolado" data-label-en="Copy isolated store commands" aria-label="Copiar comandos de banco isolado"><svg class="icon i-copy" aria-hidden="true"><use href="#i-copy" /></svg><svg class="icon i-check" aria-hidden="true"><use href="#i-check" /></svg><span lang="pt-BR">Copiar</span><span lang="en">Copy</span></button><span class="copy-tip" role="status"></span></span></div>
+<pre id="cmd-inst-3" tabindex="0"><code>env -u NODE_OPTIONS node dist/cli/main.js init
+env -u NODE_OPTIONS node dist/cli/main.js serve --port 4318 --open</code></pre>
+</div>
+</div>
+</div>
+</section>
+
+<section class="sec" id="provas" aria-labelledby="proofs-title">
+<div class="sec-head">
+<h2 id="proofs-title"><span lang="pt-BR">Medido e verificado formalmente</span><span lang="en">Measured and formally verified</span></h2>
+<p><span lang="pt-BR">Números reproduzíveis do repositório: sem métricas inventadas, sem depoimentos sintéticos e sem juiz LLM.</span><span lang="en">Reproducible repository numbers: no invented metrics, no synthetic testimonials, no LLM judge.</span></p>
+</div>
+<div tabindex="0" role="region" aria-labelledby="provas-caption" class="tbl-wrap">
+<table class="proof">
+<caption id="provas-caption"><span lang="pt-BR">Evidências reproduzíveis do Relembra Studio</span><span lang="en">Relembra Studio reproducible evidence</span></caption>
+<thead><tr><th scope="col"><span lang="pt-BR">Verificação</span><span lang="en">Check</span></th><th scope="col"><span lang="pt-BR">Como foi medido</span><span lang="en">Method</span></th><th scope="col" class="num"><span lang="pt-BR">Resultado</span><span lang="en">Result</span></th></tr></thead>
+<tbody>
+<tr><th scope="row"><span lang="pt-BR">Eval determinístico (40 × 13)</span><span lang="en">Deterministic eval (40 × 13)</span></th><td><span lang="pt-BR">Suíte congelada v0.8.1: BM25/Hub vs <code>grep</code>, McNemar exato</span><span lang="en">Frozen v0.8.1 suite: BM25/Hub vs <code>grep</code>, exact McNemar</span></td><td class="num">38/40 (95%) vs 25/40 (62.5%) · p=0.000244</td></tr>
+<tr><th scope="row"><span lang="pt-BR">Citação, abstenção e segurança</span><span lang="en">Citation, abstention &amp; safety</span></th><td><span lang="pt-BR">Mesma execução de <code>relembra-studio eval --json</code></span><span lang="en">Same <code>relembra-studio eval --json</code> run</span></td><td class="num">100% · 90.91% F1 · 0 CaMeL · 0 leaks</td></tr>
+<tr><th scope="row"><span lang="pt-BR">Escala do Modo Empresa</span><span lang="en">Company Mode scale</span></th><td><span lang="pt-BR">HTTP real: 3.000 membros, 61 times, 3.020 docs</span><span lang="en">Real HTTP: 3,000 members, 61 teams, 3,020 docs</span></td><td class="num">0 leaks · 300/300 offboarded</td></tr>
+<tr><th scope="row"><span lang="pt-BR">Modelos formais TLA+ / EveryState</span><span lang="en">TLA+ / EveryState formal models</span></th><td><span lang="pt-BR">10 máquinas com controles negativos</span><span lang="en">10 state machines with negative controls</span></td><td class="num">10/10 PASS</td></tr>
+<tr><th scope="row"><span lang="pt-BR">Console em rede lenta</span><span lang="en">Slow-network console</span></th><td><span lang="pt-BR">Chrome sem cache, 400 ms RTT, 500 kbit/s, 100 fontes</span><span lang="en">Uncached Chrome, 400 ms RTT, 500 kbit/s, 100 sources</span></td><td class="num">32,938 B boot · 0 CLS · 0 overflow</td></tr>
+<tr><th scope="row"><span lang="pt-BR">Dependências de runtime</span><span lang="en">Runtime dependencies</span></th><td><code>package.json</code> (MIT clean-room)</td><td class="num">0 3rd-party (relembra@1.0.0-beta.22)</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="sec" id="perguntas" aria-labelledby="faq-heading">
+<div class="acc-head">
+<h2 id="faq-heading"><span lang="pt-BR">Perguntas frequentes</span><span lang="en">FAQ</span></h2>
+<button type="button" class="btn" command="--toggle-all" commandfor="faq-list" aria-expanded="false">
+<span class="lbl-exp"><span lang="pt-BR">Expandir tudo</span><span lang="en">Expand all</span></span>
+<span class="lbl-col"><span lang="pt-BR">Recolher tudo</span><span lang="en">Collapse all</span></span>
+</button>
+</div>
+<div class="faq" id="faq-list">
+<details>
+<summary><span lang="pt-BR">Qual a diferença entre relembra e Relembra Studio?</span><span lang="en">How is relembra different from Relembra Studio?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">O <code>relembra</code> é a memória operacional curta (até 280 bytes por fato). O Relembra Studio fica em cima como hub de pesquisa multi-modal com fontes, PDFs, vídeos, repositórios, documentos vivos, dossiês e matrizes.</span><span lang="en"><code>relembra</code> is short-term operational memory (up to 280 bytes per fact). Relembra Studio sits on top as the multi-modal research hub for sources, PDFs, videos, repos, living docs, dossiers, and matrices.</span></p></div>
+</details>
+<details>
+<summary><span lang="pt-BR">Meus dados vão para alguma nuvem de terceiros?</span><span lang="en">Does my data go to any third-party cloud?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">Não. SQLite e cofre AES-256-GCM ficam na sua máquina, e o servidor escuta apenas em <code>127.0.0.1</code>. Rede externa só sai ao capturar ou atualizar uma URL, atrás do guarda anti-SSRF.</span><span lang="en">No. SQLite and the AES-256-GCM vault stay on your machine, bound strictly to <code>127.0.0.1</code>. Outbound requests happen only when capturing or refreshing a URL through the anti-SSRF guard.</span></p></div>
+</details>
+<details>
+<summary><span lang="pt-BR">E se um artigo tiver prompt injection ou um agente errar?</span><span lang="en">What if an article contains prompt injection or an agent errs?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">Saídas MCP usam escape XML unificado (<code>escapeCaMeLValue</code>). Rascunhos <code>doc:*</code> ficam com zero spans até aprovação humana, e candidatos nunca entram como <code>trust: "owner"</code> sem o dono.</span><span lang="en">MCP outputs use unified XML escaping (<code>escapeCaMeLValue</code>). <code>doc:*</code> drafts stay at zero spans until human approval, and candidates never become <code>trust: "owner"</code> without the owner.</span></p></div>
+</details>
+<details>
+<summary><span lang="pt-BR">Como funciona o firewall de licenças SPDX?</span><span lang="en">How does the SPDX license firewall work?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">Cada revisão grava <code>license_spdx</code> e <code>clean_room_tier</code>. Desconhecidas falham fechado para <code>unknown</code>; expressões copyleft viram <code>strong_copyleft</code> ou <code>weak_copyleft</code> e ficam bloqueadas no modo <code>strict_mit</code>.</span><span lang="en">Every revision records <code>license_spdx</code> and <code>clean_room_tier</code>. Unrecognized expressions fail closed to <code>unknown</code>; copyleft maps to <code>strong_copyleft</code> or <code>weak_copyleft</code> and stays blocked in <code>strict_mit</code> mode.</span></p></div>
+</details>
+<details>
+<summary><span lang="pt-BR">Posso usar o mesmo arquivo ~/.relembra/relembra.db?</span><span lang="en">Can I share my existing ~/.relembra/relembra.db?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">Sim, via <code>--use-relembra</code>. As tabelas do Studio convivem com a Camada 3 do <code>relembra@1.0.0-beta.22</code>; o cofre fica separado em <code>~/.relembra-studio/vault</code>. Faça backup <code>0600</code> antes.</span><span lang="en">Yes, via <code>--use-relembra</code>. Studio tables coexist with <code>relembra@1.0.0-beta.22</code> Layer 3; the vault stays separate at <code>~/.relembra-studio/vault</code>. Back up with mode <code>0600</code> first.</span></p></div>
+</details>
+<details>
+<summary><span lang="pt-BR">E se eu quiser sair do Relembra Studio no futuro?</span><span lang="en">What if I want to leave Relembra Studio later?</span></summary>
+<div class="faq-body"><p><span lang="pt-BR">Rode <code>relembra-studio export --out ./espelho-md</code> para exportar tudo em Markdown puro com <code>manifest.json</code> e auditoria por escopo.</span><span lang="en">Run <code>relembra-studio export --out ./espelho-md</code> to export everything as plain Markdown with <code>manifest.json</code> and per-scope audit records.</span></p></div>
+</details>
+</div>
+</section>
+</main>
+
+<footer class="foot">
+<div class="wrap foot-in">
+<a class="brand" href="#topo" aria-label="Relembra Studio" data-label-pt="Relembra Studio, voltar ao topo" data-label-en="Relembra Studio, back to top">
+<img class="brand-mark" src="assets/favicon.svg" alt="" width="30" height="30" />
+<span class="brand-name">Relembra Studio</span>
+<span class="brand-ver">v0.9.0</span>
+</a>
+<ul class="foot-links">
+<li><a href="https://github.com/mneves75/relembra-studio" rel="noopener">GitHub</a></li>
+<li><a href="https://mneves75.github.io/relembra/" rel="noopener">relembra</a></li>
+<li><a href="https://github.com/mneves75/relembra-studio/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a></li>
+<li><a href=".well-known/security.txt">security.txt</a></li>
+<li><a href="https://github.com/mneves75/relembra-studio/blob/main/docs/formal/README.md" rel="noopener"><span lang="pt-BR">Modelos formais</span><span lang="en">Formal models</span></a></li>
+<li><a href="https://github.com/mneves75/relembra-studio/blob/main/docs/company-mode.md" rel="noopener"><span lang="pt-BR">Modo Empresa</span><span lang="en">Company Mode</span></a></li>
+<li><a href="https://github.com/mneves75/relembra-studio/blob/main/LICENSE" rel="noopener"><span lang="pt-BR">Licença MIT</span><span lang="en">MIT License</span></a></li>
+</ul>
+<p class="foot-legal"><span lang="pt-BR">Licença MIT clean-room. Fonte Inter Tight sob SIL OFL 1.1.</span><span lang="en">Clean-room MIT license. Inter Tight under SIL OFL 1.1.</span></p>
+</div>
+</footer>
+</body>
+</html>

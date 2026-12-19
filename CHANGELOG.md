@@ -4,6 +4,18 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
+### Bilingual `pt-BR` / `en-US`, Wire-Byte Hillclimb, `relembra@1.0.0-beta.22` & Formal Verification
+
+- Add automatic browser/OS language detection (`?lang=` → `localStorage` → `navigator.languages`/`navigator.language`) and `PT`/`EN` switchers across the public guide (`site/`, `189` paired `pt-BR`/`en` spans, `boot.js`, CSS-only `.i18n-slot` zero-CLS switching), Studio console (`src/ui/`, lazy `/i18n-en.js`, `3.22 KB`, reversible `WeakMap` text/attribute maps), and user manual (`/manual.html`, lazy `/manual-en.js`, `3.10 KB`).
+- Fix `bun build` multi-entrypoint root resolution in `package.json` by adding `--root src/ui` so `@ui-sdk/core` bundles cleanly into `dist/ui/app.js` alongside lazy `/i18n-en.js` and `/manual-en.js`; fix `DOMStringMap` hyphen key bug in `src/ui/i18n-en.js`; use semantic `<fieldset>` for `Idioma` switchers; remove dead `.stage-tools`/`.row-badge` rules in `src/ui/styles.css`; fix `375 px` mobile topbar overflow in both `src/ui/styles.css` (`7 px -> 0`) and `site/assets/site.css` (`449 -> 375`).
+- Rewrite `site/` (`site/index.html` `923 -> 594` lines, `site/assets/site.css` `1,798 -> 497` lines), extract shared pure logic to `src/site/logic.ts`, replace `bun build` CSS minification with a deterministic zero-dep minifier in `scripts/build-site.mjs` (fixing cross-Bun-version CI mismatch), and subset `site/assets/fonts/inter-tight.woff2` to static `wght=600` display headings (`44,916 B -> 7,148 B`, `-84.1%`, skipped on `saveData`/`slow-2g|2g|3g`). Brotli-11 total with display font dropped from `69,234 B` (`v0.8.1` gzip baseline) to `33,208 B` (`-52.0%`; `37,032 B` gzip-9, `26,060 B` text-only Brotli-11 `-62.4%`).
+- Upgrade runtime dependency `relembra` from `1.0.0-beta.15` to `1.0.0-beta.22` (`bun.lock` SRI `sha512-DwbuYSwDWfupQO43t1lu1RJ9XVV+5aYAf5EU1KrYWy8PZIKGQllDdckbZnkFPIlWgeD0aOwxAmGp8UNwmLvz1A==`, aggregate `dist` SHA-256 `020effcaa430dc6c68695965bcffe55a35318c319a39bce6f025e8807a457e8a`).
+- Add `SitePreferences` (`540` generated / `108` distinct, depth `3`) and `SiteSimulator` (`204` generated / `40` distinct, depth `6`) EveryState TLA+ models plus 4 negative controls (`10/10` models PASS, `19/19` negative controls fire exit `12`/`13`), and add mutation-proven seeded property tests in `test/properties-hub.test.ts`.
+- Add `scripts/site-patterns.js` (`@ui-sdk/core/testing` `checkPattern` tabs check), upgrade `scripts/measure-site.mjs` (gzip HTTP, CDP `400 ms`/`500 kbit/s`/`250 kbit/s` uncached, `pt-BR`/`en-US`, light/dark, `file://`, `PT <-> EN` toggle + URL sync), fix 2 APG tabs findings (`aria-controls` + `tabindex`), expand `scripts/measure-ui.mjs` `checkEnglishLocale()` with `EN -> PT -> EN` round-trips, and run `measure:site` in parallel in `.github/workflows/ci.yml`.
+- Cut standalone static guide + `.github/workflows/pages.yml` (manual SHA-gated OIDC GitHub Pages deploy), `DESIGN.md`, `site/.well-known/security.txt`, and `site/.nojekyll` from PR #11 into `v0.9.0`.
+
 ## [0.8.1] - 2026-12-19
 
 ### Security Audit Trail, Private Export Permissions, Strict MCP Validation & Hardening

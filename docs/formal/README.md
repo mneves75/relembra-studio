@@ -6,14 +6,16 @@ Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.13 from the repos
 Each normal config must exit 0. Negative controls must exit 12 for an invariant or 13 for an action property.
 
 ```sh
-for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess SnapshotCoverage DocumentWorkflow; do
+for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess SnapshotCoverage DocumentWorkflow SitePreferences SiteSimulator; do
   file="docs/formal/$model"
   everystate -workers 1 -config "$file.cfg" "$file.tla" || exit 1
   for control in "$file"-*.cfg; do
     result=0
     everystate -workers 1 -config "$control" "$file.tla" || result=$?
     expected=12
-    if [ "$control" = docs/formal/SnapshotCoverage-stale.cfg ]; then expected=13; fi
+    case "$control" in
+      docs/formal/SnapshotCoverage-stale.cfg|docs/formal/SitePreferences-retroactive-clear.cfg|docs/formal/SiteSimulator-agent-promote.cfg) expected=13 ;;
+    esac
     test "$result" = "$expected" || exit 1
   done
 done
@@ -30,6 +32,8 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | PurgeLifecycle | One artifact purge lifecycle: plan, redact, delete, shred, VACUUM+truncate, wal_scrub | 22 / 12 | 7 | Shred before SQLite delete (`DeleteBeforeShred`); advance `wal_scrub.scrubbed` before `[0,0,0]` WAL truncate (`ScrubAfterTruncate`) |
 | MemberAccess | Active/disabled/removed member lifecycle, bearer token, ticket, grant, in-flight job refresh | 132 / 32 | 8 | Disable/remove without dropping credentials (`DisabledOrRemovedHasNoCreds`); commit without re-checking member/grant (`NoCommitAfterRevoke`) |
 | DocumentWorkflow | One living document path, direct puts, draft proposals, owner publish/discard, forward rollback | 48 / 31 | 6 | Draft visible in search (`DraftNeverInSearch`); double publish (`NoDoublePublish`); stale-base publish (`NoSilentStaleOverwrite`) |
+| SitePreferences | Two-state theme pin vs OS shifts + query > storage > browser language precedence (`src/site/logic.ts`) | 540 / 108 | 3 | Buggy OS handler clears explicit pin (`NoUnexpectedClear`, exit 13); click desyncs `htmlLang` from query/storage (`LangMatchesPrecedence`, exit 12) |
+| SiteSimulator | Client-side second-brain simulator capture, draft isolation, agent scope boundary & owner-only actions (`src/site/logic.ts`) | 204 / 40 | 6 | Agent promotes candidate (`NoAgentPromote`, exit 13); draft leaks into keyword search (`DraftNeverInSearch`, exit 12) |
 
 The console stores each resource’s lowest response sequence when its loader succeeds.
 For event 2, a badge response at 2 and an inbox at 1 require only the inbox again.
