@@ -541,6 +541,7 @@ button[aria-busy="true"] {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  inline-size: 260px;
   min-width: 260px;
   min-height: 40px;
   padding: 0 8px 0 14px;
@@ -551,6 +552,10 @@ button[aria-busy="true"] {
   font: inherit;
   font-size: 0.875rem;
   cursor: pointer;
+}
+
+#btn-capture-shortcut {
+  min-inline-size: 7.75rem;
 }
 
 .search-trigger-label {
@@ -1692,6 +1697,7 @@ dialog[open]::backdrop {
   }
 
   .search-trigger {
+    inline-size: 44px;
     min-width: 44px;
     min-height: 44px;
     padding: 0;
@@ -1742,6 +1748,7 @@ dialog[open]::backdrop {
 
   .app #btn-capture-shortcut {
     width: 44px;
+    min-inline-size: 44px;
     padding: 0;
   }
 

@@ -123,7 +123,12 @@ button, [role="tab"], a.btn { user-select: none; -webkit-user-select: none; touc
   & > span { grid-area: 1 / 1; }
 }
 html[lang="pt-BR"] .i18n-slot > [lang="en"],
-html[lang="en"] .i18n-slot > [lang="pt-BR"] { display: block; visibility: hidden; }
+html[lang="en"] .i18n-slot > [lang="pt-BR"],
+html[lang="pt-BR"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="en"],
+html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-BR"] {
+  display: block;
+  visibility: hidden;
+}
 
 /* Header */
 .topbar {
@@ -141,6 +146,7 @@ html[lang="en"] .i18n-slot > [lang="pt-BR"] { display: block; visibility: hidden
   padding: 8px 9px; border-radius: var(--r-btn); color: var(--muted);
   font-size: 0.9375rem; font-weight: 500; text-decoration: none; white-space: nowrap;
 }
+.top-nav a { display: inline-grid; place-items: center; & > span { grid-area: 1 / 1; } }
 .top-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 
 .lang-seg {
@@ -221,15 +227,15 @@ main {
   & code { background: rgb(255 255 255 / 0.12); color: var(--g-ink); }
 }
 .hero-copy { display: grid; gap: 18px; }
-.hero h1 { font-size: clamp(2rem, 1.35rem + 2.2vw, 3.15rem); font-weight: 600; letter-spacing: -0.032em; line-height: 1.08; max-inline-size: 16ch; }
-.hero-lead { font-size: clamp(1rem, 0.96rem + 0.25vw, 1.125rem); color: var(--g-muted); max-inline-size: 54ch; }
+.hero h1 { display: grid; font-size: clamp(2rem, 1.35rem + 2.2vw, 3.15rem); font-weight: 600; letter-spacing: -0.032em; line-height: 1.08; max-inline-size: 16ch; & > span { grid-area: 1 / 1; } }
+.hero-lead { display: grid; font-size: clamp(1rem, 0.96rem + 0.25vw, 1.125rem); color: var(--g-muted); max-inline-size: 54ch; & > span { grid-area: 1 / 1; } }
 .hero-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-block-start: 4px; }
-.hero-specs { margin-block-start: 6px; padding-block-start: 16px; border-block-start: 1px solid var(--g-line); font: 0.875rem / 1.6 var(--mono); color: var(--g-muted); }
+.hero-specs { display: grid; margin-block-start: 6px; padding-block-start: 16px; border-block-start: 1px solid var(--g-line); font: 0.875rem / 1.6 var(--mono); color: var(--g-muted); & > span { grid-area: 1 / 1; } }
 
 .layer-map { display: grid; gap: 12px; }
 .layer-list { display: grid; gap: 8px; }
 .layer-btn {
-  inline-size: 100%; text-align: start; display: grid; gap: 4px; padding: 14px 16px;
+  inline-size: 100%; min-block-size: 86px; align-content: start; text-align: start; display: grid; gap: 4px; padding: 14px 16px;
   border-radius: var(--r-md); background: var(--g-soft); border: 1px solid var(--g-line);
   color: var(--g-ink); font-family: inherit; cursor: pointer;
   &[aria-pressed="true"] { background: var(--g-up); border-color: var(--g-acc); }
@@ -238,7 +244,7 @@ main {
 .layer-s { font-size: 0.875rem; color: var(--g-muted); }
 .layer-out {
   padding: 16px 18px; border-radius: var(--r-md); background: #13161d;
-  border: 1px solid var(--g-line); display: grid; gap: 10px; align-content: start; min-block-size: 216px;
+  border: 1px solid var(--g-line); display: grid; gap: 10px; align-content: start; min-block-size: 324px;
   & h2 { font-size: 0.9375rem; font-weight: 600; color: var(--g-ink); }
   & p { font-size: 0.9375rem; line-height: 1.5; color: var(--g-muted); }
   & dl { display: grid; gap: 6px; margin: 0; padding-block-start: 10px; border-block-start: 1px solid var(--g-line); font-size: 0.875rem; }
@@ -291,7 +297,7 @@ main {
   & input { inline-size: 18px; block-size: 18px; margin: 0; cursor: pointer; }
 }
 .verdict {
-  min-block-size: 74px; min-inline-size: 0; padding: 12px 14px; border-radius: var(--r-md);
+  min-block-size: 124px; min-inline-size: 0; padding: 12px 14px; border-radius: var(--r-md);
   border: 1px solid var(--line); background: var(--soft); overflow-wrap: anywhere;
   font-size: 0.9375rem; line-height: 1.5; display: grid; align-content: center; gap: 4px;
   & strong { font-weight: 600; }
@@ -308,8 +314,11 @@ main {
   background: transparent; color: var(--muted); font: 550 0.875rem var(--sans); cursor: pointer;
   &[aria-pressed="true"] { background: var(--prim); color: var(--prim-ink); }
 }
-.sim-meta { font-size: 0.875rem; color: var(--muted); min-block-size: 1.4em; overflow-wrap: anywhere; }
-.sim-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; min-inline-size: 0; }
+.sim-meta { font-size: 0.875rem; color: var(--muted); min-block-size: 2.9em; overflow-wrap: anywhere; }
+.sim-list {
+  list-style: none; margin: 0; padding: 0 2px 0 0; display: grid; gap: 10px; align-content: start;
+  min-inline-size: 0; block-size: 32rem; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
+}
 .sim-item { padding: 14px; border-radius: var(--r-md); border: 1px solid var(--line); background: var(--surface); display: grid; gap: 8px; min-inline-size: 0; overflow-wrap: anywhere; }
 .sim-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
 .sim-title { font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere; }
@@ -323,7 +332,7 @@ main {
 .sim-empty { padding: 16px; border-radius: var(--r-md); border: 1px dashed var(--line-s); color: var(--muted); font-size: 0.9375rem; }
 .receipt {
   padding: 12px 14px; border-radius: var(--r-md); border: 1px solid var(--line);
-  background: var(--soft); min-block-size: 72px; min-inline-size: 0; display: grid; gap: 6px; font-size: 0.875rem; overflow-wrap: anywhere;
+  background: var(--soft); min-block-size: 124px; min-inline-size: 0; display: grid; align-content: start; gap: 6px; font-size: 0.875rem; overflow-wrap: anywhere;
   & pre { font-size: 0.8125rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .sim-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
@@ -494,5 +503,9 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
   .field :is(input[type="text"], input[type="search"], select) { font-size: 1rem; min-block-size: 44px; }
   .btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .check-row, .sim-acts .btn, .lang-seg button { min-block-size: 44px; }
   .hero { border-radius: var(--r-lg); padding: 20px; }
+  .layer-out { min-block-size: 504px; }
+  .verdict { min-block-size: 192px; }
+  .sim-meta { min-block-size: 4.5em; }
+  .receipt { min-block-size: 140px; }
   .stage { border-radius: var(--r-lg); padding: 14px; }
 }
