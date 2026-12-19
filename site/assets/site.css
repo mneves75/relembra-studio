@@ -189,7 +189,7 @@ html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-B
 .btn-prim { background: var(--prim); border-color: var(--prim); color: var(--prim-ink); }
 .btn-danger { background: transparent; border-color: var(--accent); color: var(--accent); }
 .btn-dark { background: var(--g-ink); border-color: var(--g-ink); color: #15181e; }
-.btn-ghost { background: transparent; border-color: var(--g-line); color: var(--g-ink); }
+.btn-ghost { background: transparent; border-color: rgb(255 255 255 / 0.3); color: var(--g-ink); }
 
 @media (prefers-reduced-motion: no-preference) {
   .btn, .icon-btn, .layer-btn, .preset-btn, .seg-btn, .tab-btn, .copy-btn, .lang-seg button, .copy-tip {
@@ -213,7 +213,7 @@ html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-B
   .btn-prim:hover { background: var(--prim-hi); border-color: var(--prim-hi); color: var(--prim-ink); }
   .btn-danger:hover { background: var(--accent-bg); color: var(--accent-hi); }
   .btn-dark:hover { background: #fff; border-color: #fff; color: #15181e; }
-  .btn-ghost:hover { background: rgb(255 255 255 / 0.08); border-color: rgb(255 255 255 / 0.34); color: var(--g-ink); }
+  .btn-ghost:hover { background: rgb(255 255 255 / 0.08); border-color: rgb(255 255 255 / 0.48); color: var(--g-ink); }
   .layer-btn:hover { background: var(--g-up); border-color: rgb(255 255 255 / 0.28); }
   .tab-btn:hover { color: var(--ink); }
   .foot-links a:hover { color: var(--ink); text-decoration: underline; }
@@ -319,7 +319,7 @@ main {
   border-radius: var(--r-md); background: var(--soft); border: 1px solid var(--line);
 }
 .seg-btn {
-  min-block-size: 40px; padding: 6px 12px; border-radius: 9px; border: 0;
+  min-block-size: 40px; padding: 6px 12px; border-radius: var(--r-btn); border: 0;
   background: transparent; color: var(--muted); font: 550 0.875rem var(--sans); cursor: pointer;
   &[aria-pressed="true"] { background: var(--prim); color: var(--prim-ink); }
 }
@@ -515,6 +515,7 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
   .sim-meta { min-block-size: 4.5em; }
   .receipt { min-block-size: 140px; }
   .stage { border-radius: var(--r-lg); padding: 14px; }
+  .stage .surface { border-radius: var(--r-md); }
 }
 @media (pointer: coarse) {
   .field :is(input[type="text"], input[type="search"], select) { font-size: 1rem; min-block-size: 44px; }
