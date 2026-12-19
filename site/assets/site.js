@@ -297,6 +297,10 @@ function setStored(key, val) {
 
 function applyTheme(val) {
   if (metaScheme) metaScheme.setAttribute("content", val ?? "light dark");
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    m.content =
+      val === "dark" || (!val && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
+  }
 }
 
 function syncStaticAttrs(lang) {

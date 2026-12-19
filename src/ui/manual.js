@@ -19,6 +19,10 @@ function applyTheme(choice) {
     // Theme still applies for this page view.
   }
   colorSchemeMeta?.setAttribute("content", valid === "system" ? "light dark" : valid);
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    m.content =
+      valid === "dark" || (valid === "system" && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
+  }
   for (const btn of themeButtons) {
     btn.setAttribute("aria-pressed", btn.dataset.themeChoice === valid ? "true" : "false");
   }

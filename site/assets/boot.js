@@ -16,6 +16,10 @@
     if (savedTheme === "light" || savedTheme === "dark") {
       var meta = document.querySelector('meta[name="color-scheme"]');
       if (meta) meta.setAttribute("content", savedTheme);
+      var tc = document.querySelectorAll('meta[name="theme-color"]');
+      for (var t = 0; t < tc.length; t++) {
+        tc[t].content = savedTheme === "dark" ? "#0b0d12" : "#f5f6f8";
+      }
     }
   } catch {}
   if (!lang) {

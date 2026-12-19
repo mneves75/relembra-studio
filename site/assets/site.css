@@ -74,12 +74,14 @@ html {
   scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
   scroll-padding-top: 84px;
   @media (prefers-reduced-motion: no-preference) { scroll-behavior: smooth; }
 }
 
 body {
   margin: 0;
+  min-block-size: 100dvh;
   font: 1rem / 1.55 var(--sans);
   color: var(--ink);
   background: var(--ground);
@@ -99,7 +101,7 @@ code, pre { font-family: var(--mono); font-size: max(0.875em, 0.875rem); }
 code { padding: 0.1em 0.35em; border-radius: 6px; background: var(--hover); overflow-wrap: break-word; }
 pre { margin: 0; overflow-x: auto; scrollbar-gutter: stable; }
 pre code { display: block; padding: 0; background: none; white-space: pre; line-height: 1.55; }
-button, [role="tab"], a.btn { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+button, [role="tab"], a.btn, summary, .check-row { user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 
 .sprite { position: absolute; inline-size: 0; block-size: 0; overflow: hidden; }
 .icon { inline-size: 18px; block-size: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -168,7 +170,7 @@ html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-B
   position: absolute; inset-block-start: calc(100% + 8px); inset-inline-end: 0; z-index: 80;
   min-inline-size: 204px; padding: 8px; border-radius: var(--r-md);
   border: 1px solid var(--line-s); background: var(--surface); box-shadow: var(--sh-flt);
-  display: grid; gap: 2px; overscroll-behavior: contain;
+  display: grid; gap: 2px; max-block-size: calc(100dvh - 80px); overflow-y: auto; overscroll-behavior: contain;
   & a {
     display: flex; align-items: center; min-block-size: 44px; padding: 8px 12px;
     border-radius: 8px; color: var(--ink); font-size: 0.9375rem; font-weight: 500; text-decoration: none;
@@ -500,12 +502,14 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
   .brand-ver, .top-gh, .top-actions > .btn-prim { display: none; }
   .lang-seg button { padding-inline: 8px; }
   .pair, .tool-list, .layer-row { grid-template-columns: minmax(0, 1fr); }
-  .field :is(input[type="text"], input[type="search"], select) { font-size: 1rem; min-block-size: 44px; }
-  .btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .check-row, .sim-acts .btn, .lang-seg button { min-block-size: 44px; }
   .hero { border-radius: var(--r-lg); padding: 20px; }
   .layer-out { min-block-size: 504px; }
   .verdict { min-block-size: 192px; }
   .sim-meta { min-block-size: 4.5em; }
   .receipt { min-block-size: 140px; }
   .stage { border-radius: var(--r-lg); padding: 14px; }
+}
+@media (pointer: coarse) {
+  .field :is(input[type="text"], input[type="search"], select) { font-size: 1rem; min-block-size: 44px; }
+  .btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .check-row, .sim-acts .btn, .lang-seg button { min-block-size: 44px; }
 }
