@@ -46,13 +46,17 @@ const COPY = {
     },
     ownerLbl: "Dono",
     agentLbl: "Agente (research/ia)",
-    meta: (n, who, d, s) =>
-      `${n} registro(s) visível(is) como ${who}${d ? ` · ${d} rascunho(s) com 0 spans fora da busca` : ""}${s ? ` · ${s} oculto(s) por isolamento de escopo` : ""}`,
+    meta: (n, who, d, s) => {
+      const rec = n === 1 || n === "1" ? "1 registro visível" : `${n} registros visíveis`;
+      const dr = d ? ` · ${d} ${d === 1 ? "rascunho com 0 spans fora" : "rascunhos com 0 spans fora"} da busca` : "";
+      const hi = s ? ` · ${s} ${s === 1 ? "oculto" : "ocultos"} por isolamento de escopo` : "";
+      return `${rec} como ${who}${dr}${hi}`;
+    },
     emptyQ:
       "Nenhum trecho publicado corresponde à busca nesse escopo. Rascunhos (0 spans) não aparecem na pesquisa.",
     empty: "Nenhum artefato ativo visível neste escopo.",
     draftTag: "draft · 0 spans",
-    liveTag: (n) => `live · ${n} spans`,
+    liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
     scopeLbl: "escopo",
     promoted: "promovido Camada 3",
     pubBtn: "Publicar rascunho",
@@ -173,13 +177,17 @@ const COPY = {
     },
     ownerLbl: "Owner",
     agentLbl: "Agent (research/ia)",
-    meta: (n, who, d, s) =>
-      `${n} record(s) visible as ${who}${d ? ` · ${d} draft(s) with 0 spans excluded from search` : ""}${s ? ` · ${s} hidden by scope isolation` : ""}`,
+    meta: (n, who, d, s) => {
+      const rec = n === 1 || n === "1" ? "1 record visible" : `${n} records visible`;
+      const dr = d ? ` · ${d} ${d === 1 ? "draft" : "drafts"} with 0 spans excluded from search` : "";
+      const hi = s ? ` · ${s} hidden by scope isolation` : "";
+      return `${rec} as ${who}${dr}${hi}`;
+    },
     emptyQ:
       "No published span matches that query in this scope. Drafts (0 spans) stay invisible to search.",
     empty: "No active artifact visible in this scope.",
     draftTag: "draft · 0 spans",
-    liveTag: (n) => `live · ${n} spans`,
+    liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
     scopeLbl: "scope",
     promoted: "promoted Layer 3",
     pubBtn: "Publish draft",
