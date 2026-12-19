@@ -380,3 +380,102 @@ export interface EvalRunReport {
     Record<string, { readonly total: number; readonly passed: number }>
   >;
 }
+
+export interface LivingDocumentSummary {
+  readonly artifactId: string;
+  readonly scope: string;
+  readonly path: string;
+  readonly canonicalKey: string;
+  readonly title: string;
+  readonly modality: Modality;
+  readonly currentRevision: number;
+  readonly openDraftsCount: number;
+  readonly freshnessStatus: FreshnessStatus;
+  readonly updatedAt: number;
+}
+
+export interface ArtifactRevisionEntry {
+  readonly itemId: string;
+  readonly revision: number;
+  readonly branchStatus: "canonical" | "superseded_branch" | "draft";
+  readonly supersedesId: string | null;
+  readonly ingestedAt: number;
+  readonly textHash: string;
+  readonly authorRaw: string | null;
+  readonly whySaved: string | null;
+  readonly basedOnRevision: number | null;
+  readonly draftState: "open" | "published" | "discarded" | null;
+  readonly rolledBackToRevision: number | null;
+  readonly text: string | null;
+}
+
+export interface DocumentDraftSummary {
+  readonly itemId: string;
+  readonly artifactId: string;
+  readonly scope: string;
+  readonly path: string | null;
+  readonly canonicalKey: string;
+  readonly title: string;
+  readonly draftRevision: number;
+  readonly basedOnRevision: number;
+  readonly currentHeadRevision: number;
+  readonly staleBase: boolean;
+  readonly proposedBy: string;
+  readonly whySaved: string;
+  readonly createdAt: number;
+  readonly addedLines: number;
+  readonly removedLines: number;
+}
+
+export interface DocumentDiffResult {
+  readonly artifactId: string;
+  readonly scope: string;
+  readonly path: string | null;
+  readonly canonicalKey: string;
+  readonly fromRevision: number;
+  readonly toRevision: number;
+  readonly draftItemId: string | null;
+  readonly truncated: boolean;
+  readonly equal: boolean;
+  readonly addedLines: number;
+  readonly removedLines: number;
+  readonly unchangedLines: number;
+  readonly hunks: readonly {
+    readonly oldStart: number;
+    readonly oldLines: number;
+    readonly newStart: number;
+    readonly newLines: number;
+    readonly lines: readonly {
+      readonly kind: "context" | "add" | "remove";
+      readonly text: string;
+      readonly oldLine: number | null;
+      readonly newLine: number | null;
+    }[];
+  }[];
+  readonly unified: string;
+}
+
+export interface MarkdownExportResult {
+  readonly outDir: string;
+  readonly exportedAt: string;
+  readonly scopes: readonly string[];
+  readonly documentsExported: number;
+  readonly dossiersExported: number;
+  readonly memoriesExported: number;
+  readonly manifestPath: string;
+}
+
+export interface DirectoryImportResult {
+  readonly scope: string;
+  readonly dryRun: boolean;
+  readonly imported: number;
+  readonly updated: number;
+  readonly unchanged: number;
+  readonly skipped: number;
+  readonly files: readonly {
+    readonly path: string;
+    readonly status: "imported" | "updated" | "unchanged" | "skipped";
+    readonly reason?: string | undefined;
+    readonly revision?: number | undefined;
+  }[];
+}

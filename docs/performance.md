@@ -1,5 +1,23 @@
 # Studio performance and layout stability
 
+## 0.8.0 console
+
+After a frozen install and build, run `bun run measure:ui 3` and
+`UI_SEED_COUNT=100 bun run measure:ui 3` in uncached Chrome with the same throttling
+as `0.7.1`. Living-document draft rows and the purge dialog controller load lazily
+from `/doc-inspector.js` (and `/doc-inspector.css` when inspecting revisions/drafts),
+keeping cold boot under `33,000` bytes without relaxing any budget. Each row reports
+three-run medians; the updated manual stayed at `24,289` bytes (`< 30,000`).
+
+| Sources | Width (px) | Cold HTTP bytes | Full HTTP bytes | Full requests | Ready (ms) | First contentful paint (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 375 | 32601 | 59228 | 26 | 2561 | 1136 |
+| 0 | 1440 | 32601 | 59232 | 26 | 2538 | 1104 |
+| 100 | 375 | 32854 | 68035 | 26 | 2563 | 1128 |
+| 100 | 1440 | 32853 | 68071 | 26 | 2531 | 1116 |
+
+All twelve runs recorded zero layout shifts, zero horizontal overflow, and zero page errors.
+
 ## 0.7.1 console
 
 After a frozen install and build with Bun 1.5.0, run `bun run measure:ui 3` and

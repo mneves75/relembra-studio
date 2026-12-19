@@ -177,7 +177,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
         expect(htmlRes.status).toBe(200);
         expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'self'");
         const htmlText = await htmlRes.text();
-        expect(htmlText).toContain('<meta name="color-scheme" content="light dark" />');
+        expect(htmlText).toContain('<meta name="color-scheme" content="light dark"/>');
         expect(htmlText).toContain('role="tablist"');
 
         const cssRes = await fetch(`${baseUrl}/styles.css`);

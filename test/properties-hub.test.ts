@@ -821,3 +821,90 @@ test("a panel covers exactly the events included by every successful read", asyn
     ),
   ).rejects.toThrow("incomplete panel");
 });
+
+test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surface in search, and stale publishes refuse unless forced", () =>
+  withHub(async (hub) => {
+    const next = samples(0xd0c8);
+    const runner = new IngestJobRunner({ hub });
+    let expectedRev = 0;
+    let openDraftId: string | null = null;
+    let draftBase = 0;
+    const publishedRevs: number[] = [];
+
+    for (let step = 0; step < 24; step++) {
+      const action = next(4);
+      if (action === 0) {
+        const marker = `pubmark${step}`;
+        const out = await runner.submitAndWait(owner, {
+          scope: "research/global",
+          opId: `dw-put-${step}`,
+          docPath: "guides/workflow.md",
+          text: `Published content ${marker}`,
+          whySaved: `Direct update step ${step} in property test`,
+          expectedRevision: expectedRev,
+        });
+        expect(out.artifact).toBeDefined();
+        const hist = hub.listArtifactRevisions(owner, { docPath: "guides/workflow.md" });
+        const head = hist.revisions.find((r) => r.branchStatus === "canonical");
+        expect(head?.revision).toBeGreaterThan(expectedRev);
+        expectedRev = head?.revision ?? expectedRev;
+        publishedRevs.push(expectedRev);
+        await expect(
+          runner.submitAndWait(owner, {
+            scope: "research/global",
+            opId: `dw-bad-${step}`,
+            docPath: "guides/workflow.md",
+            text: "Must conflict",
+            whySaved: "Verify optimistic concurrency rejects stale expectedRevision",
+            expectedRevision: Math.max(0, expectedRev - 1),
+          }),
+        ).rejects.toThrow(OpConflictError);
+      } else if (action === 1 && !openDraftId) {
+        const draftMarker = `draftonly${step}`;
+        const proposed = hub.proposeDocumentDraft(owner, {
+          scope: "research/global",
+          docPath: "guides/workflow.md",
+          text: `Draft content ${draftMarker}`,
+          whySaved: `Propose isolated draft step ${step}`,
+          expectedRevision: expectedRev,
+          opId: `dw-draft-${step}`,
+        });
+        openDraftId = proposed.draft.itemId;
+        draftBase = expectedRev;
+        const found = await hub.search(owner, { query: draftMarker, scopes: ["research/global"] });
+        expect(found.hits.length).toBe(0);
+      } else if (action === 2 && openDraftId) {
+        if (draftBase !== expectedRev) {
+          expect(() =>
+            hub.publishDocumentDraft(owner, { draftItemId: openDraftId as string }),
+          ).toThrow(OpConflictError);
+        }
+        const pub = hub.publishDocumentDraft(owner, {
+          draftItemId: openDraftId,
+          expectedRevision: expectedRev,
+          force: draftBase !== expectedRev,
+        });
+        expect(pub.publishedRevision).toBeGreaterThan(expectedRev);
+        expectedRev = pub.publishedRevision;
+        publishedRevs.push(expectedRev);
+        expect(() =>
+          hub.publishDocumentDraft(owner, { draftItemId: openDraftId as string }),
+        ).toThrow(OpConflictError);
+        openDraftId = null;
+      } else if (action === 3 && publishedRevs.length >= 2) {
+        const target = publishedRevs[next(publishedRevs.length - 1)] as number;
+        if (target !== expectedRev) {
+          const rolled = hub.rollbackArtifactRevision(owner, {
+            scope: "research/global",
+            docPath: "guides/workflow.md",
+            toRevision: target,
+            expectedRevision: expectedRev,
+            whySaved: `Forward rollback to v${target} in property test`,
+          });
+          expect(rolled.newRevision).toBeGreaterThan(expectedRev);
+          expectedRev = rolled.newRevision;
+          publishedRevs.push(expectedRev);
+        }
+      }
+    }
+  }));

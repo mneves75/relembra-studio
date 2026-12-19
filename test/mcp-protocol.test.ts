@@ -33,7 +33,7 @@ function makePrincipal(kind: "human" | "agent", scopes: string[]): StudioPrincip
 }
 
 describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio", () => {
-  test("discovers all 14 tools, enforces CaMeL XML escaping, tasks/get + cancel, and owner-only Layer 3 promotion", async () => {
+  test("discovers all 16 tools, enforces CaMeL XML escaping, tasks/get + cancel, and owner-only Layer 3 promotion", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-mcp-"));
     try {
       const studioDb = openStudioDatabase({
@@ -60,7 +60,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
           agent,
         );
         const tools = unwrapResult<{ tools: { name: string }[] }>(discResp).tools;
-        expect(tools.length).toBe(14);
+        expect(tools.length).toBe(16);
         const names = new Set(tools.map((t) => t.name));
         for (const reqTool of [
           "wake",
@@ -68,6 +68,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
           "brief",
           "note",
           "retract",
+          "supersede",
           "kb_ingest",
           "kb_status",
           "kb_search",
@@ -77,6 +78,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
           "kb_dossier",
           "kb_refresh",
           "kb_promote_candidate",
+          "kb_doc",
         ]) {
           expect(names.has(reqTool)).toBe(true);
         }

@@ -87,6 +87,8 @@ export interface IngestRequest {
   readonly scope: string;
   readonly opId: string;
   readonly modality?: Modality | undefined;
+  readonly docPath?: string | undefined;
+  readonly expectedRevision?: number | undefined;
   readonly url?: string | undefined;
   readonly filePath?: string | undefined;
   readonly rawBytesBase64?: string | undefined;

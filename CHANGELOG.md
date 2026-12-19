@@ -4,6 +4,24 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
+### Living Documents, Diffs, Drafts, Rollback & Portable Markdown Sync
+
+- Add versioned living documents addressed by normalized NFC POSIX paths (`doc:<path>` in `src/docs/path.ts`) sharing one canonical `project_doc` head regardless of modality (`local_doc` or `agent_note`), with optimistic concurrency (`expectedRevision` -> HTTP `409` / `OpConflictError`) and case-sensitive `substr` prefix filtering.
+- Add bounded line-based unified diffs (`src/docs/diff.ts`, `MAX_DIFF_LINES = 4_000`, `MAX_LCS_CELLS = 1_600_000`) and PR-style agent/member draft proposals (`branch_status = 'draft'`, zero `span` rows so unapproved drafts stay invisible to live and `asOf` search, capped at `20` open drafts per document and `100` per scope with precomputed `addedLines`/`removedLines`).
+- Restrict draft publishing and forward rollback (`doc:*` artifacts only, preserving target revision title and trust level) to the human scope owner; discard soft-deletes drafts and hard-deletes orphan rev-0 artifacts with post-commit vault envelope shredding to keep verifiable purge intact; keep retired draft metadata (`draftState`, `text: null`) in revision history.
+- Expose `supersede` and `kb_doc` via MCP (`16` total tools), CLI (`add --path/--expected-rev/--draft`, `doc list|put|history|diff|propose|drafts|publish|discard|rollback`, `export`, `import-dir`, `supersede`), HTTP (`/api/docs`, `/api/artifacts/:id/revisions|diff|rollback`, `/api/drafts`, `/api/drafts/:itemId/publish|discard`, `/api/relembra/supersede`), and Web UI (`#ingest-doc-path`, `#ingest-as-draft`, `#drafts-stage`, lazy `/doc-inspector.js` + `/doc-inspector.css`).
+- Add CLI-only portable Markdown `export` (single-segment collision-safe scope/dossier dirs, `> 500` pagination, NFC + case/`ß`/`ς`/file-dir collision rejection before writing `manifest.json`, symlink refusal) and idempotent `import-dir` (post-redaction SHA-256 skip, `expectedRevision` guard, random `opId` so transient failures never block retries, head hash/revision verification).
+
+### Hardening, UI Polish & Formal Verification
+
+- Preserve exact `v0.7.1` 13-element `requestHash` retry identity when `docPath`/`expectedRevision` are omitted; reject non-integer `expectedRevision`, non-boolean `asDraft`, non-string `docPath`, values on boolean CLI flags, binary `add --draft --file`, dangling `export --out` symlinks, and blank document text before opening SQLite/vault.
+- Complete 5 mobile/UI polish passes (`viewport-fit=cover`, dual `theme-color`, `overscroll-behavior`, consolidated hover gating, `16 px` coarse inputs, safe-area insets, reduced-motion opacity transitions, `:active` press feedback) and move draft rows + purge dialog controller into lazy `/doc-inspector.js` to keep cold boot under `33,000` bytes without weakening budgets.
+- Add `DocumentWorkflow.tla` plus 3 negative-control configs (`docs/formal/DocumentWorkflow*.cfg`), mutation-verified property test in `test/properties-hub.test.ts`, and regression suites in `test/living-documents.test.ts` covering Round-1 and Round-2 Claude Opus 5.5 review findings.
+- Extract shared private `commitCanonicalRevision` helper (`src/db/hub.ts`) with pre-seal `capture_event` `(principal_id, op_id)` conflict checks (`OpConflictError`, HTTP `409`).
+- Zero new runtime npm dependencies (`relembra@1.0.0-beta.15` only) and zero changes to `sql/schema.sql`.
+
 ## [0.7.1] - 2026-12-18
 
 - Keep the latest successful event sequence for each console resource. A newer badge response no longer hides a concurrent capture from the inbox. An old session's completion cannot release the next session's pending refresh.

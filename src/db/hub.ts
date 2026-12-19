@@ -14,6 +14,8 @@ import {
   systemClock,
   type Trust,
 } from "relembra";
+import { computeLineDiff } from "../docs/diff.js";
+import { docCanonicalKey, docPathFromCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { redactUrlSecrets } from "../security/canonicalize.js";
 import {
   canPrincipalViewJob,
@@ -25,6 +27,7 @@ import { sanitizeDiagnosticMessage, scanAndRedactSecrets } from "../security/sec
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js";
 import type {
   Artifact,
+  ArtifactRevisionEntry,
   AttachmentTicketRecord,
   AuditReadEntry,
   BackupErasureReplayResult,
@@ -34,6 +37,8 @@ import type {
   CleanRoomTier,
   ComparisonCellInput,
   ComparisonMatrixRecord,
+  DocumentDiffResult,
+  DocumentDraftSummary,
   DossierClaimInput,
   DossierRecord,
   Embedder,
@@ -41,6 +46,7 @@ import type {
   FreshnessStatus,
   IngestJob,
   ItemKind,
+  LivingDocumentSummary,
   Modality,
   PartialPurgeResumeResult,
   PurgePlan,
@@ -67,6 +73,8 @@ const TRUST_RANK: Readonly<Record<Trust, number>> = { untrusted: 0, agent: 1, ow
 const K1 = 1.2;
 const B = 0.75;
 const RRF_K = 60;
+const MAX_OPEN_DRAFTS_PER_ARTIFACT = 20;
+const MAX_OPEN_DRAFTS_PER_SCOPE = 100;
 
 export function assertValidWhySaved(raw: string): string {
   if (typeof raw !== "string" || !raw.isWellFormed()) {
@@ -135,6 +143,7 @@ export interface IngestExtractedArtifactInput {
   readonly durationMs?: number | undefined;
   readonly doiOrArxiv?: string | undefined;
   readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly expectedRevision?: number | undefined;
   readonly items: readonly SubItemInput[];
   readonly unresolvedLinks?: readonly UnresolvedLinkInput[] | undefined;
   readonly extractorUsed: string;
@@ -655,6 +664,7 @@ export class StudioHub {
       }
     }
 
+    const isDocKey = input.canonicalKey.startsWith("doc:");
     const cleanedItems = input.items.map((item) => {
       const cleanItemText = scanTextField(item.text);
       const cleanItemHeader =
@@ -677,6 +687,7 @@ export class StudioHub {
       }));
       return {
         ...item,
+        itemKind: isDocKey ? ("project_doc" as ItemKind) : item.itemKind,
         text: cleanItemText,
         contextHeader: cleanItemHeader,
         spans: cleanedSpans,
@@ -738,6 +749,40 @@ export class StudioHub {
             "SELECT * FROM artifact WHERE scope = ? AND canonical_key = ? AND deleted_at IS NULL",
           )
           .get(input.scope, input.canonicalKey) as Record<string, unknown> | undefined;
+
+        if (input.expectedRevision !== undefined) {
+          if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+            throw new RangeError("expectedRevision must be a non-negative integer");
+          }
+          const primaryKindCheck = cleanedItems[0]?.itemKind;
+          let currentHeadRev = 0;
+          if (existingArtifactRow && primaryKindCheck !== undefined) {
+            const logicalHead = this.db
+              .prepare(
+                `SELECT revision FROM item
+                 WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+              )
+              .get(`${input.scope}::${input.canonicalKey}::${primaryKindCheck}`) as
+              | { revision: number }
+              | undefined;
+            if (logicalHead) {
+              currentHeadRev = logicalHead.revision;
+            } else if (existingArtifactRow["current_item_id"]) {
+              const artHead = this.db
+                .prepare(
+                  `SELECT revision FROM item
+                   WHERE id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+                )
+                .get(existingArtifactRow["current_item_id"] as string) as
+                | { revision: number }
+                | undefined;
+              currentHeadRev = artHead?.revision ?? 0;
+            }
+          }
+          if (currentHeadRev !== input.expectedRevision) {
+            throw new OpConflictError();
+          }
+        }
 
         let envelopeId: string | null = null;
         let snapshotSha256: string | null = null;
@@ -1032,6 +1077,7 @@ export class StudioHub {
                  snapshot_format = COALESCE(?, snapshot_format),
                  repo_commit_sha = COALESCE(?, repo_commit_sha),
                  license_spdx = ?, clean_room_tier = ?,
+                 trust = CASE WHEN canonical_key LIKE 'doc:%' THEN ? ELSE trust END,
                  current_item_id = COALESCE(?, current_item_id)
              WHERE id = ?`,
             )
@@ -1049,6 +1095,7 @@ export class StudioHub {
               input.repoCommitSha ?? null,
               licenseSpdx,
               cleanRoomTier,
+              effectiveTrust,
               primaryItemId,
               artifactId,
             );
@@ -3910,5 +3957,1354 @@ export class StudioHub {
       purgedItemId: r["purged_item_id"] as string,
       recordedAt: r["recorded_at"] as number,
     }));
+  }
+
+  // ---------------------------------------------------------------- Living Documents, Diffs, Drafts & Rollback
+
+  private resolveReadableArtifact(
+    principal: StudioPrincipal,
+    ref: {
+      readonly artifactId?: string | undefined;
+      readonly scope?: string | undefined;
+      readonly docPath?: string | undefined;
+    },
+    allowedScopes: readonly string[] = principal.readable,
+  ): Artifact {
+    if (allowedScopes.length === 0) throw new MemoryNotFoundError();
+    let row: Record<string, unknown> | undefined;
+    if (ref.artifactId !== undefined && ref.artifactId.trim() !== "") {
+      row = this.db
+        .prepare("SELECT * FROM artifact WHERE id = ? AND deleted_at IS NULL")
+        .get(ref.artifactId.trim()) as Record<string, unknown> | undefined;
+    } else if (ref.docPath !== undefined && ref.docPath.trim() !== "") {
+      const canonicalKey = docCanonicalKey(ref.docPath);
+      if (ref.scope !== undefined && ref.scope.trim() !== "") {
+        if (!allowedScopes.includes(ref.scope.trim())) throw new MemoryNotFoundError();
+        row = this.db
+          .prepare(
+            "SELECT * FROM artifact WHERE scope = ? AND canonical_key = ? AND deleted_at IS NULL",
+          )
+          .get(ref.scope.trim(), canonicalKey) as Record<string, unknown> | undefined;
+      } else {
+        const ph = allowedScopes.map(() => "?").join(", ");
+        row = this.db
+          .prepare(
+            `SELECT * FROM artifact
+             WHERE scope IN (${ph}) AND canonical_key = ? AND deleted_at IS NULL
+             ORDER BY scope ASC LIMIT 1`,
+          )
+          .get(...allowedScopes, canonicalKey) as Record<string, unknown> | undefined;
+      }
+    }
+    if (!row) throw new MemoryNotFoundError();
+    const scope = row["scope"] as string;
+    if (!allowedScopes.includes(scope)) throw new MemoryNotFoundError();
+    return this.mapArtifact(row);
+  }
+
+  private assertNotPurging(scope: string, canonicalKey: string): void {
+    const activePurges = this.db
+      .prepare(
+        "SELECT proof_json FROM deletion_ledger WHERE scope = ? AND reason = 'owner_purge' AND status = 'running'",
+      )
+      .all(scope) as { proof_json: string | null }[];
+    for (const ap of activePurges) {
+      if (!ap.proof_json) continue;
+      try {
+        const parsed = JSON.parse(ap.proof_json) as { canonicalKey?: string };
+        if (parsed.canonicalKey === canonicalKey) throw new OpConflictError();
+      } catch (err) {
+        if (err instanceof OpConflictError) throw err;
+      }
+    }
+  }
+
+  private parseItemMeta(raw: string | null): Record<string, unknown> {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private primaryLogicalIdForArtifact(artifact: Artifact): {
+    readonly itemKind: ItemKind;
+    readonly logicalId: string;
+  } {
+    const current = artifact.currentItemId
+      ? (this.db
+          .prepare("SELECT kind, logical_id FROM item WHERE id = ?")
+          .get(artifact.currentItemId) as { kind: ItemKind; logical_id: string } | undefined)
+      : undefined;
+    if (current) return { itemKind: current.kind, logicalId: current.logical_id };
+
+    const first = this.db
+      .prepare(
+        `SELECT kind, logical_id FROM item
+         WHERE artifact_id = ? AND deleted_at IS NULL
+         ORDER BY CASE branch_status WHEN 'canonical' THEN 0 WHEN 'superseded_branch' THEN 1 ELSE 2 END, revision DESC
+         LIMIT 1`,
+      )
+      .get(artifact.id) as { kind: ItemKind; logical_id: string } | undefined;
+    if (first) return { itemKind: first.kind, logicalId: first.logical_id };
+
+    const fallbackKind: ItemKind =
+      artifact.canonicalKey.startsWith("doc:") || artifact.modality !== "agent_note"
+        ? "project_doc"
+        : "agent_note";
+    return {
+      itemKind: fallbackKind,
+      logicalId: `${artifact.scope}::${artifact.canonicalKey}::${fallbackKind}`,
+    };
+  }
+
+  private commitCanonicalRevision(input: {
+    readonly principal: StudioPrincipal;
+    readonly scope: string;
+    readonly artifactId: string;
+    readonly canonicalKey: string;
+    readonly modality: Modality;
+    readonly itemKind: ItemKind;
+    readonly logicalId: string;
+    readonly currentHeadId: string | null;
+    readonly nextRev: number;
+    readonly title: string;
+    readonly text: string;
+    readonly rawRef: string;
+    readonly whySaved: string;
+    readonly parserVersion: "draft_publish" | "rollback";
+    readonly licenseSpdx: string | null;
+    readonly cleanRoomTier: CleanRoomTier;
+    readonly trust: Trust;
+    readonly itemMeta: Record<string, unknown>;
+    readonly opId: string;
+    readonly now: number;
+    readonly createdEnvIds: string[];
+    readonly retireDraft?: {
+      readonly draftItemId: string;
+      readonly retiredMeta: Record<string, unknown>;
+    };
+  }): { readonly itemId: string; readonly spanCount: number } {
+    const existingOp = this.db
+      .prepare("SELECT id FROM capture_event WHERE principal_id = ? AND op_id = ?")
+      .get(input.principal.id, input.opId) as { id: string } | undefined;
+    if (existingOp) {
+      throw new OpConflictError();
+    }
+
+    const textHash = sha256Hex(input.text);
+    const snapshotBuf = Buffer.from(input.text, "utf8");
+    const envId = `env_${randomUUID().replace(/-/g, "")}`;
+    const sealed = sealEnvelope(this.studioDb.vaultDir, envId, snapshotBuf);
+    input.createdEnvIds.push(envId);
+    const snapshotSha256 = sha256Hex(snapshotBuf);
+
+    this.db
+      .prepare(
+        `INSERT INTO vault_envelope(
+           id, scope, source, account_id, key_id, cipher, vault_path,
+           ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
+         ) VALUES (?, ?, ?, ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
+      )
+      .run(
+        envId,
+        input.scope,
+        input.modality,
+        this.studioDb.defaultAccountId,
+        sealed.keyId,
+        sealed.vaultPath,
+        sealed.ciphertextSha256,
+        sealed.plaintextBytes,
+        input.now,
+      );
+
+    if (input.currentHeadId !== null) {
+      this.db
+        .prepare("UPDATE item SET branch_status = 'superseded_branch' WHERE id = ?")
+        .run(input.currentHeadId);
+    }
+
+    const newItemId = `itm_${randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO item(
+           id, scope, artifact_id, logical_id, revision, supersedes_id, branch_status,
+           source, account_id, envelope_id, synthetic_key, id_quality, kind,
+           author_raw, sent_at, ingested_at, text, context_header, text_hash,
+           raw_ref, raw_sha256, parser_version, license_spdx, clean_room_tier, trust, metadata_json
+         ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        newItemId,
+        input.scope,
+        input.artifactId,
+        input.logicalId,
+        input.nextRev,
+        input.currentHeadId,
+        input.modality,
+        this.studioDb.defaultAccountId,
+        envId,
+        `${input.canonicalKey}:${input.itemKind}:${newItemId}`,
+        input.itemKind,
+        input.principal.id,
+        input.now,
+        input.now,
+        input.text,
+        input.title,
+        textHash,
+        input.rawRef,
+        snapshotSha256,
+        input.parserVersion,
+        input.licenseSpdx,
+        input.cleanRoomTier,
+        input.trust,
+        JSON.stringify(input.itemMeta),
+      );
+
+    const spans = chunkStructuredMarkdown({ title: input.title, text: input.text });
+    const insertSpan = this.db.prepare(
+      `INSERT INTO span(
+         id, scope, item_id, ordinal, start_offset, end_offset, text, context_header,
+         text_hash, section_path, time_start_ms, time_end_ms, page_number,
+         file_path, symbol_name, keyframe_attachment_id, parser_version
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let idx = 0; idx < spans.length; idx++) {
+      const sp = spans[idx] as BuiltSpan;
+      insertSpan.run(
+        `spn_${randomUUID()}`,
+        input.scope,
+        newItemId,
+        idx,
+        sp.startOffset,
+        sp.endOffset,
+        sp.text,
+        sp.contextHeader,
+        sp.textHash,
+        sp.sectionPath,
+        sp.timeStartMs,
+        sp.timeEndMs,
+        sp.pageNumber,
+        sp.filePath,
+        sp.symbolName,
+        null,
+        input.parserVersion,
+      );
+    }
+
+    this.db
+      .prepare(
+        `UPDATE artifact
+         SET title = ?, last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
+             snapshot_envelope_id = ?, snapshot_sha256 = ?, snapshot_format = 'markdown',
+             current_item_id = ?, trust = ?
+         WHERE id = ?`,
+      )
+      .run(
+        input.title,
+        input.now,
+        input.now,
+        envId,
+        snapshotSha256,
+        newItemId,
+        input.trust,
+        input.artifactId,
+      );
+
+    if (input.retireDraft) {
+      this.db.prepare("UPDATE item SET deleted_at = ?, metadata_json = ? WHERE id = ?").run(
+        input.now,
+        JSON.stringify({
+          ...input.retireDraft.retiredMeta,
+          publishedItemId: newItemId,
+          publishedRevision: input.nextRev,
+        }),
+        input.retireDraft.draftItemId,
+      );
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO capture_event(
+           id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
+           why_saved, agent, harness, model, host, captured_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `cap_${randomUUID()}`,
+        input.scope,
+        input.artifactId,
+        input.principal.id,
+        input.opId,
+        input.rawRef,
+        input.whySaved,
+        input.principal.provenance.agent,
+        input.principal.provenance.harness,
+        input.principal.provenance.model,
+        input.principal.provenance.host,
+        input.now,
+      );
+
+    return { itemId: newItemId, spanCount: spans.length };
+  }
+
+  private isArtifactTextCleanRoomVisible(
+    principal: StudioPrincipal,
+    artifact: Artifact,
+    itemKind: ItemKind,
+    itemTier: CleanRoomTier,
+  ): boolean {
+    const effectiveMode = strictestCleanRoomMode([
+      principal.cleanRoomMode,
+      this.resolveScopePolicyRow(artifact.scope).cleanRoomMode,
+    ]);
+    const isRepoLike = artifact.modality === "github_repo" || artifact.modality === "local_doc";
+    return isCleanRoomVisible(effectiveMode, itemTier, itemKind, isRepoLike);
+  }
+
+  listLivingDocumentsPage(
+    principal: StudioPrincipal,
+    options?: {
+      readonly scopes?: readonly string[] | undefined;
+      readonly prefix?: string | undefined;
+      readonly limit?: number | undefined;
+      readonly offset?: number | undefined;
+    },
+  ): {
+    readonly documents: LivingDocumentSummary[];
+    readonly nextOffset: number;
+    readonly hasMore: boolean;
+  } {
+    const scopes = this.requireReadableScopes(principal, options?.scopes);
+    if (scopes.length === 0) return { documents: [], nextOffset: 0, hasMore: false };
+    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 100)));
+    const offset = Math.max(0, Math.trunc(options?.offset ?? 0));
+    const ph = scopes.map(() => "?").join(", ");
+    const params: (string | number)[] = [...scopes];
+    let prefixSql = "AND a.canonical_key LIKE 'doc:%'";
+    if (options?.prefix && options.prefix.trim() !== "") {
+      const normPrefix = normalizeDocPath(options.prefix.replace(/\/+$/, ""));
+      const exactKey = docCanonicalKey(normPrefix);
+      const prefixDir = `${exactKey}/`;
+      prefixSql = "AND (a.canonical_key = ? OR substr(a.canonical_key, 1, ?) = ?)";
+      params.push(exactKey, prefixDir.length, prefixDir);
+    }
+    params.push(limit, offset);
+
+    const rows = this.db
+      .prepare(
+        `SELECT a.*,
+                (SELECT i.revision FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_revision,
+                (SELECT i.clean_room_tier FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_tier,
+                (SELECT i.kind FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_kind,
+                (SELECT COUNT(*) FROM item d WHERE d.artifact_id = a.id AND d.branch_status = 'draft' AND d.deleted_at IS NULL) AS open_drafts
+         FROM artifact a
+         WHERE a.scope IN (${ph})
+           AND a.deleted_at IS NULL
+           ${prefixSql}
+         ORDER BY a.last_fetched_at DESC, a.canonical_key ASC, a.scope ASC, a.id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    const out: LivingDocumentSummary[] = [];
+    for (const r of rows) {
+      const art = this.mapArtifact(r);
+      const path = docPathFromCanonicalKey(art.canonicalKey);
+      if (!path) continue;
+      const tier = ((r["current_tier"] as CleanRoomTier | null) ?? art.cleanRoomTier) || "unknown";
+      const kind = (r["current_kind"] as ItemKind | null) ?? "project_doc";
+      if (art.currentItemId && !this.isArtifactTextCleanRoomVisible(principal, art, kind, tier)) {
+        continue;
+      }
+      out.push({
+        artifactId: art.id,
+        scope: art.scope,
+        path,
+        canonicalKey: art.canonicalKey,
+        title: art.title ?? path,
+        modality: art.modality,
+        currentRevision: Number(r["current_revision"] ?? 0),
+        openDraftsCount: Number(r["open_drafts"] ?? 0),
+        freshnessStatus: art.freshnessStatus,
+        updatedAt: art.lastFetchedAt ?? art.firstIngestedAt,
+      });
+    }
+    return {
+      documents: out,
+      nextOffset: offset + rows.length,
+      hasMore: rows.length === limit,
+    };
+  }
+
+  listLivingDocuments(
+    principal: StudioPrincipal,
+    options?: {
+      readonly scopes?: readonly string[] | undefined;
+      readonly prefix?: string | undefined;
+      readonly limit?: number | undefined;
+    },
+  ): LivingDocumentSummary[] {
+    return this.listLivingDocumentsPage(principal, options).documents;
+  }
+
+  listArtifactRevisions(
+    principal: StudioPrincipal,
+    ref: {
+      readonly artifactId?: string | undefined;
+      readonly scope?: string | undefined;
+      readonly docPath?: string | undefined;
+    },
+  ): { readonly artifact: Artifact; readonly revisions: readonly ArtifactRevisionEntry[] } {
+    const artifact = this.resolveReadableArtifact(principal, ref);
+    const { logicalId } = this.primaryLogicalIdForArtifact(artifact);
+    const rows = this.db
+      .prepare(
+        `SELECT i.*,
+                (SELECT c.why_saved FROM capture_event c
+                 WHERE c.artifact_id = i.artifact_id AND c.captured_at = i.ingested_at
+                 ORDER BY c.captured_at DESC LIMIT 1) AS capture_why_saved
+         FROM item i
+         WHERE i.artifact_id = ? AND i.logical_id = ?
+           AND (i.deleted_at IS NULL OR i.branch_status = 'draft')
+         ORDER BY i.revision DESC`,
+      )
+      .all(artifact.id, logicalId) as Record<string, unknown>[];
+
+    const revisions: ArtifactRevisionEntry[] = rows.map((r) => {
+      const meta = this.parseItemMeta((r["metadata_json"] as string | null) ?? null);
+      const kind = r["kind"] as ItemKind;
+      const tier = ((r["clean_room_tier"] as CleanRoomTier | null) ?? "unknown") || "unknown";
+      const isRetiredDraft = r["branch_status"] === "draft" && r["deleted_at"] !== null;
+      const visible =
+        !isRetiredDraft && this.isArtifactTextCleanRoomVisible(principal, artifact, kind, tier);
+      const draftState =
+        meta["draftState"] === "open" ||
+        meta["draftState"] === "published" ||
+        meta["draftState"] === "discarded"
+          ? meta["draftState"]
+          : null;
+      return {
+        itemId: r["id"] as string,
+        revision: Number(r["revision"]),
+        branchStatus: r["branch_status"] as "canonical" | "superseded_branch" | "draft",
+        supersedesId: (r["supersedes_id"] as string | null) ?? null,
+        ingestedAt: Number(r["ingested_at"]),
+        textHash: r["text_hash"] as string,
+        authorRaw:
+          typeof meta["proposedBy"] === "string"
+            ? meta["proposedBy"]
+            : ((r["author_raw"] as string | null) ?? null),
+        whySaved:
+          typeof meta["whySaved"] === "string"
+            ? meta["whySaved"]
+            : ((r["capture_why_saved"] as string | null) ?? null),
+        basedOnRevision:
+          typeof meta["basedOnRevision"] === "number" ? meta["basedOnRevision"] : null,
+        draftState,
+        rolledBackToRevision:
+          typeof meta["rolledBackToRevision"] === "number" ? meta["rolledBackToRevision"] : null,
+        text: visible ? ((r["text"] as string | null) ?? "") : null,
+      };
+    });
+    return { artifact, revisions };
+  }
+
+  diffArtifactRevisions(
+    principal: StudioPrincipal,
+    ref: {
+      readonly artifactId?: string | undefined;
+      readonly scope?: string | undefined;
+      readonly docPath?: string | undefined;
+    },
+    options?: {
+      readonly fromRevision?: number | undefined;
+      readonly toRevision?: number | undefined;
+      readonly draftItemId?: string | undefined;
+    },
+  ): DocumentDiffResult {
+    const artifact = this.resolveReadableArtifact(principal, ref);
+    const { logicalId } = this.primaryLogicalIdForArtifact(artifact);
+    const path = docPathFromCanonicalKey(artifact.canonicalKey);
+
+    const loadItemRow = (sql: string, ...args: (string | number)[]) =>
+      this.db.prepare(sql).get(...args) as Record<string, unknown> | undefined;
+
+    const assertReadableItem = (row: Record<string, unknown> | undefined) => {
+      if (!row) throw new MemoryNotFoundError();
+      const kind = row["kind"] as ItemKind;
+      const tier = ((row["clean_room_tier"] as CleanRoomTier | null) ?? "unknown") || "unknown";
+      if (!this.isArtifactTextCleanRoomVisible(principal, artifact, kind, tier)) {
+        throw new MemoryNotFoundError();
+      }
+      return row;
+    };
+
+    let toRow: Record<string, unknown> | undefined;
+    let fromRow: Record<string, unknown> | undefined;
+    let draftItemId: string | null = null;
+
+    if (options?.draftItemId) {
+      toRow = assertReadableItem(
+        loadItemRow(
+          `SELECT * FROM item
+           WHERE id = ? AND artifact_id = ? AND scope = ? AND branch_status = 'draft' AND deleted_at IS NULL`,
+          options.draftItemId,
+          artifact.id,
+          artifact.scope,
+        ),
+      );
+      draftItemId = toRow["id"] as string;
+    } else if (options?.toRevision !== undefined) {
+      toRow = assertReadableItem(
+        loadItemRow(
+          `SELECT * FROM item
+           WHERE artifact_id = ? AND logical_id = ? AND revision = ? AND deleted_at IS NULL`,
+          artifact.id,
+          logicalId,
+          options.toRevision,
+        ),
+      );
+    } else {
+      toRow = assertReadableItem(
+        loadItemRow(
+          `SELECT * FROM item
+           WHERE artifact_id = ? AND logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+          artifact.id,
+          logicalId,
+        ),
+      );
+    }
+
+    const toRevision = Number(toRow["revision"]);
+    if (options?.fromRevision !== undefined) {
+      if (options.fromRevision === 0) {
+        fromRow = undefined;
+      } else {
+        fromRow = assertReadableItem(
+          loadItemRow(
+            `SELECT * FROM item
+             WHERE artifact_id = ? AND logical_id = ? AND revision = ? AND deleted_at IS NULL`,
+            artifact.id,
+            logicalId,
+            options.fromRevision,
+          ),
+        );
+      }
+    } else if (draftItemId !== null) {
+      const head = loadItemRow(
+        `SELECT * FROM item
+         WHERE artifact_id = ? AND logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+        artifact.id,
+        logicalId,
+      );
+      fromRow = head ? assertReadableItem(head) : undefined;
+    } else {
+      const supersedesId = toRow["supersedes_id"] as string | null;
+      if (supersedesId) {
+        const prev = loadItemRow(
+          "SELECT * FROM item WHERE id = ? AND artifact_id = ? AND deleted_at IS NULL",
+          supersedesId,
+          artifact.id,
+        );
+        fromRow = prev ? assertReadableItem(prev) : undefined;
+      }
+    }
+
+    const fromRevision = fromRow ? Number(fromRow["revision"]) : 0;
+    const fromText = fromRow ? ((fromRow["text"] as string | null) ?? "") : "";
+    const toText = (toRow["text"] as string | null) ?? "";
+    const baseName = path ?? artifact.canonicalKey;
+    const diff = computeLineDiff(fromText, toText, {
+      fromLabel: `${baseName}@v${fromRevision}`,
+      toLabel: draftItemId ? `${baseName}@draft(v${toRevision})` : `${baseName}@v${toRevision}`,
+    });
+
+    return {
+      artifactId: artifact.id,
+      scope: artifact.scope,
+      path,
+      canonicalKey: artifact.canonicalKey,
+      fromRevision,
+      toRevision,
+      draftItemId,
+      ...diff,
+    };
+  }
+
+  proposeDocumentDraft(
+    principal: StudioPrincipal,
+    input: {
+      readonly scope: string;
+      readonly docPath: string;
+      readonly title?: string | undefined;
+      readonly text: string;
+      readonly whySaved: string;
+      readonly expectedRevision?: number | undefined;
+      readonly taskContext?: string | undefined;
+      readonly tags?: readonly string[] | undefined;
+      readonly opId: string;
+    },
+  ): {
+    readonly artifact: Artifact;
+    readonly draft: DocumentDraftSummary;
+    readonly diff: DocumentDiffResult;
+    readonly secretsBlocked: number;
+  } {
+    this.requireWritableScope(principal, input.scope);
+    const normPath = normalizeDocPath(input.docPath);
+    const canonicalKey = docCanonicalKey(normPath);
+    const whySaved = assertValidWhySaved(input.whySaved);
+    if (typeof input.text !== "string" || input.text.trim() === "") {
+      throw new RangeError("draft text cannot be empty");
+    }
+    if (
+      input.expectedRevision !== undefined &&
+      (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0)
+    ) {
+      throw new RangeError("expectedRevision must be a non-negative integer");
+    }
+
+    let secretsBlocked = 0;
+    const scanText = (val: string): string => {
+      const res = scanAndRedactSecrets(val);
+      secretsBlocked += res.findingsCount;
+      return res.redactedText;
+    };
+    const safeTitle = scanText(input.title?.trim() || normPath);
+    const safeText = scanText(input.text.trim());
+    const safeWhy = assertValidWhySaved(scanText(whySaved));
+    const safeTaskCtx = input.taskContext !== undefined ? scanText(input.taskContext) : undefined;
+    const effectiveTrust: Trust =
+      TRUST_RANK[principal.trustCeiling] >= TRUST_RANK["agent"] ? "agent" : "untrusted";
+    const now = this.clock.now();
+    const createdEnvIds: string[] = [];
+
+    try {
+      return this.runImmediate(() => {
+        const existingOp = this.db
+          .prepare("SELECT * FROM capture_event WHERE principal_id = ? AND op_id = ?")
+          .get(principal.id, input.opId) as Record<string, unknown> | undefined;
+        if (existingOp) {
+          throw new OpConflictError();
+        }
+        this.assertNotPurging(input.scope, canonicalKey);
+
+        const existingArtRow = this.db
+          .prepare(
+            "SELECT * FROM artifact WHERE scope = ? AND canonical_key = ? AND deleted_at IS NULL",
+          )
+          .get(input.scope, canonicalKey) as Record<string, unknown> | undefined;
+
+        if (
+          existingArtRow &&
+          existingArtRow["modality"] !== "local_doc" &&
+          existingArtRow["modality"] !== "agent_note"
+        ) {
+          throw new OpConflictError();
+        }
+
+        const itemKind: ItemKind = "project_doc";
+        const logicalId = `${input.scope}::${canonicalKey}::${itemKind}`;
+        const currentHead = this.db
+          .prepare(
+            `SELECT id, revision, text FROM item
+             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+          )
+          .get(logicalId) as { id: string; revision: number; text: string | null } | undefined;
+        const currentHeadRev = currentHead?.revision ?? 0;
+
+        if (input.expectedRevision !== undefined && currentHeadRev !== input.expectedRevision) {
+          throw new OpConflictError();
+        }
+
+        const scopeDraftCount = Number(
+          (
+            this.db
+              .prepare(
+                `SELECT COUNT(*) AS c FROM item
+                 WHERE scope = ? AND branch_status = 'draft' AND deleted_at IS NULL`,
+              )
+              .get(input.scope) as { c: number }
+          ).c,
+        );
+        if (scopeDraftCount >= MAX_OPEN_DRAFTS_PER_SCOPE) {
+          throw new RangeError(
+            `open draft limit reached for scope "${input.scope}" (max ${MAX_OPEN_DRAFTS_PER_SCOPE})`,
+          );
+        }
+        if (existingArtRow) {
+          const artDraftCount = Number(
+            (
+              this.db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM item
+                   WHERE artifact_id = ? AND branch_status = 'draft' AND deleted_at IS NULL`,
+                )
+                .get(existingArtRow["id"] as string) as { c: number }
+            ).c,
+          );
+          if (artDraftCount >= MAX_OPEN_DRAFTS_PER_ARTIFACT) {
+            throw new RangeError(
+              `open draft limit reached for document "${normPath}" (max ${MAX_OPEN_DRAFTS_PER_ARTIFACT})`,
+            );
+          }
+        }
+
+        const lineDiff = computeLineDiff(currentHead?.text ?? "", safeText);
+
+        const nextRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
+          )
+          .get(logicalId) as { nextRev: number };
+        const nextRev = nextRow.nextRev;
+
+        const snapshotBuf = Buffer.from(safeText, "utf8");
+        const envId = `env_${randomUUID().replace(/-/g, "")}`;
+        const sealed = sealEnvelope(this.studioDb.vaultDir, envId, snapshotBuf);
+        createdEnvIds.push(envId);
+        const snapshotSha256 = sha256Hex(snapshotBuf);
+
+        this.db
+          .prepare(
+            `INSERT INTO vault_envelope(
+               id, scope, source, account_id, key_id, cipher, vault_path,
+               ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
+             ) VALUES (?, ?, 'local_doc', ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
+          )
+          .run(
+            envId,
+            input.scope,
+            this.studioDb.defaultAccountId,
+            sealed.keyId,
+            sealed.vaultPath,
+            sealed.ciphertextSha256,
+            sealed.plaintextBytes,
+            now,
+          );
+
+        let artifactId: string;
+        if (existingArtRow) {
+          artifactId = existingArtRow["id"] as string;
+        } else {
+          artifactId = `art_${randomUUID()}`;
+          const ttlDays = this.resolveScopePolicyRow(input.scope).defaultFreshnessDays;
+          this.db
+            .prepare(
+              `INSERT INTO artifact(
+                 id, scope, modality, canonical_key, canonical_url, title,
+                 first_ingested_at, last_fetched_at, last_checked_at,
+                 freshness_ttl_days, freshness_status, snapshot_format,
+                 clean_room_tier, trust, current_item_id
+               ) VALUES (?, ?, 'local_doc', ?, NULL, ?, ?, ?, ?, ?, 'fresh', 'markdown', 'owner_authored', ?, NULL)`,
+            )
+            .run(
+              artifactId,
+              input.scope,
+              canonicalKey,
+              safeTitle,
+              now,
+              now,
+              now,
+              ttlDays,
+              effectiveTrust,
+            );
+        }
+
+        const draftItemId = `itm_${randomUUID()}`;
+        const textHash = sha256Hex(safeText);
+        const meta = {
+          draftState: "open",
+          basedOnRevision: currentHeadRev,
+          draftTitle: safeTitle,
+          proposedBy: principal.id,
+          whySaved: safeWhy,
+          opId: input.opId,
+          addedLines: lineDiff.addedLines,
+          removedLines: lineDiff.removedLines,
+        };
+        this.db
+          .prepare(
+            `INSERT INTO item(
+               id, scope, artifact_id, logical_id, revision, supersedes_id, branch_status,
+               source, account_id, envelope_id, synthetic_key, id_quality, kind,
+               author_raw, sent_at, ingested_at, text, context_header, text_hash,
+               raw_ref, raw_sha256, parser_version, license_spdx, clean_room_tier, trust, metadata_json
+             ) VALUES (?, ?, ?, ?, ?, NULL, 'draft', 'local_doc', ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft_proposal', NULL, 'owner_authored', ?, ?)`,
+          )
+          .run(
+            draftItemId,
+            input.scope,
+            artifactId,
+            logicalId,
+            nextRev,
+            this.studioDb.defaultAccountId,
+            envId,
+            `${canonicalKey}:${itemKind}:${draftItemId}`,
+            itemKind,
+            principal.id,
+            now,
+            now,
+            safeText,
+            safeTitle,
+            textHash,
+            normPath,
+            snapshotSha256,
+            effectiveTrust,
+            JSON.stringify(meta),
+          );
+
+        this.db
+          .prepare(
+            `INSERT INTO capture_event(
+               id, scope, artifact_id, principal_id, op_id, raw_submitted_ref,
+               why_saved, task_context, tags_json, agent, harness, model, host, captured_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            `cap_${randomUUID()}`,
+            input.scope,
+            artifactId,
+            principal.id,
+            input.opId,
+            normPath,
+            safeWhy,
+            safeTaskCtx ?? null,
+            input.tags === undefined ? null : JSON.stringify(input.tags),
+            principal.provenance.agent,
+            principal.provenance.harness,
+            principal.provenance.model,
+            principal.provenance.host,
+            now,
+          );
+
+        const artifact = this.readArtifactById(artifactId) as Artifact;
+        const diff = this.diffArtifactRevisions(principal, { artifactId }, { draftItemId });
+        const draft: DocumentDraftSummary = {
+          itemId: draftItemId,
+          artifactId,
+          scope: input.scope,
+          path: normPath,
+          canonicalKey,
+          title: safeTitle,
+          draftRevision: nextRev,
+          basedOnRevision: currentHeadRev,
+          currentHeadRevision: currentHeadRev,
+          staleBase: false,
+          proposedBy: principal.id,
+          whySaved: safeWhy,
+          createdAt: now,
+          addedLines: diff.addedLines,
+          removedLines: diff.removedLines,
+        };
+        return { artifact, draft, diff, secretsBlocked };
+      });
+    } catch (err) {
+      for (const eid of createdEnvIds) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, eid);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw err;
+    }
+  }
+
+  private mapDraftRow(r: Record<string, unknown>): DocumentDraftSummary | null {
+    const scope = r["scope"] as string;
+    const meta = this.parseItemMeta((r["metadata_json"] as string | null) ?? null);
+    const canonicalKey = r["canonical_key"] as string;
+    const path = docPathFromCanonicalKey(canonicalKey);
+    const basedOnRevision =
+      typeof meta["basedOnRevision"] === "number" ? meta["basedOnRevision"] : 0;
+    const currentHeadRevision = Number(r["head_rev"] ?? 0);
+    return {
+      itemId: r["id"] as string,
+      artifactId: r["artifact_id"] as string,
+      scope,
+      path,
+      canonicalKey,
+      title:
+        typeof meta["draftTitle"] === "string"
+          ? meta["draftTitle"]
+          : ((r["artifact_title"] as string | null) ?? path ?? canonicalKey),
+      draftRevision: Number(r["revision"]),
+      basedOnRevision,
+      currentHeadRevision,
+      staleBase: basedOnRevision !== currentHeadRevision,
+      proposedBy:
+        typeof meta["proposedBy"] === "string"
+          ? meta["proposedBy"]
+          : ((r["author_raw"] as string | null) ?? "unknown"),
+      whySaved: typeof meta["whySaved"] === "string" ? meta["whySaved"] : "",
+      createdAt: Number(r["ingested_at"]),
+      addedLines: typeof meta["addedLines"] === "number" ? meta["addedLines"] : 0,
+      removedLines: typeof meta["removedLines"] === "number" ? meta["removedLines"] : 0,
+    };
+  }
+
+  getOpenDraftOverview(principal: StudioPrincipal): {
+    readonly count: number;
+    readonly first?: DocumentDraftSummary | undefined;
+  } {
+    const scopes = this.requireReadableScopes(principal);
+    if (scopes.length === 0) return { count: 0 };
+    const ph = scopes.map(() => "?").join(", ");
+    const visibleScopes: string[] = [];
+    for (const s of scopes) {
+      const effectiveMode = strictestCleanRoomMode([
+        principal.cleanRoomMode,
+        this.resolveScopePolicyRow(s).cleanRoomMode,
+      ]);
+      if (isCleanRoomVisible(effectiveMode, "owner_authored", "project_doc", true)) {
+        visibleScopes.push(s);
+      }
+    }
+    if (visibleScopes.length === 0) return { count: 0 };
+    const vph = visibleScopes.map(() => "?").join(", ");
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c
+         FROM item i
+         JOIN artifact a ON a.id = i.artifact_id
+         WHERE i.scope IN (${vph})
+           AND i.branch_status = 'draft'
+           AND i.deleted_at IS NULL
+           AND a.deleted_at IS NULL
+           AND i.clean_room_tier = 'owner_authored'`,
+      )
+      .get(...visibleScopes) as { c: number };
+    const count = Number(countRow.c);
+    if (count === 0) {
+      // Fall back to exact count if non-owner_authored drafts exist in visible scopes.
+      const total = Number(
+        (
+          this.db
+            .prepare(
+              `SELECT COUNT(*) AS c FROM item i JOIN artifact a ON a.id = i.artifact_id
+               WHERE i.scope IN (${ph}) AND i.branch_status = 'draft' AND i.deleted_at IS NULL AND a.deleted_at IS NULL`,
+            )
+            .get(...scopes) as { c: number }
+        ).c,
+      );
+      if (total === 0) return { count: 0 };
+      const all = this.listDocumentDrafts(principal, { scopes });
+      return all.length > 0 ? { count: all.length, first: all[0] } : { count: 0 };
+    }
+    const firstRow = this.db
+      .prepare(
+        `SELECT i.*,
+                a.canonical_key,
+                a.title AS artifact_title,
+                a.modality AS artifact_modality,
+                (SELECT h.revision FROM item h
+                 WHERE h.logical_id = i.logical_id AND h.branch_status = 'canonical' AND h.deleted_at IS NULL) AS head_rev
+         FROM item i
+         JOIN artifact a ON a.id = i.artifact_id
+         WHERE i.scope IN (${vph})
+           AND i.branch_status = 'draft'
+           AND i.deleted_at IS NULL
+           AND a.deleted_at IS NULL
+           AND i.clean_room_tier = 'owner_authored'
+         ORDER BY i.ingested_at DESC
+         LIMIT 1`,
+      )
+      .get(...visibleScopes) as Record<string, unknown> | undefined;
+    const mapped = firstRow ? this.mapDraftRow(firstRow) : undefined;
+    return { count, ...(mapped ? { first: mapped } : {}) };
+  }
+
+  listDocumentDrafts(
+    principal: StudioPrincipal,
+    options?: {
+      readonly scopes?: readonly string[] | undefined;
+      readonly artifactId?: string | undefined;
+    },
+  ): DocumentDraftSummary[] {
+    const scopes = this.requireReadableScopes(principal, options?.scopes);
+    if (scopes.length === 0) return [];
+    const ph = scopes.map(() => "?").join(", ");
+    const params: string[] = [...scopes];
+    let artSql = "";
+    if (options?.artifactId) {
+      artSql = "AND i.artifact_id = ?";
+      params.push(options.artifactId);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT i.*,
+                a.canonical_key,
+                a.title AS artifact_title,
+                a.modality AS artifact_modality,
+                (SELECT h.revision FROM item h
+                 WHERE h.logical_id = i.logical_id AND h.branch_status = 'canonical' AND h.deleted_at IS NULL) AS head_rev
+         FROM item i
+         JOIN artifact a ON a.id = i.artifact_id
+         WHERE i.scope IN (${ph})
+           AND i.branch_status = 'draft'
+           AND i.deleted_at IS NULL
+           AND a.deleted_at IS NULL
+           ${artSql}
+         ORDER BY i.ingested_at DESC
+         LIMIT 100`,
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    const out: DocumentDraftSummary[] = [];
+    for (const r of rows) {
+      const scope = r["scope"] as string;
+      const modality = r["artifact_modality"] as Modality;
+      const kind = r["kind"] as ItemKind;
+      const tier = ((r["clean_room_tier"] as CleanRoomTier | null) ?? "unknown") || "unknown";
+      const effectiveMode = strictestCleanRoomMode([
+        principal.cleanRoomMode,
+        this.resolveScopePolicyRow(scope).cleanRoomMode,
+      ]);
+      const isRepoLike = modality === "github_repo" || modality === "local_doc";
+      if (!isCleanRoomVisible(effectiveMode, tier, kind, isRepoLike)) continue;
+      const mapped = this.mapDraftRow(r);
+      if (mapped) out.push(mapped);
+    }
+    return out;
+  }
+
+  publishDocumentDraft(
+    principal: StudioPrincipal,
+    input: {
+      readonly draftItemId: string;
+      readonly expectedRevision?: number | undefined;
+      readonly force?: boolean | undefined;
+      readonly whySaved?: string | undefined;
+      readonly opId?: string | undefined;
+    },
+  ): {
+    readonly artifact: Artifact;
+    readonly publishedRevision: number;
+    readonly publishedItemId: string;
+    readonly supersededItemId: string | null;
+    readonly spanCount: number;
+  } {
+    // HN-01: check owner capability BEFORE any DB lookup so unowned/foreign IDs stay indistinguishable.
+    if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+      throw new ScopeDeniedError("own");
+    }
+    const now = this.clock.now();
+    const createdEnvIds: string[] = [];
+
+    try {
+      return this.runImmediate(() => {
+        const draftRow = this.db
+          .prepare("SELECT * FROM item WHERE id = ?")
+          .get(input.draftItemId) as Record<string, unknown> | undefined;
+        if (!draftRow) throw new MemoryNotFoundError();
+        const scope = draftRow["scope"] as string;
+        if (!principal.owned.includes(scope)) throw new MemoryNotFoundError();
+        if (draftRow["branch_status"] !== "draft" || draftRow["deleted_at"] !== null) {
+          throw new OpConflictError();
+        }
+        const artifactId = draftRow["artifact_id"] as string | null;
+        if (!artifactId) throw new MemoryNotFoundError();
+        const artifactRow = this.db
+          .prepare("SELECT * FROM artifact WHERE id = ? AND deleted_at IS NULL")
+          .get(artifactId) as Record<string, unknown> | undefined;
+        if (!artifactRow) throw new MemoryNotFoundError();
+
+        const canonicalKey = artifactRow["canonical_key"] as string;
+        this.assertNotPurging(scope, canonicalKey);
+        const logicalId = draftRow["logical_id"] as string;
+        const itemKind = draftRow["kind"] as ItemKind;
+        const draftMeta = this.parseItemMeta((draftRow["metadata_json"] as string | null) ?? null);
+        const basedOnRevision =
+          typeof draftMeta["basedOnRevision"] === "number" ? draftMeta["basedOnRevision"] : 0;
+
+        const currentHead = this.db
+          .prepare(
+            `SELECT id, revision FROM item
+             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+          )
+          .get(logicalId) as { id: string; revision: number } | undefined;
+        const currentHeadRev = currentHead?.revision ?? 0;
+
+        if (input.expectedRevision !== undefined && currentHeadRev !== input.expectedRevision) {
+          throw new OpConflictError();
+        }
+        if (basedOnRevision !== currentHeadRev && input.force !== true) {
+          throw new OpConflictError();
+        }
+
+        const nextRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
+          )
+          .get(logicalId) as { nextRev: number };
+        const nextRev = nextRow.nextRev;
+        const publishWhy = assertValidWhySaved(
+          scanAndRedactSecrets(
+            input.whySaved ??
+              (typeof draftMeta["whySaved"] === "string"
+                ? draftMeta["whySaved"]
+                : "Approved draft revision by owner"),
+          ).redactedText,
+        );
+        const draftTitle =
+          typeof draftMeta["draftTitle"] === "string"
+            ? draftMeta["draftTitle"]
+            : ((artifactRow["title"] as string | null) ?? canonicalKey);
+        const draftText = (draftRow["text"] as string | null) ?? "";
+        const opId = input.opId ?? `publish_${input.draftItemId}`;
+        const publishedMeta = {
+          publishedFromDraftId: input.draftItemId,
+          proposedBy: draftMeta["proposedBy"] ?? draftRow["author_raw"] ?? null,
+          approvedBy: principal.id,
+          whySaved: publishWhy,
+        };
+        const retiredMeta = {
+          ...draftMeta,
+          draftState: "published",
+          approvedBy: principal.id,
+        };
+        const committed = this.commitCanonicalRevision({
+          principal,
+          scope,
+          artifactId,
+          canonicalKey,
+          modality: artifactRow["modality"] as Modality,
+          itemKind,
+          logicalId,
+          currentHeadId: currentHead?.id ?? null,
+          nextRev,
+          title: draftTitle,
+          text: draftText,
+          rawRef: (draftRow["raw_ref"] as string) ?? canonicalKey,
+          whySaved: publishWhy,
+          parserVersion: "draft_publish",
+          licenseSpdx: (draftRow["license_spdx"] as string | null) ?? null,
+          cleanRoomTier: (draftRow["clean_room_tier"] as CleanRoomTier) ?? "owner_authored",
+          trust: "owner",
+          itemMeta: publishedMeta,
+          opId,
+          now,
+          createdEnvIds,
+          retireDraft: {
+            draftItemId: input.draftItemId,
+            retiredMeta,
+          },
+        });
+
+        return {
+          artifact: this.readArtifactById(artifactId) as Artifact,
+          publishedRevision: nextRev,
+          publishedItemId: committed.itemId,
+          supersededItemId: currentHead?.id ?? null,
+          spanCount: committed.spanCount,
+        };
+      });
+    } catch (err) {
+      for (const eid of createdEnvIds) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, eid);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw err;
+    }
+  }
+
+  discardDocumentDraft(
+    principal: StudioPrincipal,
+    draftItemId: string,
+  ): { readonly discarded: string; readonly artifactId: string; readonly scope: string } {
+    const orphanEnvIds: string[] = [];
+    const result = this.runImmediate(() => {
+      const row = this.db.prepare("SELECT * FROM item WHERE id = ?").get(draftItemId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) throw new MemoryNotFoundError();
+      const scope = row["scope"] as string;
+      const meta = this.parseItemMeta((row["metadata_json"] as string | null) ?? null);
+      const isScopeOwner =
+        principal.actorKind === "human" &&
+        principal.trustCeiling === "owner" &&
+        principal.owned.includes(scope);
+      const isAuthor =
+        meta["proposedBy"] === principal.id &&
+        principal.readable.includes(scope) &&
+        principal.writable.includes(scope);
+      if (!isScopeOwner && !isAuthor) throw new MemoryNotFoundError();
+      if (row["branch_status"] !== "draft" || row["deleted_at"] !== null) {
+        throw new OpConflictError();
+      }
+      const now = this.clock.now();
+      const nextMeta = { ...meta, draftState: "discarded", discardedBy: principal.id };
+      this.db
+        .prepare("UPDATE item SET deleted_at = ?, metadata_json = ? WHERE id = ?")
+        .run(now, JSON.stringify(nextMeta), draftItemId);
+      const artifactId = (row["artifact_id"] as string) ?? "";
+      if (artifactId !== "") {
+        const remaining = Number(
+          (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS c FROM item WHERE artifact_id = ? AND deleted_at IS NULL",
+              )
+              .get(artifactId) as { c: number }
+          ).c,
+        );
+        if (remaining === 0) {
+          const envs = this.db
+            .prepare(
+              "SELECT DISTINCT envelope_id AS id FROM item WHERE artifact_id = ? AND envelope_id IS NOT NULL",
+            )
+            .all(artifactId) as { id: string }[];
+          const gone = this.db
+            .prepare("DELETE FROM artifact WHERE id = ? AND current_item_id IS NULL")
+            .run(artifactId);
+          if (gone.changes === 1) orphanEnvIds.push(...envs.map((e) => e.id));
+        }
+      }
+      return {
+        discarded: draftItemId,
+        artifactId,
+        scope,
+      };
+    });
+    for (const envId of orphanEnvIds) {
+      shredEnvelope(this.studioDb.vaultDir, envId);
+      this.db
+        .prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?")
+        .run(this.clock.now(), envId);
+    }
+    return result;
+  }
+
+  rollbackArtifactRevision(
+    principal: StudioPrincipal,
+    input: {
+      readonly artifactId?: string | undefined;
+      readonly scope?: string | undefined;
+      readonly docPath?: string | undefined;
+      readonly toRevision: number;
+      readonly whySaved: string;
+      readonly expectedRevision?: number | undefined;
+      readonly opId?: string | undefined;
+    },
+  ): {
+    readonly artifact: Artifact;
+    readonly newRevision: number;
+    readonly restoredFromRevision: number;
+    readonly itemId: string;
+  } {
+    // HN-01: check owner capability BEFORE lookup.
+    if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
+      throw new ScopeDeniedError("own");
+    }
+    if (!Number.isInteger(input.toRevision) || input.toRevision < 1) {
+      throw new RangeError("toRevision must be a positive integer");
+    }
+    const whySaved = assertValidWhySaved(scanAndRedactSecrets(input.whySaved).redactedText);
+    const now = this.clock.now();
+    const createdEnvIds: string[] = [];
+
+    try {
+      return this.runImmediate(() => {
+        const artifact = this.resolveReadableArtifact(principal, input, principal.owned);
+        if (!artifact.canonicalKey.startsWith("doc:")) {
+          throw new RangeError("rollback is only supported for living documents");
+        }
+        this.assertNotPurging(artifact.scope, artifact.canonicalKey);
+        const { itemKind, logicalId } = this.primaryLogicalIdForArtifact(artifact);
+
+        const targetRow = this.db
+          .prepare(
+            `SELECT * FROM item
+             WHERE artifact_id = ? AND logical_id = ? AND revision = ?
+               AND branch_status IN ('canonical', 'superseded_branch') AND deleted_at IS NULL`,
+          )
+          .get(artifact.id, logicalId, input.toRevision) as Record<string, unknown> | undefined;
+        if (!targetRow) throw new MemoryNotFoundError();
+
+        const currentHead = this.db
+          .prepare(
+            `SELECT id, revision FROM item
+             WHERE logical_id = ? AND branch_status = 'canonical' AND deleted_at IS NULL`,
+          )
+          .get(logicalId) as { id: string; revision: number } | undefined;
+        const currentHeadRev = currentHead?.revision ?? 0;
+
+        if (input.expectedRevision !== undefined && currentHeadRev !== input.expectedRevision) {
+          throw new OpConflictError();
+        }
+        if (currentHeadRev === input.toRevision) {
+          throw new OpConflictError();
+        }
+
+        const nextRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
+          )
+          .get(logicalId) as { nextRev: number };
+        const nextRev = nextRow.nextRev;
+        const restoredText = (targetRow["text"] as string | null) ?? "";
+        const restoredTitle =
+          (targetRow["context_header"] as string | null) ??
+          artifact.title ??
+          docPathFromCanonicalKey(artifact.canonicalKey) ??
+          artifact.canonicalKey;
+        const restoredTrust = (targetRow["trust"] as Trust) ?? artifact.trust;
+        const opId = input.opId ?? `rollback_${artifact.id}_${nextRev}`;
+        const meta = {
+          rolledBackToRevision: input.toRevision,
+          rolledBackFromRevision: currentHead?.revision ?? null,
+          whySaved,
+          approvedBy: principal.id,
+        };
+        const committed = this.commitCanonicalRevision({
+          principal,
+          scope: artifact.scope,
+          artifactId: artifact.id,
+          canonicalKey: artifact.canonicalKey,
+          modality: artifact.modality,
+          itemKind,
+          logicalId,
+          currentHeadId: currentHead?.id ?? null,
+          nextRev,
+          title: restoredTitle,
+          text: restoredText,
+          rawRef: (targetRow["raw_ref"] as string) ?? artifact.canonicalKey,
+          whySaved,
+          parserVersion: "rollback",
+          licenseSpdx: (targetRow["license_spdx"] as string | null) ?? null,
+          cleanRoomTier: (targetRow["clean_room_tier"] as CleanRoomTier) ?? artifact.cleanRoomTier,
+          trust: restoredTrust,
+          itemMeta: meta,
+          opId,
+          now,
+          createdEnvIds,
+        });
+
+        return {
+          artifact: this.readArtifactById(artifact.id) as Artifact,
+          newRevision: nextRev,
+          restoredFromRevision: input.toRevision,
+          itemId: committed.itemId,
+        };
+      });
+    } catch (err) {
+      for (const eid of createdEnvIds) {
+        try {
+          shredEnvelope(this.studioDb.vaultDir, eid);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw err;
+    }
   }
 }

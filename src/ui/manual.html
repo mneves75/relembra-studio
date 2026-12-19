@@ -2,8 +2,10 @@
 <html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
     <title>Manual do usuário · Relembra Studio</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
@@ -285,10 +287,16 @@
             <h3 id="artefatos">Artefatos capturados</h3>
             <p>Cada linha mostra título, chave canônica, tipo, licença e frescor. As ações dependem do seu acesso:</p>
             <ul>
-              <li><strong>Abrir</strong>: mostra todos os trechos do artefato com a citação de cada um. Se houver anexo, oferece um download de uso único.</li>
+              <li><strong>Abrir</strong>: mostra todos os trechos do artefato com a citação de cada um e carrega sob demanda o histórico de revisões, comparação linha a linha (diff) e edição ou proposta de rascunho em documentos vivos. Se houver anexo, oferece download de uso único.</li>
               <li><strong>Revalidar</strong> (quem tem escrita): confere na origem se o conteúdo mudou (ETag, data de modificação ou o último commit do repositório) e atualiza o frescor. Dossiês que dependem dele são marcados como desatualizados.</li>
               <li><strong>Apagar</strong> (só o dono): inicia o <a href="#apagar">apagamento verificável</a>.</li>
             </ul>
+            <p>
+              <strong>Documentos vivos e rascunhos:</strong> preencha <strong>Caminho do documento</strong> (ex.:
+              <code>editorial/guia.md</code>) para manter revisões imutáveis no mesmo endereço. Marque
+              <strong>Propor como rascunho</strong> para enviar à tabela <strong>Rascunhos</strong> sem aparecer na busca até
+              o dono aprovar; somente o dono publica ou executa <strong>Restaurar</strong> (rollback para frente).
+            </p>
             <p>
               <strong>Frescor</strong> diz se o conteúdo ainda bate com a origem: Atualizado, Desatualizado (passou do prazo, 30
               dias por padrão), Substituído, Inacessível ou Só arquivo.
@@ -439,11 +447,11 @@
           <section id="mcp" class="doc-section">
             <h2>Conectar agentes (MCP)</h2>
             <p>
-              Claude, ChatGPT, Codex e outros clientes MCP usam o mesmo acervo pelas ferramentas <code>kb_ingest</code>,
+              Claude, ChatGPT, Codex e outros clientes MCP usam o mesmo acervo pelas 16 ferramentas <code>kb_ingest</code>,
               <code>kb_status</code>, <code>kb_search</code>, <code>kb_brief</code>, <code>kb_zoom</code>,
-              <code>kb_compare</code>, <code>kb_dossier</code>, <code>kb_refresh</code> e <code>kb_promote_candidate</code>, e
-              pelas ferramentas de memória <code>wake</code>, <code>find</code>, <code>brief</code>, <code>note</code> e
-              <code>retract</code>.
+              <code>kb_compare</code>, <code>kb_dossier</code>, <code>kb_refresh</code>, <code>kb_promote_candidate</code> e
+              <code>kb_doc</code>, e pelas ferramentas de memória <code>wake</code>, <code>find</code>, <code>brief</code>,
+              <code>note</code>, <code>retract</code> e <code>supersede</code>.
             </p>
             <h3 id="mcp-local">Na máquina do dono</h3>
             <p>Gere a configuração pronta para colar no cliente:</p>
@@ -608,7 +616,11 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
                   <tr><td data-label="Comando"><code>init</code></td><td data-label="Para quê">Cria o banco SQLite e o cofre.</td></tr>
                   <tr><td data-label="Comando"><code>serve [--port 4318] [--open] [--token t] [--public-origin url [--public-ui]]</code></td><td data-label="Para quê">Sobe o servidor HTTP, MCP e a interface.</td></tr>
                   <tr><td data-label="Comando"><code>mcp [--scope s]</code></td><td data-label="Para quê">Transporte MCP por stdio.</td></tr>
-                  <tr><td data-label="Comando"><code>add --url u | --text t | --file f --why "…"</code></td><td data-label="Para quê">Captura pela linha de comando.</td></tr>
+                  <tr><td data-label="Comando"><code>add --url u | --text t | --file f [--path p] [--expected-rev n] [--draft] --why "…"</code></td><td data-label="Para quê">Captura ou revisa documento vivo pela linha de comando.</td></tr>
+                  <tr><td data-label="Comando"><code>doc list|put|history|diff|propose|drafts|publish|discard|rollback</code></td><td data-label="Para quê">Gerencia documentos vivos, rascunhos e rollback para frente.</td></tr>
+                  <tr><td data-label="Comando"><code>export --out &lt;dir&gt; [--scope s]</code></td><td data-label="Para quê">Exporta documentos, dossiês e memórias em Markdown puro (somente CLI).</td></tr>
+                  <tr><td data-label="Comando"><code>import-dir &lt;dir&gt; --scope s --why "…"</code></td><td data-label="Para quê">Importa pasta <code>.md</code>/<code>.txt</code> de forma idempotente (somente CLI).</td></tr>
+                  <tr><td data-label="Comando"><code>supersede &lt;memoryId&gt; "&lt;texto&gt;"</code></td><td data-label="Para quê">Substitui uma memória curta da Camada 3 no relembra.</td></tr>
                   <tr><td data-label="Comando"><code>search &lt;consulta&gt; [--scope s | --git-scope] [--limit 10]</code></td><td data-label="Para quê">Busca com citações no escopo indicado ou em todos os escopos do dono.</td></tr>
                   <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--scope s | --git-scope] [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
                   <tr><td data-label="Comando"><code>refresh &lt;artifactId&gt;</code></td><td data-label="Para quê">Revalida um artefato na origem.</td></tr>

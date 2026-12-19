@@ -164,6 +164,10 @@ function applyTheme(choice) {
     // Theme still applies for this page view.
   }
   colorSchemeMeta?.setAttribute("content", valid === "system" ? "light dark" : valid);
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    m.content =
+      valid === "dark" || (valid === "system" && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
+  }
   for (const btn of themeButtons) {
     btn.setAttribute("aria-pressed", btn.dataset.themeChoice === valid ? "true" : "false");
   }
@@ -477,65 +481,33 @@ async function openZoom(query) {
     const qs = query.spanId
       ? `spanId=${encodeURIComponent(query.spanId)}&requestTicket=1`
       : `artifactId=${encodeURIComponent(query.artifactId)}&requestTicket=1`;
-    const zoom = await apiFetch(`/api/zoom?${qs}`);
+    const [zoom, mod] = await Promise.all([
+      apiFetch(`/api/zoom?${qs}`),
+      import("/doc-inspector.js"),
+    ]);
     if (!isSessionCurrent(epoch)) return;
-    const nodes = [];
-
-    const head = el("div", "evidence-meta");
-    head.append(
-      chip(zoom.artifact.scope),
-      labelled(FRESHNESS, zoom.artifact.freshnessStatus),
-      chip(`Licença: ${zoom.artifact.cleanRoomTier}`),
-    );
-    nodes.push(head, el("p", "cite", zoom.artifact.canonicalKey));
-
-    for (const sp of zoom.spans) {
-      const card = el("div", "evidence-card");
-      card.append(el("p", "cite", sp.citation), el("p", "evidence-text", sp.text));
-      nodes.push(card);
-    }
-
-    if (zoom.tickets && zoom.tickets.length > 0) {
-      const ticket = zoom.tickets[0];
-      const dlRow = el("div", "actions-row");
-      dlRow.append(
-        makeButton("Baixar anexo (uso único)", "btn-secondary", async () => {
-          const dlEpoch = sessionEpoch;
-          try {
-            const resp = await fetch(`/tickets/${encodeURIComponent(ticket.ticketId)}`, {
-              headers: { Authorization: `Bearer ${getToken()}` },
-              signal: sessionAbortController.signal,
-            });
-            if (!isSessionCurrent(dlEpoch)) return;
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const blob = await resp.blob();
-            if (!isSessionCurrent(dlEpoch)) return;
-            const cd = resp.headers.get("Content-Disposition") || "";
-            const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
-            const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
-            const objectUrl = URL.createObjectURL(blob);
-            const link = document.createElement("a");
-            link.href = objectUrl;
-            link.download = filename;
-            link.rel = "noopener";
-            document.body.append(link);
-            link.click();
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
-            announceStatus(
-              `Anexo baixado (${blob.size} bytes). O link de uso único foi invalidado.`,
-            );
-          } catch (err) {
-            if (!isSessionCurrent(dlEpoch)) return;
-            announceStatus(`Não foi possível baixar o anexo: ${err.message}`, "error");
-          }
-        }),
-      );
-      nodes.push(dlRow);
-    }
-
-    zoomBody?.replaceChildren(...nodes);
-    zoomDialog?.showModal();
+    mod.renderZoomContent(zoomBody, zoomDialog, zoom, {
+      el,
+      makeButton,
+      chip,
+      labelled,
+      shortDate,
+      freshnessMap: FRESHNESS,
+      focusDraftId: query.draftItemId,
+      apiFetch,
+      getToken,
+      getSignal: () => sessionAbortController.signal,
+      isSessionCurrent,
+      sessionEpoch: epoch,
+      runAction,
+      announceStatus,
+      refreshVisible,
+      closeDialog: () => zoomDialog?.close(),
+      isOwner,
+      canOwn,
+      canWrite,
+      principalId: currentPrincipal?.id,
+    });
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Não foi possível abrir a evidência: ${err.message}`, "error");
@@ -545,70 +517,39 @@ async function openZoom(query) {
 async function openPurgePlan(artifactId) {
   const epoch = sessionEpoch;
   try {
-    const out = await apiFetch("/api/purge/plan", {
-      method: "POST",
-      body: JSON.stringify({ artifactId }),
-    });
+    const [out, mod] = await Promise.all([
+      apiFetch("/api/purge/plan", {
+        method: "POST",
+        body: JSON.stringify({ artifactId }),
+      }),
+      import("/doc-inspector.js"),
+    ]);
     if (!isSessionCurrent(epoch)) return;
-    const plan = out.plan;
-    pendingPurgeArtifactId = artifactId;
-    if (purgeSummary) {
-      purgeSummary.textContent = `Vai apagar ${plan.canonicalKey}: ${plan.itemsCount} itens, ${plan.spansCount} trechos e ${plan.envelopesCount} envelopes cifrados. Não há como desfazer. Para confirmar, digite: ${plan.confirmToken}`;
-    }
-    if (purgeTokenInput) {
-      purgeTokenInput.value = "";
-      purgeTokenInput.removeAttribute("aria-invalid");
-    }
-    if (errPurgeToken) {
-      errPurgeToken.textContent = "";
-      errPurgeToken.hidden = true;
-    }
-    purgeDialog?.showModal();
+    mod.openPurgeDialog(out, artifactId, {
+      purgeDialog,
+      purgeSummary,
+      purgeTokenInput,
+      errPurgeToken,
+      getPendingPurgeArtifactId: () => pendingPurgeArtifactId,
+      setPendingPurgeArtifactId: (id) => {
+        pendingPurgeArtifactId = id;
+      },
+      getSessionEpoch: () => sessionEpoch,
+      isSessionCurrent,
+      apiFetch,
+      announceStatus,
+      refreshVisible,
+    });
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Não foi possível planejar o apagamento: ${err.message}`, "error");
   }
 }
 
-document.getElementById("purge-form")?.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const tokenVal = purgeTokenInput?.value.trim() || "";
-  if (!tokenVal) {
-    if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
-    if (errPurgeToken) {
-      errPurgeToken.textContent = "Digite o código de confirmação mostrado acima.";
-      errPurgeToken.hidden = false;
-    }
-    purgeTokenInput?.focus();
-    return;
-  }
-  const epoch = sessionEpoch;
-  try {
-    const out = await apiFetch("/api/purge/execute", {
-      method: "POST",
-      body: JSON.stringify({ artifactId: pendingPurgeArtifactId, confirmToken: tokenVal }),
-    });
-    if (!isSessionCurrent(epoch)) return;
-    purgeDialog?.close();
-    announceStatus(
-      `Apagamento concluído (estado ${out.receipt.stateReached}; checkpoint do WAL ${JSON.stringify(out.receipt.walCheckpoint)}).`,
-    );
-    await refreshVisible();
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    if (purgeTokenInput) purgeTokenInput.setAttribute("aria-invalid", "true");
-    if (errPurgeToken) {
-      errPurgeToken.textContent = `Código inválido ou erro: ${err.message}`;
-      errPurgeToken.hidden = false;
-    }
-    purgeTokenInput?.focus();
-  }
-});
-
 // ---------------------------------------------------------------- Captura
 async function loadInbox(read) {
   const epoch = sessionEpoch;
-  const { jobs, artifacts } = await read("/api/inbox");
+  const { jobs, artifacts, drafts = [] } = await read("/api/inbox");
   if (!isSessionCurrent(epoch)) return;
 
   const jRows = jobs.map((j) => {
@@ -678,6 +619,16 @@ async function loadInbox(read) {
         ? aRows
         : [emptyRow(6, "O acervo está vazio. Capture a primeira referência no formulário acima.")]),
     );
+
+  setChipCount("drafts-count", drafts.length ? String(drafts.length) : "");
+  const dBody = document.getElementById("drafts-tbody");
+  if (drafts.length) {
+    const mod = await import("/doc-inspector.js");
+    if (!isSessionCurrent(epoch)) return;
+    mod.renderDraftRows(dBody, drafts, { el, td, chip, makeButton, openZoom });
+  } else {
+    dBody?.replaceChildren(emptyRow(5, "Nenhum rascunho aguardando revisão."));
+  }
 }
 
 // ---------------------------------------------------------------- Pesquisa
@@ -1066,7 +1017,7 @@ function setText(id, text) {
   if (node) node.textContent = text;
 }
 
-function renderFocus({ proposed, active, failed, job, fact, total }) {
+function renderFocus({ proposed, openDrafts = 0, draft, active, failed, job, fact, total }) {
   const body = document.getElementById("focus-body");
   if (!body) return;
   const nodes = [];
@@ -1089,6 +1040,22 @@ function renderFocus({ proposed, active, failed, job, fact, total }) {
       el("p", "focus-sub", f.scope),
     );
     actions.append(makeButton("Revisar fatos", "btn-primary", async () => goTo("tab-promotion")));
+  } else if (isOwner() && openDrafts > 0 && draft) {
+    nodes.push(
+      el("div", "focus-figure", openDrafts),
+      el(
+        "span",
+        "focus-tag",
+        openDrafts === 1 ? "rascunho aguarda revisão" : "rascunhos aguardam revisão",
+      ),
+      el("p", "focus-title", draft.path || draft.title),
+      el("p", "focus-sub", draft.scope),
+    );
+    actions.append(
+      makeButton("Revisar diff", "btn-primary", () =>
+        openZoom({ artifactId: draft.artifactId, draftItemId: draft.itemId }),
+      ),
+    );
   } else if (failed > 0) {
     const j = job;
     nodes.push(
@@ -1288,11 +1255,16 @@ function applySession(me) {
     const name = me.displayName || (role === "owner" ? "Dono" : me.id);
     setText("session-name", name);
     setText("session-role", ROLE_LABEL[role] || "");
+    const grapheme = (s) =>
+      Intl.Segmenter
+        ? ([...new Intl.Segmenter("pt-BR", { granularity: "grapheme" }).segment(s)][0]?.segment ??
+          "")
+        : (Array.from(s)[0] ?? "");
     const initials = name
       .split(/[\s@._:-]+/)
       .filter(Boolean)
       .slice(0, 2)
-      .map((w) => w[0]?.toUpperCase() ?? "")
+      .map((w) => grapheme(w).toUpperCase())
       .join("");
     setText("session-avatar", initials || "?");
     setText(
@@ -1435,6 +1407,7 @@ function clearProtectedViews() {
   for (const id of [
     "jobs-tbody",
     "artifacts-tbody",
+    "drafts-tbody",
     "search-results-list",
     "relembra-results-list",
     "dossiers-list",
@@ -1457,6 +1430,7 @@ function clearProtectedViews() {
   for (const sub of document.querySelectorAll(".stat-sub")) sub.textContent = "";
   setCount("nav-count-jobs", 0);
   setCount("nav-count-facts", 0);
+  setChipCount("drafts-count", "");
   setChipCount("search-count", "");
   setChipCount("memory-count", "");
   renderEvalMetrics(null);
@@ -1569,12 +1543,22 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const scope = document.getElementById("ingest-scope").value;
   const modality = document.getElementById("ingest-modality").value || undefined;
   const url = document.getElementById("ingest-url").value.trim();
+  const docPath = document.getElementById("ingest-doc-path").value.trim();
+  const asDraft = Boolean(document.getElementById("ingest-as-draft").checked);
   const title = document.getElementById("ingest-title").value.trim();
   const text = document.getElementById("ingest-text").value;
   const whySaved = document.getElementById("ingest-why").value;
 
   const urlErr = validateUrlBeforeSubmit(url);
   setFieldError("ingest-url", "err-ingest-url", urlErr);
+
+  const pathErr =
+    asDraft && !docPath
+      ? "Informe o caminho para propor rascunho."
+      : docPath && url
+        ? "Não combine caminho com URL."
+        : null;
+  setFieldError("ingest-doc-path", "err-ingest-doc-path", pathErr);
 
   const textErr = !url && !text.trim() ? "Informe uma URL ou escreva a nota." : null;
   setFieldError("ingest-text", "err-ingest-text", textErr);
@@ -1583,9 +1567,10 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
   const whyErr = meaningfulWhy.length < 12 ? "Digite 12 caracteres sem contar espaços." : null;
   setFieldError("ingest-why", "err-ingest-why", whyErr);
 
-  if (urlErr || textErr || whyErr) {
-    announceStatus(urlErr || textErr || whyErr, "error");
+  if (urlErr || pathErr || textErr || whyErr) {
+    announceStatus(urlErr || pathErr || textErr || whyErr, "error");
     if (urlErr) document.getElementById("ingest-url")?.focus();
+    else if (pathErr) document.getElementById("ingest-doc-path")?.focus();
     else if (textErr) document.getElementById("ingest-text")?.focus();
     else document.getElementById("ingest-why")?.focus();
     return;
@@ -1602,6 +1587,8 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
       body: JSON.stringify({
         scope,
         modality,
+        docPath: docPath || undefined,
+        asDraft: asDraft || undefined,
         url: url || undefined,
         title: title || undefined,
         text: text.trim() ? text : undefined,
@@ -1610,9 +1597,11 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     });
     if (!isSessionCurrent(epoch)) return;
     announceStatus(
-      out.artifact
-        ? `Salvo no acervo: ${out.artifact.canonicalKey}`
-        : `Captura na fila (tarefa ${out.job.taskId.slice(0, 12)}). Acompanhe em Fila de tarefas.`,
+      out.draft
+        ? `Rascunho proposto: ${out.draft.path || out.artifact.canonicalKey}`
+        : out.artifact
+          ? `Salvo no acervo: ${out.artifact.canonicalKey}`
+          : `Captura na fila (tarefa ${out.job.taskId.slice(0, 12)}). Acompanhe em Fila de tarefas.`,
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;

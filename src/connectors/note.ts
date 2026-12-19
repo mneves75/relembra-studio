@@ -57,7 +57,10 @@ export function buildLocalNotePayload(input: {
       declaredCleanRoomTier: "owner_authored",
       items: [
         {
-          itemKind: input.modality === "agent_note" ? "agent_note" : "project_doc",
+          itemKind:
+            canonicalKey.startsWith("doc:") || input.modality === "local_doc"
+              ? "project_doc"
+              : "agent_note",
           text: cleanText,
           contextHeader: input.title,
           spans: finalSpans,

@@ -5,6 +5,7 @@ import { OpConflictError, ScopeDeniedError } from "relembra";
 import { sha256Hex } from "../db/chunker.js";
 import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
+import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
   canPrincipalViewJob,
@@ -80,6 +81,7 @@ function inferModality(req: IngestRequest): Modality {
     }
   }
   if (req.modality) return req.modality;
+  if (req.docPath !== undefined) return "local_doc";
   if (req.text && !req.url && !req.filePath) return "agent_note";
   if (req.filePath) {
     return req.filePath.toLowerCase().endsWith(".pdf") ? "pdf_paper" : "local_doc";
@@ -258,6 +260,16 @@ export class IngestJobRunner {
     if (!principal.writable.includes(req.scope)) {
       throw new ScopeDeniedError("write");
     }
+    const normalizedDocPath = req.docPath !== undefined ? normalizeDocPath(req.docPath) : undefined;
+    if (normalizedDocPath !== undefined && req.url !== undefined && req.url.trim() !== "") {
+      throw new RangeError("docPath cannot be combined with url");
+    }
+    if (
+      req.expectedRevision !== undefined &&
+      (!Number.isInteger(req.expectedRevision) || req.expectedRevision < 0)
+    ) {
+      throw new RangeError("expectedRevision must be a non-negative integer");
+    }
     if (typeof req.filePath === "string" && req.filePath.trim() !== "") {
       assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
     }
@@ -280,23 +292,26 @@ export class IngestJobRunner {
     }
 
     // Keep request identity independent of property order and implicit modality.
-    const requestHash = sha256Hex(
-      JSON.stringify([
-        req.scope,
-        modality,
-        req.url,
-        req.filePath,
-        req.rawBytesBase64,
-        req.title,
-        req.text,
-        req.authorOrChannel,
-        req.whySaved,
-        req.taskContext,
-        req.tags,
-        req.expectedEtag,
-        req.expectedLastModified,
-      ]),
-    );
+    // Preserve the exact v0.7.1 13-element hash when living-doc fields are absent.
+    const requestHashFields: (string | number | readonly string[] | undefined)[] = [
+      req.scope,
+      modality,
+      req.url,
+      req.filePath,
+      req.rawBytesBase64,
+      req.title,
+      req.text,
+      req.authorOrChannel,
+      req.whySaved,
+      req.taskContext,
+      req.tags,
+      req.expectedEtag,
+      req.expectedLastModified,
+    ];
+    if (normalizedDocPath !== undefined || req.expectedRevision !== undefined) {
+      requestHashFields.push(normalizedDocPath, req.expectedRevision);
+    }
+    const requestHash = sha256Hex(JSON.stringify(requestHashFields));
     const existingOpJob = cachedStmt(
       this.hub.db,
       "SELECT * FROM ingest_job WHERE principal_id = ? AND op_id = ?",
@@ -406,6 +421,8 @@ export class IngestJobRunner {
             ? Buffer.from(req.rawBytesBase64, "base64")
             : undefined;
 
+        const normalizedDocPath =
+          req.docPath !== undefined ? normalizeDocPath(req.docPath) : undefined;
         let extracted: ConnectorExtractResult;
         if (
           modality === "agent_note" ||
@@ -428,9 +445,10 @@ export class IngestJobRunner {
           }
           extracted = buildLocalNotePayload({
             modality: modality === "local_doc" ? "local_doc" : "agent_note",
-            title: req.title ?? `Note ${req.opId}`,
+            title: req.title ?? normalizedDocPath ?? `Note ${req.opId}`,
             text: docText,
             authorOrChannel: req.authorOrChannel,
+            canonicalKey: normalizedDocPath ? docCanonicalKey(normalizedDocPath) : undefined,
             licenseSpdx: runtime.expectedLicenseSpdx,
           });
         } else if (modality === "pdf_paper") {
@@ -552,6 +570,7 @@ export class IngestJobRunner {
           rawSubmittedRef: rawRef,
           taskContext: req.taskContext,
           tags: req.tags,
+          expectedRevision: req.expectedRevision,
           extractorUsed: extracted.extractorUsed,
           ssrfPolicyOk: extracted.ssrfPolicyOk,
         });

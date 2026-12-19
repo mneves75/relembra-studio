@@ -7,18 +7,26 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--confirm",
   "--csv",
   "--db",
+  "--dir",
+  "--draft-id",
   "--email",
+  "--expected-rev",
   "--file",
+  "--from-rev",
   "--idle-days",
   "--kind",
   "--label",
   "--limit",
   "--member",
+  "--memory-id",
   "--modality",
   "--name",
   "--offset",
   "--op-id",
+  "--out",
+  "--path",
   "--port",
+  "--prefix",
   "--public-origin",
   "--scope",
   "--slug",
@@ -27,6 +35,7 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--teams",
   "--text",
   "--title",
+  "--to-rev",
   "--token",
   "--ttl-days",
   "--url",
@@ -53,6 +62,8 @@ export function parseArgs(args: readonly string[]) {
       if (!values.has(key)) values.set(key, value);
     } else if (eq < 0) {
       flags.add(key);
+    } else {
+      throw new Error(`${key} não aceita valor`);
     }
   }
   return {

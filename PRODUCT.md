@@ -28,14 +28,15 @@ Segundo cérebro local-first e clean-room: um hub de pesquisa que guarda o que i
 
 - Sessões de pesquisa no Mac do dono, com agentes conectados por MCP (stdio ou HTTP) e a interface web aberta por `relembra-studio serve --open` (código de uso único em `/auth/launch`) ou colando um token.
 - No Modo Empresa: planilha CSV de pessoas e times, concessões por escopo exato, tokens com expiração absoluta e por inatividade, desligamento que vale na chamada seguinte, trilha de eventos do diretório.
-- Vocabulário do produto: escopo, artefato, trecho (span), evidência, frescor, clean-room, dossiê, matriz comparativa, fato candidato, Camada 3 (relembra), wake, purga, cemitério de links, tarefa (job), token Bearer.
+- Vocabulário do produto: escopo, artefato, documento vivo (`doc:*`), rascunho (`draft`), revisão, trecho (span), evidência, frescor, clean-room, dossiê, matriz comparativa, fato candidato, Camada 3 (relembra), `supersede`, wake, purga, cemitério de links, tarefa (job), token Bearer.
 
 ## Capabilities and Constraints
 
-- Áreas: captura (URL, nota, vídeo, repositório, documento), fila de tarefas, artefatos, pesquisa (lexical BM25, híbrida RRF, semântica) com memórias da Camada 3, dossiês e matrizes, promoção de fatos, governança (políticas e auditoria), avaliação e cemitério de links.
+- Áreas: captura (URL, nota, vídeo, repositório, documento e documentos vivos por caminho com rascunhos revisáveis), fila de tarefas, artefatos (com inspetor sob demanda de diff, histórico e restauração), pesquisa (lexical BM25, híbrida RRF, semântica) com memórias da Camada 3, dossiês e matrizes, promoção de fatos, governança (políticas e auditoria), avaliação e cemitério de links.
+- Portabilidade local (somente CLI): `export` e `import-dir` em Markdown puro com `manifest.json` e proteção contra symlinks e colisões.
 - Zero dependências npm de runtime; a interface é HTML, CSS e JS estáticos servidos pelo próprio Studio sob CSP estrita (sem script ou estilo inline, só `'self'`). Todo arquivo estático novo precisa entrar na lista branca do servidor.
 - O console do dono, `/auth/launch` e tokens de dono ou agente ficam só no loopback. A interface na origem pública é opt-in, desligada por padrão, e só aceita tokens de membro.
-- Ações exclusivas do dono: políticas, purga, aprovar ou rejeitar fatos, retratar memória, rodar a avaliação, fixar nota.
+- Ações exclusivas do dono: publicar rascunhos, restaurar revisões anteriores de documentos vivos (`rollback`), políticas, purga, aprovar ou rejeitar fatos, retratar ou substituir (`supersede`) memória, rodar a avaliação, fixar nota.
 - Texto da interface em pt-BR.
 
 ## Brand Commitments

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BLOCK_TAGS =
-  "(?:!DOCTYPE|html|head|body|title|meta|link|header|nav|main|section|article|aside|footer|div|ul|ol|li|dl|dt|dd|table|thead|tbody|tr|th|td|form|fieldset|legend|dialog|details|summary|h[1-6]|p|figure|figcaption|template|svg|path|rect|circle|line|g)";
+  "(?:!DOCTYPE|html|head|body|title|meta|link|header|nav|main|section|article|aside|footer|div|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|colgroup|col|tr|th|td|form|fieldset|legend|dialog|details|summary|h[1-6]|p|figure|figcaption|template|svg|symbol|use|path|rect|circle|line|g|select|optgroup|option|script)";
 
 function minifyHtml(raw) {
   const preserved = [];
@@ -20,6 +20,7 @@ function minifyHtml(raw) {
   out = out
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/[ \t\r\n]+/g, " ")
+    .replace(/ \/>/g, "/>")
     .replace(new RegExp(`> (?=<\\/?${BLOCK_TAGS}\\b)`, "gi"), ">")
     .replace(new RegExp(`(<\\/?${BLOCK_TAGS}\\b[^>]*>) `, "gi"), "$1")
     .trim();
