@@ -6,11 +6,12 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [0.8.1] - 2026-12-19
 
-### Security Audit Trail, Private Export Permissions & Hardening
+### Security Audit Trail, Private Export Permissions, Strict MCP Validation & Hardening
 
-- Record `audit_read` `action = 'export'` entries for every exported scope (or `global` with `resultCount: 0` when none) in `exportWorkspaceMarkdown`, logging only numeric counts without paths, titles, or content (`SEC-18`).
-- Record `audit_read` `action = 'shred'` and `security_audit_event` `draft_orphan_discarded` when `discardDocumentDraft` hard-deletes a never-published rev-0 draft artifact and shreds its vault envelopes post-commit, and `draft_discarded` for non-orphan draft discards — strictly without draft text, title, path, or canary values (`SEC-18`).
-- Create export directories with mode `0700` and write/tighten exported Markdown files and `manifest.json` with mode `0600` (`NV-01`), rejecting non-directory/symlink intermediate segments.
+- Enforce strict JSON-Schema validation across all 16 MCP tools in `StudioMcpDispatcher` (`validateToolArguments`, `additionalProperties: false`, rejecting non-object `arguments`, unknown keys such as `asDraft` on `kb_ingest`/`kb_doc`, and invalid types such as `docPath: 123`, `async: "true"`, `force: "true"`, or non-string `tags`) before any tool executes (`SEC-11`).
+- Pre-flight export targets (`assertExportTargetsWritable`) before writing any file or recording audit rows, tighten pre-existing export directories and subdirectories to mode `0700` (excluding `/` and `tmpdir()`), and write `audit_read` `action = 'export'` rows (`status=in_progress ...`) **before** the first file write — finalizing to counts-only on success or `status=partial_error written=<n>/<total> ...` on mid-write failure (`SEC-18`, `NV-02`).
+- Record `audit_read` `action = 'shred'` and `security_audit_event` `draft_orphan_discarded` atomically inside `discardDocumentDraft`'s transaction (and `draft_discarded` for non-orphan discards) strictly without draft text, title, path, or canary values, then run best-effort `walCheckpointTruncate()` after post-commit vault envelope shredding (`SEC-18`, `NV-03`).
+- Write/tighten exported Markdown files and `manifest.json` with mode `0600` (`NV-01`), rejecting non-directory/symlink intermediate segments and non-file leaf targets.
 - Redact secrets in `input.tags` via `scanAndRedactSecrets` before persisting `capture_event.tags_json` in both `ingestExtractedArtifact` and `proposeDocumentDraft`.
 - Catch `URIError` in HTTP path segment decoding (`segmentBetween` and `/tickets/`) and return HTTP `400` (`RangeError`) instead of `500` on malformed percent-encoding.
 

@@ -1210,7 +1210,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
     }));
 
   test("v0.8.1 regressions: export audit trail & 0700/0600 perms, orphan/regular draft discard audits, tag secret redaction, and HTTP 400 on malformed percent-encoding", () =>
-    withStudio(async ({ dir, hub, runner }) => {
+    withStudio(async ({ dir, dbPath, vaultDir, hub, runner }) => {
       const owner = makeOwner(["exp-full", "exp-empty"]);
       const agent = makeAgent(["exp-full"], "ag-v081");
       const why = "motivo v0.8.1 suficientemente longo";
@@ -1295,7 +1295,13 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         .prepare("SELECT vault_path, shredded_at FROM vault_envelope WHERE id = ?")
         .get(orphanEnvId) as { vault_path: string; shredded_at: number | null };
       expect(envRow.shredded_at).not.toBeNull();
-      expect(existsSync(envRow.vault_path)).toBe(false);
+      expect(existsSync(join(vaultDir, envRow.vault_path))).toBe(false);
+      // NV-03: verify immediate post-discard canary absence in DB and WAL without manual checkpoint
+      expect(readFileSync(dbPath).includes(Buffer.from(canary))).toBe(false);
+      const walPath = `${dbPath}-wal`;
+      if (existsSync(walPath)) {
+        expect(readFileSync(walPath).includes(Buffer.from(canary))).toBe(false);
+      }
       const shredAudit = hub
         .listAuditReads(owner, 50)
         .find(
@@ -1316,6 +1322,30 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
       expect(orphanSec).toBeDefined();
       expect(orphanSec?.outcome).toBe("shredded");
       expect(orphanSec?.detail).not.toContain(canary);
+
+      // Verify pre-discard vault envelope actually existed before discarding an orphan draft
+      const canary2 = "CANARY_DISCARD_VAULT_EXIST_V081";
+      const orphan2 = hub.proposeDocumentDraft(agent, {
+        scope: "exp-full",
+        docPath: "orphan-audit-2.md",
+        title: `Title ${canary2}`,
+        text: `Secret body ${canary2}`,
+        whySaved: why,
+        opId: "v081-orphan-2",
+      });
+      const env2Id = (
+        hub.db.prepare("SELECT envelope_id FROM item WHERE id = ?").get(orphan2.draft.itemId) as {
+          envelope_id: string;
+        }
+      ).envelope_id;
+      const env2Path = (
+        hub.db.prepare("SELECT vault_path FROM vault_envelope WHERE id = ?").get(env2Id) as {
+          vault_path: string;
+        }
+      ).vault_path;
+      expect(existsSync(join(vaultDir, env2Path))).toBe(true);
+      hub.discardDocumentDraft(owner, orphan2.draft.itemId);
+      expect(existsSync(join(vaultDir, env2Path))).toBe(false);
 
       const nonOrphan = hub.proposeDocumentDraft(agent, {
         scope: "exp-full",
@@ -1416,5 +1446,196 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
       } finally {
         await srv.close();
       }
+    }));
+
+  test("v0.8.1 Round-2 regressions: SEC-18 pre-flight & partial export audit, NV-02 existing dir tightening, and SEC-11 strict MCP validation", () =>
+    withStudio(async ({ dir, hub, runner }) => {
+      const owner = makeOwner(["p-sec"]);
+      const agent = makeAgent(["p-sec"], "ag-sec11");
+      const why = "motivo round-2 suficientemente longo";
+
+      await runner.submitAndWait(owner, {
+        scope: "p-sec",
+        opId: "r2s-doc-1",
+        docPath: "a.md",
+        text: "primeiro documento",
+        whySaved: why,
+      });
+      await runner.submitAndWait(owner, {
+        scope: "p-sec",
+        opId: "r2s-doc-2",
+        docPath: "b.md",
+        text: "segundo documento",
+        whySaved: why,
+      });
+
+      // SEC-18 pre-flight: existing manifest.json directory throws BEFORE writing any .md files
+      const badManifestDir = join(dir, "exp-bad-manifest");
+      mkdirSync(join(badManifestDir, "manifest.json"), { recursive: true });
+      expect(() =>
+        exportWorkspaceMarkdown(hub, owner, { outDir: badManifestDir, scopes: ["p-sec"] }),
+      ).toThrow(RangeError);
+      expect(existsSync(join(badManifestDir, "docs"))).toBe(false);
+
+      // NV-02: pre-existing 0755 outDir and 0755 docs subdir are tightened to 0700
+      const looseDir = join(dir, "exp-loose");
+      mkdirSync(join(looseDir, "docs"), { recursive: true });
+      chmodSync(looseDir, 0o755);
+      chmodSync(join(looseDir, "docs"), 0o755);
+      expect(statSync(looseDir).mode & 0o777).toBe(0o755);
+      expect(statSync(join(looseDir, "docs")).mode & 0o777).toBe(0o755);
+      exportWorkspaceMarkdown(hub, owner, { outDir: looseDir, scopes: ["p-sec"] });
+      expect(statSync(looseDir).mode & 0o777).toBe(0o700);
+      expect(statSync(join(looseDir, "docs")).mode & 0o777).toBe(0o700);
+
+      // SEC-18 mid-write failure: lock the second document in export order so write #1 succeeds and write #2 fails mid-loop
+      const orderedDocs = hub.listLivingDocumentsPage(owner, {
+        scopes: ["p-sec"],
+        limit: 10,
+      }).documents;
+      expect(orderedDocs.length).toBe(2);
+      const partialDir = join(dir, "exp-partial");
+      const firstFile = join(partialDir, "docs", "p-sec", orderedDocs[0]?.path as string);
+      const roFile = join(partialDir, "docs", "p-sec", orderedDocs[1]?.path as string);
+      mkdirSync(join(partialDir, "docs", "p-sec"), { recursive: true });
+      writeFileSync(roFile, "locked");
+      chmodSync(roFile, 0o444);
+      try {
+        const beforeAudits = hub.listAuditReads(owner, 50).filter((a) => a.action === "export");
+        let threw = false;
+        try {
+          exportWorkspaceMarkdown(hub, owner, { outDir: partialDir, scopes: ["p-sec"] });
+        } catch {
+          threw = true;
+        }
+        if (process.getuid && process.getuid() !== 0) {
+          expect(threw).toBe(true);
+          expect(existsSync(firstFile)).toBe(true);
+          const afterAudits = hub.listAuditReads(owner, 50).filter((a) => a.action === "export");
+          expect(afterAudits.length).toBe(beforeAudits.length + 1);
+          expect(afterAudits[0]?.detail).toContain("status=partial_error written=1/");
+        }
+      } finally {
+        chmodSync(roFile, 0o600);
+      }
+
+      // SEC-11: strict MCP JSON-Schema validation rejects unknown keys & invalid types before writing anything
+      const dispatcher = new StudioMcpDispatcher({ hub, runner });
+      const badCalls: { name: string; arguments: Record<string, unknown> }[] = [
+        {
+          name: "kb_ingest",
+          arguments: { scope: "p-sec", opId: "bad-1", whySaved: why, text: "x", docPath: 123 },
+        },
+        {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-sec",
+            opId: "bad-2",
+            whySaved: why,
+            text: "x",
+            docPath: "d.md",
+            asDraft: true,
+          },
+        },
+        {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-sec",
+            opId: "bad-3",
+            whySaved: why,
+            text: "x",
+            docPath: "d.md",
+            asDraft: "true",
+          },
+        },
+        {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-sec",
+            opId: "bad-4",
+            whySaved: why,
+            text: "x",
+            async: "true",
+          },
+        },
+        {
+          name: "kb_ingest",
+          arguments: {
+            scope: "p-sec",
+            opId: "bad-5",
+            whySaved: why,
+            text: "x",
+            tags: [123],
+          },
+        },
+        {
+          name: "kb_doc",
+          arguments: {
+            action: "put",
+            scope: "p-sec",
+            docPath: "d.md",
+            text: "x",
+            whySaved: why,
+            asDraft: true,
+          },
+        },
+        {
+          name: "kb_doc",
+          arguments: {
+            action: "put",
+            scope: "p-sec",
+            docPath: 123,
+            text: "x",
+            whySaved: why,
+          },
+        },
+        {
+          name: "kb_doc",
+          arguments: {
+            action: "publish_draft",
+            draftItemId: "itm_fake",
+            force: "true",
+          },
+        },
+      ];
+      const beforeItems = Number(
+        (
+          hub.db
+            .prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-sec' AND deleted_at IS NULL")
+            .get() as { c: number }
+        ).c,
+      );
+      for (let i = 0; i < badCalls.length; i++) {
+        const res = (await dispatcher.dispatch(
+          {
+            jsonrpc: "2.0",
+            id: 200 + i,
+            method: "tools/call",
+            params: badCalls[i],
+          },
+          agent,
+        )) as JsonRpcResponse;
+        expect((res.result as { isError?: boolean }).isError).toBe(true);
+      }
+      const afterItems = Number(
+        (
+          hub.db
+            .prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-sec' AND deleted_at IS NULL")
+            .get() as { c: number }
+        ).c,
+      );
+      expect(afterItems).toBe(beforeItems);
+
+      // Non-object params.arguments (array) returns JSON-RPC error
+      const arrRes = (await dispatcher.dispatch(
+        {
+          jsonrpc: "2.0",
+          id: 299,
+          method: "tools/call",
+          params: { name: "kb_doc", arguments: [] },
+        },
+        agent,
+      )) as JsonRpcResponse;
+      expect(arrRes.error).toBeDefined();
     }));
 });
