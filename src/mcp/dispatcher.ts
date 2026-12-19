@@ -8,6 +8,7 @@ import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import {
+  STUDIO_HUB_TOOLS,
   STUDIO_MCP_INSTRUCTIONS,
   STUDIO_MCP_PROTOCOL_VERSION,
   STUDIO_MCP_SUPPORTED_VERSIONS,
@@ -38,6 +39,188 @@ export interface JsonRpcResponse {
     readonly message: string;
     readonly data?: unknown;
   };
+}
+
+interface JsonSchemaProperty {
+  readonly type?: string | undefined;
+  readonly enum?: readonly unknown[] | undefined;
+  readonly minLength?: number | undefined;
+  readonly maxLength?: number | undefined;
+  readonly minimum?: number | undefined;
+  readonly maximum?: number | undefined;
+  readonly items?: { readonly type?: string | undefined } | undefined;
+}
+
+interface StrictToolSchema {
+  readonly properties: Readonly<Record<string, JsonSchemaProperty>>;
+  readonly required: readonly string[];
+}
+
+const TOOL_SCHEMAS = new Map<string, StrictToolSchema>([
+  [
+    "wake",
+    {
+      properties: {
+        scope: { type: "string" },
+        budgetBytes: { type: "integer", minimum: 1 },
+        budget: { type: "integer", minimum: 1 },
+      },
+      required: [],
+    },
+  ],
+  [
+    "find",
+    {
+      properties: {
+        query: { type: "string", minLength: 1 },
+        scope: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+        budgetBytes: { type: "integer", minimum: 1 },
+        budget: { type: "integer", minimum: 1 },
+      },
+      required: ["query"],
+    },
+  ],
+  [
+    "brief",
+    {
+      properties: {
+        topic: { type: "string", minLength: 1 },
+        scope: { type: "string" },
+        budgetBytes: { type: "integer", minimum: 1 },
+        budget: { type: "integer", minimum: 1 },
+      },
+      required: ["topic"],
+    },
+  ],
+  [
+    "note",
+    {
+      properties: {
+        scope: { type: "string", minLength: 1 },
+        text: { type: "string", minLength: 1 },
+        opId: { type: "string" },
+        pinned: { type: "boolean" },
+      },
+      required: ["scope", "text"],
+    },
+  ],
+  [
+    "retract",
+    {
+      properties: {
+        memoryId: { type: "string", minLength: 1 },
+      },
+      required: ["memoryId"],
+    },
+  ],
+  ...STUDIO_HUB_TOOLS.map((tool): [string, StrictToolSchema] => {
+    const schema = tool.inputSchema as {
+      readonly properties?: Readonly<Record<string, JsonSchemaProperty>>;
+      readonly required?: readonly string[];
+    };
+    return [
+      tool.name,
+      {
+        properties: schema.properties ?? {},
+        required: schema.required ?? [],
+      },
+    ];
+  }),
+]);
+
+function validatePropertyValue(
+  toolName: string,
+  key: string,
+  val: unknown,
+  spec: JsonSchemaProperty,
+): void {
+  if (spec.enum !== undefined && !spec.enum.includes(val)) {
+    throw new RangeError(`Invalid value for argument "${key}" in tool "${toolName}"`);
+  }
+  if (spec.type === "string") {
+    if (typeof val !== "string") {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be a string`);
+    }
+    if (spec.minLength !== undefined && val.length < spec.minLength) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must be at least ${spec.minLength} characters`,
+      );
+    }
+    if (spec.maxLength !== undefined && val.length > spec.maxLength) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must be at most ${spec.maxLength} characters`,
+      );
+    }
+    return;
+  }
+  if (spec.type === "integer") {
+    if (typeof val !== "number" || !Number.isInteger(val)) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be an integer`);
+    }
+    if (spec.minimum !== undefined && val < spec.minimum) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be >= ${spec.minimum}`);
+    }
+    if (spec.maximum !== undefined && val > spec.maximum) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be <= ${spec.maximum}`);
+    }
+    return;
+  }
+  if (spec.type === "number") {
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be a finite number`);
+    }
+    if (spec.minimum !== undefined && val < spec.minimum) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be >= ${spec.minimum}`);
+    }
+    if (spec.maximum !== undefined && val > spec.maximum) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be <= ${spec.maximum}`);
+    }
+    return;
+  }
+  if (spec.type === "boolean") {
+    if (typeof val !== "boolean") {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be a boolean`);
+    }
+    return;
+  }
+  if (spec.type === "array") {
+    if (!Array.isArray(val)) {
+      throw new RangeError(`Argument "${key}" in tool "${toolName}" must be an array`);
+    }
+    const itemType = spec.items?.type;
+    if (itemType === "string") {
+      for (const item of val) {
+        if (typeof item !== "string") {
+          throw new RangeError(`Argument "${key}" in tool "${toolName}" must contain only strings`);
+        }
+      }
+    } else if (itemType === "object") {
+      for (const item of val) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          throw new RangeError(`Argument "${key}" in tool "${toolName}" must contain only objects`);
+        }
+      }
+    }
+  }
+}
+
+function validateToolArguments(toolName: string, args: Readonly<Record<string, unknown>>): void {
+  const schema = TOOL_SCHEMAS.get(toolName);
+  if (!schema) return;
+  for (const [key, val] of Object.entries(args)) {
+    if (val === undefined) continue;
+    const spec = schema.properties[key];
+    if (!spec) {
+      throw new RangeError(`Unknown argument "${key}" for tool "${toolName}"`);
+    }
+    validatePropertyValue(toolName, key, val, spec);
+  }
+  for (const req of schema.required) {
+    if (args[req] === undefined) {
+      throw new RangeError(`Missing required argument "${req}" for tool "${toolName}"`);
+    }
+  }
 }
 
 function asString(v: unknown, field: string): string {
@@ -330,7 +513,14 @@ export class StudioMcpDispatcher {
 
     if (method === "tools/call") {
       const name = asString(params["name"], "name");
-      const args = (params["arguments"] ?? {}) as Readonly<Record<string, unknown>>;
+      const rawArgs = params["arguments"];
+      if (
+        rawArgs !== undefined &&
+        (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))
+      ) {
+        throw new RangeError("arguments must be a JSON object");
+      }
+      const args = (rawArgs ?? {}) as Readonly<Record<string, unknown>>;
       return this.callTool(name, args, principal);
     }
 
@@ -380,11 +570,13 @@ export class StudioMcpDispatcher {
     args: Readonly<Record<string, unknown>>,
     principal: StudioPrincipal,
   ): Promise<InternalToolResult> {
+    validateToolArguments(name, args);
     switch (name) {
       // ----------------------------------------------------------- Layer 3 native Relembra tools
       case "wake": {
         const scope = asOptionalString(args["scope"]);
-        const budgetBytes = asOptionalNumber(args["budgetBytes"]);
+        const budgetBytes =
+          asOptionalNumber(args["budgetBytes"]) ?? asOptionalNumber(args["budget"]);
         const rendered = await this.hub.relembra.wake(principal, {
           ...(scope !== undefined ? { scope } : {}),
           ...(budgetBytes !== undefined ? { budgetBytes } : {}),
@@ -402,7 +594,8 @@ export class StudioMcpDispatcher {
         const query = asString(args["query"], "query");
         const scope = asOptionalString(args["scope"]);
         const limit = asOptionalNumber(args["limit"]);
-        const budgetBytes = asOptionalNumber(args["budgetBytes"]);
+        const budgetBytes =
+          asOptionalNumber(args["budgetBytes"]) ?? asOptionalNumber(args["budget"]);
         const rendered = await this.hub.relembra.findRendering(principal, {
           query,
           ...(scope !== undefined ? { scope } : {}),
@@ -421,7 +614,8 @@ export class StudioMcpDispatcher {
       case "brief": {
         const topic = asString(args["topic"], "topic");
         const scope = asOptionalString(args["scope"]);
-        const budgetBytes = asOptionalNumber(args["budgetBytes"]);
+        const budgetBytes =
+          asOptionalNumber(args["budgetBytes"]) ?? asOptionalNumber(args["budget"]);
         const rendered = await this.hub.relembra.brief(principal, {
           topic,
           ...(scope !== undefined ? { scope } : {}),

@@ -8,6 +8,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { ScopeDeniedError } from "relembra";
 import type { IngestJobRunner } from "../connectors/runner.js";
@@ -115,6 +116,28 @@ function assertNoSymlinkSegments(rootReal: string, relPosix: string): string {
   return cur;
 }
 
+function assertExportTargetsWritable(
+  rootReal: string,
+  planned: readonly { readonly rel: string }[],
+): void {
+  for (const { rel } of planned) {
+    const target = assertNoSymlinkSegments(rootReal, rel);
+    const parts = rel.split("/").filter(Boolean);
+    let cur = rootReal;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = join(cur, parts[i] as string);
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+        throw new RangeError(`refusing non-directory segment during export: ${rel}`);
+      }
+    }
+    const leafStat = lstatSync(target, { throwIfNoEntry: false });
+    if (leafStat && (leafStat.isSymbolicLink() || !leafStat.isFile())) {
+      throw new RangeError(`refusing non-file target during export: ${rel}`);
+    }
+  }
+}
+
 function ensurePrivateParentDirs(rootReal: string, relPosix: string): string {
   const target = assertNoSymlinkSegments(rootReal, relPosix);
   const parts = relPosix.split("/").filter(Boolean);
@@ -128,6 +151,8 @@ function ensurePrivateParentDirs(rootReal: string, relPosix: string): string {
       chmodSync(cur, 0o700);
     } else if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new RangeError(`refusing non-directory segment during export: ${relPosix}`);
+    } else {
+      chmodSync(cur, 0o700);
     }
   }
   const parentReal = realpathSync(dirname(target));
@@ -327,14 +352,13 @@ export function exportWorkspaceMarkdown(
     throw new RangeError("export output path must be a real directory");
   }
   const rootReal = realpathSync(options.outDir);
-  if (!preStat) {
+  assertExportTargetsWritable(rootReal, plannedWrites);
+  const tmpReal = realpathSync(tmpdir());
+  if (rootReal !== "/" && rootReal !== tmpReal) {
     chmodSync(rootReal, 0o700);
   }
-  for (const write of plannedWrites) {
-    safeWriteUnderOut(rootReal, write.rel, write.content);
-  }
-  const manifestPath = assertNoSymlinkSegments(rootReal, "manifest.json");
 
+  const scopeAudits: { scope: string; total: number; summary: string; auditId: string }[] = [];
   if (uniqueScopes.length > 0) {
     const docCounts = new Map<string, number>();
     for (const d of exportedDocs) {
@@ -352,24 +376,50 @@ export function exportWorkspaceMarkdown(
       const docCount = docCounts.get(scope) ?? 0;
       const dossierCount = dossierCounts.get(scope) ?? 0;
       const memCount = memCounts.get(scope) ?? 0;
-      hub.recordAudit({
+      const total = docCount + dossierCount + memCount;
+      const summary = `docs=${docCount} dossiers=${dossierCount} memories=${memCount}`;
+      const auditId = hub.recordAudit({
         actor: principal.id,
         action: "export",
         scope,
-        resultCount: docCount + dossierCount + memCount,
+        resultCount: total,
         egress: false,
-        detail: `docs=${docCount} dossiers=${dossierCount} memories=${memCount}`,
+        detail: `status=in_progress ${summary}`,
       });
+      scopeAudits.push({ scope, total, summary, auditId });
     }
   } else {
-    hub.recordAudit({
+    const summary = "docs=0 dossiers=0 memories=0";
+    const auditId = hub.recordAudit({
       actor: principal.id,
       action: "export",
       scope: "global",
       resultCount: 0,
       egress: false,
-      detail: "docs=0 dossiers=0 memories=0",
+      detail: `status=in_progress ${summary}`,
     });
+    scopeAudits.push({ scope: "global", total: 0, summary, auditId });
+  }
+
+  const updateAuditDetail = hub.db.prepare("UPDATE audit_read SET detail = ? WHERE id = ?");
+  let filesWritten = 0;
+  try {
+    for (const write of plannedWrites) {
+      safeWriteUnderOut(rootReal, write.rel, write.content);
+      filesWritten += 1;
+    }
+  } catch (err) {
+    for (const entry of scopeAudits) {
+      updateAuditDetail.run(
+        `status=partial_error written=${filesWritten}/${plannedWrites.length} ${entry.summary}`,
+        entry.auditId,
+      );
+    }
+    throw err;
+  }
+  const manifestPath = assertNoSymlinkSegments(rootReal, "manifest.json");
+  for (const entry of scopeAudits) {
+    updateAuditDetail.run(entry.summary, entry.auditId);
   }
 
   return {

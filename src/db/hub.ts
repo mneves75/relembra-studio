@@ -550,14 +550,15 @@ export class StudioHub {
     readonly resultCount?: number | null | undefined;
     readonly egress?: boolean | undefined;
     readonly detail?: string | null | undefined;
-  }): void {
+  }): string {
+    const id = `aud_${randomUUID()}`;
     this.db
       .prepare(
         `INSERT INTO audit_read(id, at, actor, action, scope, query_hash, result_count, egress, detail)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        `aud_${randomUUID()}`,
+        id,
         this.clock.now(),
         entry.actor,
         entry.action,
@@ -567,6 +568,7 @@ export class StudioHub {
         entry.egress ? 1 : 0,
         entry.detail ?? null,
       );
+    return id;
   }
 
   /**
@@ -5175,6 +5177,31 @@ export class StudioHub {
           }
         }
       }
+      if (orphanDeleted) {
+        this.recordAudit({
+          actor: principal.id,
+          action: "shred",
+          scope,
+          resultCount: orphanEnvIds.length,
+          egress: false,
+          detail: `discard_orphan_draft draft=${draftItemId} artifact=${artifactId}`,
+        });
+        this.recordSecurityEvent({
+          actor: principal.id,
+          eventType: "draft_orphan_discarded",
+          scope,
+          outcome: "shredded",
+          detail: `artifact=${artifactId} draft=${draftItemId} envelopes=${orphanEnvIds.length}`,
+        });
+      } else {
+        this.recordSecurityEvent({
+          actor: principal.id,
+          eventType: "draft_discarded",
+          scope,
+          outcome: "discarded",
+          detail: `artifact=${artifactId} draft=${draftItemId}`,
+        });
+      }
       return {
         discarded: draftItemId,
         artifactId,
@@ -5188,29 +5215,11 @@ export class StudioHub {
         .run(this.clock.now(), envId);
     }
     if (orphanDeleted) {
-      this.recordAudit({
-        actor: principal.id,
-        action: "shred",
-        scope: result.scope,
-        resultCount: orphanEnvIds.length,
-        egress: false,
-        detail: `discard_orphan_draft draft=${draftItemId} artifact=${result.artifactId}`,
-      });
-      this.recordSecurityEvent({
-        actor: principal.id,
-        eventType: "draft_orphan_discarded",
-        scope: result.scope,
-        outcome: "shredded",
-        detail: `artifact=${result.artifactId} draft=${draftItemId} envelopes=${orphanEnvIds.length}`,
-      });
-    } else {
-      this.recordSecurityEvent({
-        actor: principal.id,
-        eventType: "draft_discarded",
-        scope: result.scope,
-        outcome: "discarded",
-        detail: `artifact=${result.artifactId} draft=${draftItemId}`,
-      });
+      try {
+        this.studioDb.walCheckpointTruncate();
+      } catch {
+        // concurrent reader may hold WAL mark; purge still guarantees full VACUUM+TRUNCATE
+      }
     }
     return result;
   }
