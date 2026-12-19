@@ -104,8 +104,19 @@ function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
   }
 }
 
+function decodePathSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch (err) {
+    if (err instanceof URIError) {
+      throw new RangeError("invalid percent-encoding in URL path");
+    }
+    throw err;
+  }
+}
+
 function segmentBetween(pathname: string, prefix: string, suffix = ""): string {
-  return decodeURIComponent(pathname.slice(prefix.length, pathname.length - suffix.length));
+  return decodePathSegment(pathname.slice(prefix.length, pathname.length - suffix.length));
 }
 
 function trimmedString(body: Record<string, unknown>, key: string): string | undefined {
@@ -640,7 +651,7 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname.startsWith("/tickets/")) {
-        const ticketId = decodeURIComponent(pathname.slice("/tickets/".length));
+        const ticketId = decodePathSegment(pathname.slice("/tickets/".length));
         const att = options.hub.consumeAttachmentTicket(principal, ticketId);
         if (!att) {
           replyJson(404, { error: "ticket_missing_or_consumed" });

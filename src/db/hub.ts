@@ -644,6 +644,7 @@ export class StudioHub {
     const safeRawRef = scanTextField(redactUrlSecrets(input.rawSubmittedRef));
     const safeTaskCtx =
       input.taskContext !== undefined ? scanTextField(input.taskContext) : undefined;
+    const safeTags = input.tags !== undefined ? input.tags.map((t) => scanTextField(t)) : undefined;
 
     let safeSnapshotBuf: Buffer | undefined;
     if (input.snapshotContent !== undefined) {
@@ -877,7 +878,7 @@ export class StudioHub {
             safeRawRef,
             scanTextField(whySaved),
             safeTaskCtx ?? null,
-            input.tags === undefined ? null : JSON.stringify(input.tags),
+            safeTags === undefined ? null : JSON.stringify(safeTags),
             principal.provenance.agent,
             principal.provenance.harness,
             principal.provenance.model,
@@ -4579,6 +4580,7 @@ export class StudioHub {
     const safeText = scanText(input.text.trim());
     const safeWhy = assertValidWhySaved(scanText(whySaved));
     const safeTaskCtx = input.taskContext !== undefined ? scanText(input.taskContext) : undefined;
+    const safeTags = input.tags !== undefined ? input.tags.map((t) => scanText(t)) : undefined;
     const effectiveTrust: Trust =
       TRUST_RANK[principal.trustCeiling] >= TRUST_RANK["agent"] ? "agent" : "untrusted";
     const now = this.clock.now();
@@ -4775,7 +4777,7 @@ export class StudioHub {
             normPath,
             safeWhy,
             safeTaskCtx ?? null,
-            input.tags === undefined ? null : JSON.stringify(input.tags),
+            safeTags === undefined ? null : JSON.stringify(safeTags),
             principal.provenance.agent,
             principal.provenance.harness,
             principal.provenance.model,
@@ -5122,6 +5124,7 @@ export class StudioHub {
     draftItemId: string,
   ): { readonly discarded: string; readonly artifactId: string; readonly scope: string } {
     const orphanEnvIds: string[] = [];
+    let orphanDeleted = false;
     const result = this.runImmediate(() => {
       const row = this.db.prepare("SELECT * FROM item WHERE id = ?").get(draftItemId) as
         | Record<string, unknown>
@@ -5166,7 +5169,10 @@ export class StudioHub {
           const gone = this.db
             .prepare("DELETE FROM artifact WHERE id = ? AND current_item_id IS NULL")
             .run(artifactId);
-          if (gone.changes === 1) orphanEnvIds.push(...envs.map((e) => e.id));
+          if (gone.changes === 1) {
+            orphanDeleted = true;
+            orphanEnvIds.push(...envs.map((e) => e.id));
+          }
         }
       }
       return {
@@ -5180,6 +5186,31 @@ export class StudioHub {
       this.db
         .prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?")
         .run(this.clock.now(), envId);
+    }
+    if (orphanDeleted) {
+      this.recordAudit({
+        actor: principal.id,
+        action: "shred",
+        scope: result.scope,
+        resultCount: orphanEnvIds.length,
+        egress: false,
+        detail: `discard_orphan_draft draft=${draftItemId} artifact=${result.artifactId}`,
+      });
+      this.recordSecurityEvent({
+        actor: principal.id,
+        eventType: "draft_orphan_discarded",
+        scope: result.scope,
+        outcome: "shredded",
+        detail: `artifact=${result.artifactId} draft=${draftItemId} envelopes=${orphanEnvIds.length}`,
+      });
+    } else {
+      this.recordSecurityEvent({
+        actor: principal.id,
+        eventType: "draft_discarded",
+        scope: result.scope,
+        outcome: "discarded",
+        detail: `artifact=${result.artifactId} draft=${draftItemId}`,
+      });
     }
     return result;
   }

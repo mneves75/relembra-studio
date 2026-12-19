@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1204,6 +1206,215 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
           execFileAsync(process.execPath, [cliPath, ...args, "--db", badDb, "--vault", badVault]),
         ).rejects.toThrow();
         expect(existsSync(badDb)).toBe(false);
+      }
+    }));
+
+  test("v0.8.1 regressions: export audit trail & 0700/0600 perms, orphan/regular draft discard audits, tag secret redaction, and HTTP 400 on malformed percent-encoding", () =>
+    withStudio(async ({ dir, hub, runner }) => {
+      const owner = makeOwner(["exp-full", "exp-empty"]);
+      const agent = makeAgent(["exp-full"], "ag-v081");
+      const why = "motivo v0.8.1 suficientemente longo";
+      const secretCanary = "ghp_0123456789abcdefghijklmnopqrstuvwxyz0123";
+
+      // 1. SEC-18 + NV-01: export writes 0700 dirs, 0600 files (tightening existing 0644), and audit_read rows per scope
+      await runner.submitAndWait(owner, {
+        scope: "exp-full",
+        opId: "v081-doc-1",
+        docPath: "guia/inicio.md",
+        title: "Guia Privado",
+        text: "conteudo privado do guia",
+        whySaved: why,
+      });
+      const outDir = join(dir, "exp-private");
+      const exp = exportWorkspaceMarkdown(hub, owner, {
+        outDir,
+        scopes: ["exp-full", "exp-empty"],
+      });
+      expect(exp.documentsExported).toBe(1);
+      expect(statSync(outDir).mode & 0o777).toBe(0o700);
+      expect(statSync(join(outDir, "docs")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(outDir, "docs", "exp-full")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(outDir, "docs", "exp-full", "guia")).mode & 0o777).toBe(0o700);
+      const exportedDoc = join(outDir, "docs", "exp-full", "guia", "inicio.md");
+      expect(statSync(exportedDoc).mode & 0o777).toBe(0o600);
+      expect(statSync(exp.manifestPath).mode & 0o777).toBe(0o600);
+
+      // Re-export tightens an externally loosened file back to 0600
+      chmodSync(exportedDoc, 0o644);
+      expect(statSync(exportedDoc).mode & 0o777).toBe(0o644);
+      exportWorkspaceMarkdown(hub, owner, { outDir, scopes: ["exp-full", "exp-empty"] });
+      expect(statSync(exportedDoc).mode & 0o777).toBe(0o600);
+
+      const exportAudits = hub.listAuditReads(owner, 50).filter((a) => a.action === "export");
+      expect(exportAudits.length).toBe(4);
+      const fullAudit = exportAudits.find((a) => a.scope === "exp-full");
+      const emptyAudit = exportAudits.find((a) => a.scope === "exp-empty");
+      expect(fullAudit?.resultCount).toBe(1);
+      expect(fullAudit?.egress).toBe(false);
+      expect(fullAudit?.detail).toBe("docs=1 dossiers=0 memories=0");
+      expect(fullAudit?.detail).not.toContain("Guia Privado");
+      expect(fullAudit?.detail).not.toContain("inicio.md");
+      expect(emptyAudit?.resultCount).toBe(0);
+      expect(emptyAudit?.detail).toBe("docs=0 dossiers=0 memories=0");
+
+      // Empty scopes list still records one global export audit row
+      const noScopeOwner = makeOwner([]);
+      const emptyOutDir = join(dir, "exp-noscope");
+      exportWorkspaceMarkdown(hub, noScopeOwner, { outDir: emptyOutDir, scopes: [] });
+      const globalAudit = hub.db
+        .prepare(
+          "SELECT scope, action, result_count, detail FROM audit_read WHERE scope = 'global'",
+        )
+        .get() as
+        | { scope: string; action: string; result_count: number; detail: string }
+        | undefined;
+      expect(globalAudit).toEqual({
+        scope: "global",
+        action: "export",
+        result_count: 0,
+        detail: "docs=0 dossiers=0 memories=0",
+      });
+
+      // 2. SEC-18: orphan draft discard logs shred audit + draft_orphan_discarded without canary; non-orphan logs draft_discarded
+      const canary = "CANARY_DISCARD_BODY_V081_999";
+      const orphan = hub.proposeDocumentDraft(agent, {
+        scope: "exp-full",
+        docPath: "orphan-audit.md",
+        title: `Title ${canary}`,
+        text: `Secret body ${canary}`,
+        whySaved: why,
+        opId: "v081-orphan-1",
+      });
+      const orphanEnvId = (
+        hub.db.prepare("SELECT envelope_id FROM item WHERE id = ?").get(orphan.draft.itemId) as {
+          envelope_id: string;
+        }
+      ).envelope_id;
+      hub.discardDocumentDraft(owner, orphan.draft.itemId);
+      const envRow = hub.db
+        .prepare("SELECT vault_path, shredded_at FROM vault_envelope WHERE id = ?")
+        .get(orphanEnvId) as { vault_path: string; shredded_at: number | null };
+      expect(envRow.shredded_at).not.toBeNull();
+      expect(existsSync(envRow.vault_path)).toBe(false);
+      const shredAudit = hub
+        .listAuditReads(owner, 50)
+        .find(
+          (a) =>
+            a.action === "shred" &&
+            (a.detail ?? "").includes(`discard_orphan_draft draft=${orphan.draft.itemId}`),
+        );
+      expect(shredAudit).toBeDefined();
+      expect(shredAudit?.resultCount).toBe(1);
+      expect(shredAudit?.detail).not.toContain(canary);
+      const orphanSec = hub
+        .listSecurityEvents(owner, 50)
+        .find(
+          (e) =>
+            e.eventType === "draft_orphan_discarded" &&
+            (e.detail ?? "").includes(orphan.draft.itemId),
+        );
+      expect(orphanSec).toBeDefined();
+      expect(orphanSec?.outcome).toBe("shredded");
+      expect(orphanSec?.detail).not.toContain(canary);
+
+      const nonOrphan = hub.proposeDocumentDraft(agent, {
+        scope: "exp-full",
+        docPath: "guia/inicio.md",
+        text: "alteracao descartada",
+        whySaved: why,
+        opId: "v081-non-orphan-1",
+      });
+      hub.discardDocumentDraft(owner, nonOrphan.draft.itemId);
+      const regularSec = hub
+        .listSecurityEvents(owner, 50)
+        .find(
+          (e) =>
+            e.eventType === "draft_discarded" && (e.detail ?? "").includes(nonOrphan.draft.itemId),
+        );
+      expect(regularSec).toBeDefined();
+      expect(regularSec?.outcome).toBe("discarded");
+
+      // 3. Hardening #1: tags secret redaction in both ingestExtractedArtifact and proposeDocumentDraft
+      const ingWithSecretTag = hub.ingestExtractedArtifact(owner, {
+        scope: "exp-full",
+        opId: "v081-tag-ing",
+        whySaved: why,
+        rawSubmittedRef: "doc:tag-test.md",
+        modality: "local_doc",
+        canonicalKey: "doc:tag-test.md",
+        title: "Tag Test",
+        extractorUsed: "manual_text",
+        ssrfPolicyOk: false,
+        tags: ["normal", secretCanary],
+        items: [
+          {
+            itemKind: "project_doc",
+            text: "texto limpo",
+            contextHeader: "Tag Test",
+            spans: [
+              {
+                ordinal: 0,
+                startOffset: 0,
+                endOffset: 11,
+                text: "texto limpo",
+                contextHeader: "Tag Test",
+                textHash: "clean",
+                sectionPath: "Tag Test",
+                timeStartMs: null,
+                timeEndMs: null,
+                pageNumber: null,
+                filePath: null,
+                symbolName: null,
+                keyframeAttachmentId: null,
+              },
+            ],
+          },
+        ],
+      });
+      expect(ingWithSecretTag.secretsBlocked).toBeGreaterThanOrEqual(1);
+      const ingTags = (
+        hub.db
+          .prepare("SELECT tags_json FROM capture_event WHERE op_id = 'v081-tag-ing'")
+          .get() as { tags_json: string }
+      ).tags_json;
+      expect(ingTags).toContain("[REDACTED:github_token]");
+      expect(ingTags).not.toContain(secretCanary);
+
+      const draftWithSecretTag = hub.proposeDocumentDraft(agent, {
+        scope: "exp-full",
+        docPath: "tag-draft.md",
+        text: "texto do rascunho limpo",
+        whySaved: why,
+        opId: "v081-tag-draft",
+        tags: ["normal", secretCanary],
+      });
+      expect(draftWithSecretTag.secretsBlocked).toBeGreaterThanOrEqual(1);
+      const draftTags = (
+        hub.db
+          .prepare("SELECT tags_json FROM capture_event WHERE op_id = 'v081-tag-draft'")
+          .get() as { tags_json: string }
+      ).tags_json;
+      expect(draftTags).toContain("[REDACTED:github_token]");
+      expect(draftTags).not.toContain(secretCanary);
+
+      // 4. Hardening #2: malformed percent-encoding in HTTP path segments returns 400 (not 500)
+      const tok = generateCsprngToken();
+      const store = new TokenPolicyStore();
+      store.register(tok, owner);
+      const srv = await startStudioHttpServer({
+        hub,
+        tokenStore: store,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      try {
+        const hdr = { Authorization: `Bearer ${tok}` };
+        const badRev = await fetch(`${srv.url}/api/artifacts/%E0%A4%A/revisions`, { headers: hdr });
+        expect(badRev.status).toBe(400);
+        const badTicket = await fetch(`${srv.url}/tickets/%ZZ`, { headers: hdr });
+        expect(badTicket.status).toBe(400);
+      } finally {
+        await srv.close();
       }
     }));
 });
