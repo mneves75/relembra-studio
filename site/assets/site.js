@@ -87,18 +87,14 @@ const COPY = {
     },
     docTitle: "Bloqueado · docPath inválido",
     ssrfTitle: "Bloqueado · Anti-SSRF",
-    ssrfMsg: (code, d) =>
-      code === "invalid_url"
-        ? "URL inválida. Informe http:// ou https:// com host público."
-        : code === "scheme"
-          ? `Esquema bloqueado (${d}). Apenas http: e https: passam pelo proxy.`
-          : code === "userinfo"
-            ? "URL com userinfo (@) bloqueada pelo guarda anti-SSRF."
-            : code === "internal_host"
-              ? `Host interno bloqueado (${d}).`
-              : code === "ipv6"
-                ? "IPv6 literal recusado nesta simulação (loopback/ULA/NAT64 bloqueados no proxy)."
-                : `IP bloqueado pelo resolveAndPinFetch: ${d}.`,
+    ssrfErr: {
+      invalid_url: "URL inválida. Informe http:// ou https:// com host público.",
+      scheme: "Esquema bloqueado ({d}). Apenas http: e https: passam pelo proxy.",
+      userinfo: "URL com userinfo (@) bloqueada pelo guarda anti-SSRF.",
+      internal_host: "Host interno bloqueado ({d}).",
+      ipv6: "IPv6 literal recusado nesta simulação (loopback/ULA/NAT64 bloqueados no proxy).",
+      ip: "IP bloqueado pelo resolveAndPinFetch: {d}.",
+    },
     spdxMsg: (lic, tier) => [
       `Bloqueado · Firewall SPDX (${lic} · ${tier === "unknown" ? "fail-closed" : tier})`,
       "No modo strict_mit, apenas licenças permissivas da allowlist ficam visíveis (e repos GitHub com expectedLicenseSpdx são recusados antes do clone).",
@@ -218,18 +214,14 @@ const COPY = {
     },
     docTitle: "Blocked · invalid docPath",
     ssrfTitle: "Blocked · Anti-SSRF",
-    ssrfMsg: (code, d) =>
-      code === "invalid_url"
-        ? "Invalid URL. Provide http:// or https:// with a public host."
-        : code === "scheme"
-          ? `Blocked scheme (${d}). Only http: and https: pass the proxy.`
-          : code === "userinfo"
-            ? "URL with userinfo (@) blocked by the anti-SSRF guard."
-            : code === "internal_host"
-              ? `Internal host blocked (${d}).`
-              : code === "ipv6"
-                ? "Literal IPv6 rejected in this simulation (loopback/ULA/NAT64 blocked by proxy)."
-                : `IP blocked by resolveAndPinFetch: ${d}.`,
+    ssrfErr: {
+      invalid_url: "Invalid URL. Provide http:// or https:// with a public host.",
+      scheme: "Blocked scheme ({d}). Only http: and https: pass the proxy.",
+      userinfo: "URL with userinfo (@) blocked by the anti-SSRF guard.",
+      internal_host: "Internal host blocked ({d}).",
+      ipv6: "Literal IPv6 rejected in this simulation (loopback/ULA/NAT64 blocked by proxy).",
+      ip: "IP blocked by resolveAndPinFetch: {d}.",
+    },
     spdxMsg: (lic, tier) => [
       `Blocked · SPDX Firewall (${lic} · ${tier === "unknown" ? "fail-closed" : tier})`,
       "In strict_mit mode only allowlisted permissive licenses are visible (and GitHub repos with expectedLicenseSpdx are rejected pre-clone).",
@@ -435,6 +427,65 @@ const mk = (tag, cls, txt) => {
   return n;
 };
 
+function ssrfText(c, code, detail) {
+  const tpl = c.ssrfErr[code] ?? c.ssrfErr.ip;
+  return tpl.replace("{d}", detail);
+}
+
+function makeActionBtn(label, cls, disabled, onClick) {
+  const b = mk("button", cls, label);
+  b.type = "button";
+  b.disabled = disabled;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function handleOwnerAction(rec, action) {
+  const deniedKey = action === "publish" ? "deniedPub" : action === "promote" ? "deniedPromo" : "deniedPurge";
+  if (applyOwnerAction(rec, action, principal) === "denied") {
+    renderReceipt(() => COPY[curLang()][deniedKey]);
+    return;
+  }
+  if (action === "publish") {
+    renderReceipt(() => COPY[curLang()].pubOk(rec.id, rec.revision, rec.spans));
+  } else if (action === "promote") {
+    const txt = (curLang() === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140);
+    renderReceipt(() => COPY[curLang()].promoOk(rec.id, rec.scope, txt));
+  } else {
+    const tok = hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`);
+    renderReceipt(() => COPY[curLang()].purgeOk(rec.id, tok));
+  }
+  renderResults();
+}
+
+function buildSimItem(rec, lang, c) {
+  const li = mk("li", "sim-item");
+  const head = mk("div", "sim-head");
+  const isDraft = rec.status === "draft";
+  head.append(
+    mk("span", "sim-title", lang === "en" ? rec.titleEn : rec.title),
+    mk("span", isDraft ? "tag-warn" : "tag-ok", isDraft ? c.draftTag : c.liveTag(rec.spans)),
+  );
+  const meta = mk("div", "sim-line");
+  meta.append(
+    mk("span", "", `${rec.id} · rev ${rec.revision}`),
+    mk("span", "", `${c.scopeLbl}: ${rec.scope}`),
+    mk("span", "", `SPDX: ${rec.license} (${rec.tier})`),
+  );
+  if (rec.promoted) meta.append(mk("span", "tag-ok", c.promoted));
+  const acts = mk("div", "sim-acts");
+  acts.append(
+    isDraft
+      ? makeActionBtn(c.pubBtn, "btn btn-prim", false, () => handleOwnerAction(rec, "publish"))
+      : makeActionBtn(rec.promoted ? c.promoDone : c.promoBtn, "btn", rec.promoted, () =>
+          handleOwnerAction(rec, "promote"),
+        ),
+    makeActionBtn(c.purgeBtn, "btn btn-danger", false, () => handleOwnerAction(rec, "purge")),
+  );
+  li.append(head, meta, mk("p", "note", lang === "en" ? rec.excerptEn : rec.excerpt), acts);
+  return li;
+}
+
 function renderResults() {
   const listEl = $("sim-results");
   const metaEl = $("sim-meta");
@@ -444,87 +495,20 @@ function renderResults() {
   const nf = new Intl.NumberFormat(lang);
   const query = ($("sim-search")?.value || "").trim();
   const list = visibleSimRecords(records, principal, query, lang);
+  const isAgent = principal === "agent";
   const drafts = query
-    ? records.filter((r) => r.status === "draft" && (principal === "owner" || r.scope === "research/ia"))
-        .length
+    ? records.filter((r) => r.status === "draft" && (!isAgent || r.scope === "research/ia")).length
     : 0;
-  const hidden =
-    principal === "agent"
-      ? records.filter((r) => r.status !== "purged" && r.scope !== "research/ia").length
-      : 0;
-  metaEl.textContent = c.meta(
-    nf.format(list.length),
-    principal === "owner" ? c.ownerLbl : c.agentLbl,
-    drafts,
-    hidden,
-  );
+  const hidden = isAgent
+    ? records.filter((r) => r.status !== "purged" && r.scope !== "research/ia").length
+    : 0;
+  metaEl.textContent = c.meta(nf.format(list.length), isAgent ? c.agentLbl : c.ownerLbl, drafts, hidden);
   listEl.textContent = "";
   if (list.length === 0) {
     listEl.append(mk("li", "sim-empty", query ? c.emptyQ : c.empty));
     return;
   }
-  for (const rec of list) {
-    const li = mk("li", "sim-item");
-    const head = mk("div", "sim-head");
-    head.append(mk("span", "sim-title", lang === "en" ? rec.titleEn : rec.title));
-    head.append(
-      mk(
-        "span",
-        rec.status === "draft" ? "tag-warn" : "tag-ok",
-        rec.status === "draft" ? c.draftTag : c.liveTag(rec.spans),
-      ),
-    );
-    li.append(head);
-    const meta = mk("div", "sim-line");
-    meta.append(mk("span", "", `${rec.id} · rev ${rec.revision}`));
-    meta.append(mk("span", "", `${c.scopeLbl}: ${rec.scope}`));
-    meta.append(mk("span", "", `SPDX: ${rec.license} (${rec.tier})`));
-    if (rec.promoted) meta.append(mk("span", "tag-ok", c.promoted));
-    li.append(meta);
-    li.append(mk("p", "note", lang === "en" ? rec.excerptEn : rec.excerpt));
-    const acts = mk("div", "sim-acts");
-    if (rec.status === "draft") {
-      const b = mk("button", "btn btn-prim", c.pubBtn);
-      b.type = "button";
-      b.addEventListener("click", () => {
-        if (applyOwnerAction(rec, "publish", principal) === "denied") {
-          renderReceipt(() => COPY[curLang()].deniedPub);
-          return;
-        }
-        renderReceipt(() => COPY[curLang()].pubOk(rec.id, rec.revision, rec.spans));
-        renderResults();
-      });
-      acts.append(b);
-    } else {
-      const b = mk("button", "btn", rec.promoted ? c.promoDone : c.promoBtn);
-      b.type = "button";
-      b.disabled = rec.promoted;
-      b.addEventListener("click", () => {
-        if (applyOwnerAction(rec, "promote", principal) === "denied") {
-          renderReceipt(() => COPY[curLang()].deniedPromo);
-          return;
-        }
-        const txt = (curLang() === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140);
-        renderReceipt(() => COPY[curLang()].promoOk(rec.id, rec.scope, txt));
-        renderResults();
-      });
-      acts.append(b);
-    }
-    const pBtn = mk("button", "btn btn-danger", c.purgeBtn);
-    pBtn.type = "button";
-    pBtn.addEventListener("click", () => {
-      if (applyOwnerAction(rec, "purge", principal) === "denied") {
-        renderReceipt(() => COPY[curLang()].deniedPurge);
-        return;
-      }
-      const tok = hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`);
-      renderReceipt(() => COPY[curLang()].purgeOk(rec.id, tok));
-      renderResults();
-    });
-    acts.append(pBtn);
-    li.append(acts);
-    listEl.append(li);
-  }
+  for (const rec of list) listEl.append(buildSimItem(rec, lang, c));
 }
 
 function setLanguage(raw, persist = true) {
@@ -758,7 +742,7 @@ function runSimSubmit() {
       const i = res.detail.indexOf(":");
       const code = res.detail.slice(0, i);
       const det = res.detail.slice(i + 1);
-      return renderVerdict("blocked", () => [COPY[curLang()].ssrfTitle, COPY[curLang()].ssrfMsg(code, det)]);
+      return renderVerdict("blocked", () => [COPY[curLang()].ssrfTitle, ssrfText(COPY[curLang()], code, det)]);
     }
     const [lic, tier] = res.detail.split(":");
     return renderVerdict("blocked", () => COPY[curLang()].spdxMsg(lic, tier));

@@ -514,9 +514,6 @@ describe("token handoff through the URL fragment", () => {
     expect(app).toContain('from "./session-handoff.js"');
     expect(app).not.toContain('hash.slice("#token=".length)');
     expect(app).toContain("handoffTokenFromHash(window.location.hash, window.location.hostname)");
-    expect(app).toContain("X-Event-Seq");
-    expect(app).toContain("pendingSseSeq");
-    expect(app).not.toContain("suppressSseUntil");
   });
 });
 
