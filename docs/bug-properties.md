@@ -13,6 +13,7 @@ byte afterwards.
 
 | Bug / Model Invariant | Property (`test/properties-hub.test.ts`) | Temporary Mutation Checked | Fails without fix |
 | --- | --- | --- | --- |
+| Partial panel response mistaken for complete event coverage (`0.7.1`) | `a panel covers exactly the events included by every successful read` | Start from 0 and accumulate `Math.max` in `loadSnapshot` | yes |
 | Scope policy read/owner filtering across implicit and explicit scopes (`0.4.0`) | `policy lists agree with independent reads, including implicit and owner-only scopes` | — | covered in 0.4.0 |
 | Fact promotion atomicity & orphan reconciliation across concurrent reviews (`0.4.0`) | `a fact has one decision, even before note resolves` / `a lost note acknowledgement cannot leave two live memories after retry` / `an owner can explicitly recover interrupted reviews before or after note commit` | — | covered in 0.4.0 |
 | Foreign vs nonexistent reference indistinguishability (`0.3.3`) | `HN-01/02/03: foreign and missing references yield the same result` | — | covered in 0.3.3 |

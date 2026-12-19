@@ -18,6 +18,8 @@ import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
 import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
 
+import { loadSnapshot } from "../src/ui/snapshot.js";
+
 function samples(seed: number) {
   return (bound: number) => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -788,3 +790,34 @@ test("opId request-hash detects any altered capture field while replaying equiva
       expect(() => runner.submitAsync(owner, { ...req, ...delta })).toThrow(OpConflictError);
     }
   }));
+
+test("a panel covers exactly the events included by every successful read", async () => {
+  const pick = samples(0x5130);
+  for (let i = 0; i < 128; i++) {
+    const revisions = Array.from({ length: 1 + pick(4) }, () => pick(10));
+    const event = 1 + pick(9);
+    const covered = await loadSnapshot(
+      async (read) => {
+        const bodies = await Promise.all(revisions.map((_, k) => read(String(k))));
+        expect(bodies).toEqual(revisions);
+      },
+      async (path) => {
+        const seq = revisions[Number(path)] ?? 0;
+        if (pick(2)) await Promise.resolve();
+        return { seq, body: seq };
+      },
+    );
+    expect(covered >= event).toBe(revisions.every((seq) => seq >= event));
+  }
+  await expect(
+    loadSnapshot(
+      async (read) => {
+        await Promise.all([read("ok"), read("missing")]);
+      },
+      async (path) => {
+        if (path === "missing") throw new Error("incomplete panel");
+        return { seq: 7, body: null };
+      },
+    ),
+  ).rejects.toThrow("incomplete panel");
+});

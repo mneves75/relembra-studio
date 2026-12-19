@@ -46,6 +46,42 @@ async function checkTrailingRefresh(page) {
   }
 }
 
+// A second writer changes the inbox after its snapshot but before the badge snapshot.
+// The newer overview must neither suppress the inbox refresh nor reload itself.
+async function checkSplitSnapshot(page, srv, owner) {
+  const inbox = page.waitForResponse("**/api/inbox", { timeout: 8000 });
+  let overviewReads = 0;
+  const route = async (request) => {
+    if (++overviewReads === 1) {
+      await inbox;
+      await srv.runner.submitAndWait(owner, {
+        scope: "research/global",
+        opId: "concurrent-note",
+        modality: "agent_note",
+        title: "Concurrent note",
+        text: "This arrived after the first inbox read.",
+        whySaved: "Exercise the split snapshot",
+      });
+    }
+    await request.continue();
+  };
+  await page.route("**/api/overview", route);
+  try {
+    await page.selectOption("#ingest-modality", "agent_note");
+    await page.fill("#ingest-title", "Snapshot fixture");
+    await page.fill("#ingest-text", "An independent update can arrive between reads.");
+    await page.fill("#ingest-why", "Para testar eventos simultâneos");
+    await page.click("#ingest-form button[type=submit]");
+    const first = await inbox;
+    const next = await page.waitForResponse("**/api/inbox", { timeout: 8000 });
+    assert(Number(next.headers()["x-event-seq"]) > Number(first.headers()["x-event-seq"]));
+    await page.locator("#artifacts-tbody").getByText("Concurrent note", { exact: true }).waitFor();
+    assert.equal(overviewReads, 1);
+  } finally {
+    await page.unroute("**/api/overview", route);
+  }
+}
+
 async function measure(width, run) {
   const dir = mkdtempSync(join(tmpdir(), "studio-ui-"));
   const studioDb = openStudioDatabase({
@@ -278,8 +314,13 @@ async function measure(width, run) {
     await assertCleanWindow("tabs-and-themes");
 
     // Verify zero layout shifts across form validation, modal patterns, eval execution, and policy toggles.
+    const opened = page.waitForResponse("**/api/inbox");
     await navigate("inbox");
-    await page.waitForTimeout(250);
+    await (await opened).finished();
+    if (run === 0) {
+      await checkSplitSnapshot(page, srv, owner);
+      await page.waitForTimeout(300);
+    }
     await page.fill("#ingest-url", "ftp://bad");
     await click("#ingest-form button[type=submit]");
     await page.locator("#err-ingest-url").waitFor();

@@ -34,7 +34,7 @@ const srcUi = join(root, "src", "ui");
 const distUi = join(root, "dist", "ui");
 mkdirSync(distUi, { recursive: true });
 if (existsSync(srcUi)) {
-  cpSync(srcUi, distUi, { recursive: true });
+  cpSync(srcUi, distUi, { recursive: true, filter: (path) => !path.endsWith(".ts") });
   for (const page of ["index.html", "manual.html"]) {
     const target = join(distUi, page);
     if (existsSync(target)) {

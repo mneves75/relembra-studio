@@ -4,6 +4,12 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-18
+
+- Keep the latest successful event sequence for each console resource. A newer badge response no longer hides a concurrent capture from the inbox. An old session's completion cannot release the next session's pending refresh.
+- Add a two-writer browser check, a seeded test for mixed response sequences and the bounded `SnapshotCoverage` model with two negative controls.
+- Update CI to Bun 1.5.0 and refresh the pinned Bun types, UI SDK, Playwright Core and TypeScript. Keep the runtime on the published Relembra beta.15.
+
 ## [0.7.0] - 2026-12-16
 
 ### Performance & Wire Bytes

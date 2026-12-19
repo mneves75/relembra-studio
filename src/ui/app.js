@@ -6,6 +6,7 @@ import {
   prepareAnnouncements,
 } from "@ui-sdk/core";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
+import { loadSnapshot } from "./snapshot.js";
 
 const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
@@ -88,12 +89,15 @@ document.addEventListener("pointerdown", (event) => {
   if (event.target !== liveStatus) announceStatus("");
 });
 
-async function apiFetch(path, options = {}) {
+async function apiFetch(path, options) {
+  return (await requestJson(path, options)).body;
+}
+
+async function requestJson(path, options = {}) {
   const token = getToken();
   if (!token) {
     throw new Error("Sem token. Conecte-se primeiro.");
   }
-  const reqEpoch = sessionEpoch;
   const headers = new Headers(options.headers || {});
   headers.set("Authorization", `Bearer ${token}`);
   if (options.body && !headers.has("Content-Type")) {
@@ -114,14 +118,7 @@ async function apiFetch(path, options = {}) {
   if (!res.ok) {
     throw new Error((parsed && (parsed.message || parsed.error)) || `HTTP ${res.status}`);
   }
-  if (isSessionCurrent(reqEpoch) && (!options.method || options.method.toUpperCase() === "GET")) {
-    const rawSeq = res.headers.get("X-Event-Seq");
-    if (rawSeq !== null) {
-      const seq = Number(rawSeq);
-      if (Number.isFinite(seq) && seq > seenSeq) seenSeq = seq;
-    }
-  }
-  return parsed;
+  return { body: parsed, seq: Number(res.headers.get("X-Event-Seq")) };
 }
 
 // ---------------------------------------------------------------- Roles
@@ -609,9 +606,9 @@ document.getElementById("purge-form")?.addEventListener("submit", async (ev) => 
 });
 
 // ---------------------------------------------------------------- Captura
-async function loadInbox() {
+async function loadInbox(read) {
   const epoch = sessionEpoch;
-  const { jobs, artifacts } = await apiFetch("/api/inbox");
+  const { jobs, artifacts } = await read("/api/inbox");
   if (!isSessionCurrent(epoch)) return;
 
   const jRows = jobs.map((j) => {
@@ -781,9 +778,9 @@ function renderRelembraHits(memRes) {
 }
 
 // ---------------------------------------------------------------- Dossiês
-async function loadDossiersAndMatrices() {
+async function loadDossiersAndMatrices(read) {
   const epoch = sessionEpoch;
-  const [dRes, mRes] = await Promise.all([apiFetch("/api/dossiers"), apiFetch("/api/matrices")]);
+  const [dRes, mRes] = await Promise.all([read("/api/dossiers"), read("/api/matrices")]);
   if (!isSessionCurrent(epoch)) return;
 
   const dNodes = dRes.dossiers.map((d) => {
@@ -838,9 +835,9 @@ async function loadDossiersAndMatrices() {
 }
 
 // ---------------------------------------------------------------- Memória curada
-async function loadFacts() {
+async function loadFacts(read) {
   const epoch = sessionEpoch;
-  const res = await apiFetch("/api/facts");
+  const res = await read("/api/facts");
   if (!isSessionCurrent(epoch)) return;
   const nodes = res.facts.map((f) => {
     const card = el("article", "evidence-card");
@@ -896,11 +893,11 @@ async function loadFacts() {
   );
 }
 
-async function loadWake() {
+async function loadWake(read) {
   const epoch = sessionEpoch;
   const box = document.getElementById("wake-output");
   try {
-    const wake = await apiFetch("/api/relembra/wake");
+    const wake = await read("/api/relembra/wake");
     if (!isSessionCurrent(epoch)) return;
     if (box)
       box.textContent = wake.text || "Ainda não há memórias curadas para entregar aos agentes.";
@@ -911,9 +908,9 @@ async function loadWake() {
 }
 
 // ---------------------------------------------------------------- Governança
-async function loadGovernance() {
+async function loadGovernance(read) {
   const epoch = sessionEpoch;
-  const [polRes, audRes] = await Promise.all([apiFetch("/api/policies"), apiFetch("/api/audit")]);
+  const [polRes, audRes] = await Promise.all([read("/api/policies"), read("/api/audit")]);
   if (!isSessionCurrent(epoch)) return;
   const pRows = polRes.policies.map((p) => {
     const tr = document.createElement("tr");
@@ -1002,11 +999,11 @@ function renderEvalMetrics(report) {
   );
 }
 
-async function loadEvalAndCemetery() {
+async function loadEvalAndCemetery(read) {
   const epoch = sessionEpoch;
   const [evRes, cemRes] = await Promise.all([
-    isOwner() ? apiFetch("/api/eval/runs") : Promise.resolve({ runs: [] }),
-    apiFetch("/api/cemetery"),
+    isOwner() ? read("/api/eval/runs") : Promise.resolve({ runs: [] }),
+    read("/api/cemetery"),
   ]);
   if (!isSessionCurrent(epoch)) return;
   const runs = evRes.runs || [];
@@ -1141,9 +1138,9 @@ function renderFocus({ proposed, active, failed, job, fact, total }) {
   body.replaceChildren(...nodes);
 }
 
-async function loadOverview() {
+async function loadOverview(read) {
   const epoch = sessionEpoch;
-  const summary = await apiFetch("/api/overview");
+  const summary = await read("/api/overview");
   if (!isSessionCurrent(epoch)) return;
   const { total, stale, recent: arts, active, failed, proposed, stats } = summary;
   // A visible detail panel owns its badge while its own refresh is in flight.
@@ -1335,6 +1332,7 @@ const panelLoaders = {
 
 // A write during a read needs a trailing snapshot. More events can share that snapshot.
 const refreshing = new Map();
+const coveredThrough = new Map();
 
 async function refreshResource(load, epoch) {
   const pending = refreshing.get(load);
@@ -1349,7 +1347,8 @@ async function refreshResource(load, epoch) {
       do {
         state.dirty = false;
         try {
-          await load();
+          const seq = await loadSnapshot(load, requestJson);
+          if (isSessionCurrent(epoch)) coveredThrough.set(load, seq);
         } catch (err) {
           // A queued refresh supersedes this failed snapshot.
           if (!state.dirty) throw err;
@@ -1362,7 +1361,7 @@ async function refreshResource(load, epoch) {
   return state.done;
 }
 
-async function refreshVisible(updateBadges = false) {
+async function refreshVisible(updateBadges = false, seq = Infinity) {
   if (!currentPrincipal) return;
   const epoch = sessionEpoch;
   const panel = panels.find((p) => !p.hidden);
@@ -1370,7 +1369,9 @@ async function refreshVisible(updateBadges = false) {
   const loaders = new Set(panelLoaders[panel.id]);
   if (updateBadges) loaders.add(loadOverview);
   const results = await Promise.allSettled(
-    [...loaders].map((load) => refreshResource(load, epoch)),
+    [...loaders]
+      .filter((load) => (coveredThrough.get(load) ?? 0) < seq)
+      .map((load) => refreshResource(load, epoch)),
   );
   if (!isSessionCurrent(epoch)) return;
   const failed = results.filter((r) => r.status === "rejected");
@@ -1401,17 +1402,16 @@ async function connectSession() {
 // ---------------------------------------------------------------- Live updates
 let sseController = null;
 let sseRefreshTimer = 0;
-let seenSeq = 0;
 let pendingSseSeq = 0;
 let activeMutations = 0;
 
-function scheduleRefresh(seq = Number.POSITIVE_INFINITY) {
-  if (seq <= seenSeq) return;
-  if (Number.isFinite(seq) && seq > pendingSseSeq) pendingSseSeq = seq;
+function scheduleRefresh(seq) {
+  pendingSseSeq = Math.max(pendingSseSeq, seq);
   if (activeMutations > 0) return;
   clearTimeout(sseRefreshTimer);
   sseRefreshTimer = setTimeout(() => {
-    if (!Number.isFinite(seq) || pendingSseSeq > seenSeq) void refreshVisible(true);
+    void refreshVisible(true, pendingSseSeq);
+    pendingSseSeq = 0;
   }, 250);
 }
 
@@ -1420,7 +1420,8 @@ function clearProtectedViews() {
   currentPrincipal = null;
   bumpSessionEpoch();
   clearTimeout(sseRefreshTimer);
-  seenSeq = 0;
+  coveredThrough.clear();
+  document.querySelector("#ingest-form [aria-busy]")?.removeAttribute("aria-busy");
   pendingSseSeq = 0;
   activeMutations = 0;
   if (sseController) {
@@ -1615,16 +1616,17 @@ document.getElementById("ingest-form")?.addEventListener("submit", async (ev) =>
     );
     document.getElementById("ingest-form")?.reset();
     document.getElementById("ingest-scope").value = scope;
-    clearTimeout(sseRefreshTimer);
     await refreshVisible(true);
   } catch (err) {
     if (!isSessionCurrent(epoch)) return;
     announceStatus(`Captura recusada: ${err.message}`, "error");
   } finally {
-    activeMutations = Math.max(0, activeMutations - 1);
-    submitBtn?.removeAttribute("aria-busy");
-    if (activeMutations === 0 && pendingSseSeq > seenSeq && isSessionCurrent(epoch)) {
-      scheduleRefresh(pendingSseSeq);
+    if (isSessionCurrent(epoch)) {
+      activeMutations--;
+      if (activeMutations === 0) {
+        submitBtn?.removeAttribute("aria-busy");
+        if (pendingSseSeq > 0) scheduleRefresh(pendingSseSeq);
+      }
     }
   }
 });
