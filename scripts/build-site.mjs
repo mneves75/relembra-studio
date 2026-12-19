@@ -78,7 +78,9 @@ export async function buildSiteJs() {
   if (!res.success || !output) {
     throw new AggregateError(res.logs, "Failed to bundle site/assets/site.js");
   }
-  const code = (await output.text()).replace(/^\(\(\)=>\{"use strict";/, "(()=>{");
+  const code = (await output.text())
+    .replace(/^\(\(\)=>\{"use strict";/, "(()=>{")
+    .replace(/,([1-9]\d*)e([1-9]\d*)\)/g, (_, m, e) => `,${m}${"0".repeat(Number(e))})`);
   if (!code.startsWith("(()=>{")) {
     throw new Error("site.min.js must stay a single arrow IIFE");
   }

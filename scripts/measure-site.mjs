@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
@@ -33,7 +33,7 @@ function startStaticServer() {
       const urlPath = (req.url || "/").split("?")[0] || "/";
       const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
       const filePath = resolve(siteDir, rel);
-      if (!filePath.startsWith(siteDir)) {
+      if (filePath !== siteDir && !filePath.startsWith(siteDir + sep)) {
         res.writeHead(403).end();
         return;
       }
