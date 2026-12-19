@@ -33,7 +33,9 @@
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
     "dev": "bun run src/cli/main.ts",
     "measure:ci": "UI_SEED_COUNT=100 node scripts/measure-ui.mjs 1",
-    "measure:ui": "node scripts/measure-ui.mjs"
+    "measure:ui": "node scripts/measure-ui.mjs",
+    "build:site": "node scripts/build-site.mjs",
+    "measure:site": "node scripts/measure-site.mjs"
   },
   "dependencies": {
     "relembra": "1.0.0-beta.15"

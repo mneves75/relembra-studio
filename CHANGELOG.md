@@ -4,6 +4,9 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+- Add standalone static public HTML guide and local in-browser second-brain simulator in `site/` (`site/index.html`, `site/assets/site.{css,js,min.css,min.js}`, self-hosted `Inter Tight`, `favicon.svg`, `.well-known/security.txt`, `.nojekyll`) explaining how to use Relembra Studio as a second brain with strict CSP, zero inline scripts/styles, `file://` compatibility, light/dark toggle, workflow tabs, FAQ accordions, and responsive proofs table.
+- Add `scripts/build-site.mjs` (`bun run build:site`), `scripts/measure-site.mjs` (`bun run measure:site`), `test/site.test.ts`, `.github/workflows/pages.yml` (manual SHA-gated OIDC GitHub Pages workflow), and root `DESIGN.md`.
+
 ## [0.8.1] - 2026-12-19
 
 ### Security Audit Trail, Private Export Permissions, Strict MCP Validation & Hardening
