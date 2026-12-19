@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -114,16 +115,33 @@ function assertNoSymlinkSegments(rootReal: string, relPosix: string): string {
   return cur;
 }
 
-function safeWriteUnderOut(rootReal: string, relPosix: string, content: string): void {
+function ensurePrivateParentDirs(rootReal: string, relPosix: string): string {
   const target = assertNoSymlinkSegments(rootReal, relPosix);
-  const parent = dirname(target);
-  mkdirSync(parent, { recursive: true });
-  const parentReal = realpathSync(parent);
+  const parts = relPosix.split("/").filter(Boolean);
+  let cur = rootReal;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i] as string;
+    cur = join(cur, part);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) {
+      mkdirSync(cur, { mode: 0o700 });
+      chmodSync(cur, 0o700);
+    } else if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new RangeError(`refusing non-directory segment during export: ${relPosix}`);
+    }
+  }
+  const parentReal = realpathSync(dirname(target));
   const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
   if (parentReal !== rootReal && !parentReal.startsWith(prefix)) {
     throw new RangeError("export parent escaped output directory");
   }
-  writeFileSync(target, content, "utf8");
+  return target;
+}
+
+function safeWriteUnderOut(rootReal: string, relPosix: string, content: string): void {
+  const target = ensurePrivateParentDirs(rootReal, relPosix);
+  writeFileSync(target, content, { encoding: "utf8", mode: 0o600 });
+  chmodSync(target, 0o600);
 }
 
 /**
@@ -301,16 +319,58 @@ export function exportWorkspaceMarkdown(
   plannedWrites.push({ rel: "manifest.json", content: `${JSON.stringify(manifest, null, 2)}\n` });
   assertNoPlannedPathCollisions(plannedWrites);
 
-  mkdirSync(options.outDir, { recursive: true });
+  if (!preStat) {
+    mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
+  }
   const outStat = lstatSync(options.outDir);
   if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
     throw new RangeError("export output path must be a real directory");
   }
   const rootReal = realpathSync(options.outDir);
+  if (!preStat) {
+    chmodSync(rootReal, 0o700);
+  }
   for (const write of plannedWrites) {
     safeWriteUnderOut(rootReal, write.rel, write.content);
   }
   const manifestPath = assertNoSymlinkSegments(rootReal, "manifest.json");
+
+  if (uniqueScopes.length > 0) {
+    const docCounts = new Map<string, number>();
+    for (const d of exportedDocs) {
+      docCounts.set(d.scope, (docCounts.get(d.scope) ?? 0) + 1);
+    }
+    const dossierCounts = new Map<string, number>();
+    for (const d of exportedDossiers) {
+      dossierCounts.set(d.scope, (dossierCounts.get(d.scope) ?? 0) + 1);
+    }
+    const memCounts = new Map<string, number>();
+    for (const m of memoryFiles) {
+      memCounts.set(m.scope, (memCounts.get(m.scope) ?? 0) + m.count);
+    }
+    for (const scope of uniqueScopes) {
+      const docCount = docCounts.get(scope) ?? 0;
+      const dossierCount = dossierCounts.get(scope) ?? 0;
+      const memCount = memCounts.get(scope) ?? 0;
+      hub.recordAudit({
+        actor: principal.id,
+        action: "export",
+        scope,
+        resultCount: docCount + dossierCount + memCount,
+        egress: false,
+        detail: `docs=${docCount} dossiers=${dossierCount} memories=${memCount}`,
+      });
+    }
+  } else {
+    hub.recordAudit({
+      actor: principal.id,
+      action: "export",
+      scope: "global",
+      resultCount: 0,
+      egress: false,
+      detail: "docs=0 dossiers=0 memories=0",
+    });
+  }
 
   return {
     outDir: rootReal,

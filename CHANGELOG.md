@@ -4,6 +4,16 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-19
+
+### Security Audit Trail, Private Export Permissions & Hardening
+
+- Record `audit_read` `action = 'export'` entries for every exported scope (or `global` with `resultCount: 0` when none) in `exportWorkspaceMarkdown`, logging only numeric counts without paths, titles, or content (`SEC-18`).
+- Record `audit_read` `action = 'shred'` and `security_audit_event` `draft_orphan_discarded` when `discardDocumentDraft` hard-deletes a never-published rev-0 draft artifact and shreds its vault envelopes post-commit, and `draft_discarded` for non-orphan draft discards — strictly without draft text, title, path, or canary values (`SEC-18`).
+- Create export directories with mode `0700` and write/tighten exported Markdown files and `manifest.json` with mode `0600` (`NV-01`), rejecting non-directory/symlink intermediate segments.
+- Redact secrets in `input.tags` via `scanAndRedactSecrets` before persisting `capture_event.tags_json` in both `ingestExtractedArtifact` and `proposeDocumentDraft`.
+- Catch `URIError` in HTTP path segment decoding (`segmentBetween` and `/tickets/`) and return HTTP `400` (`RangeError`) instead of `500` on malformed percent-encoding.
+
 ## [0.8.0] - 2026-12-19
 
 ### Living Documents, Diffs, Drafts, Rollback & Portable Markdown Sync
