@@ -105,7 +105,8 @@ export function renderDiffView(diff, el) {
   return pre;
 }
 
-function renderDraftCard(d, art, artId, headRev, ctx) {
+function renderDraftCard(d, view, ctx) {
+  const { art, artId, headRev } = view;
   const {
     el,
     makeButton,
@@ -181,7 +182,7 @@ function renderDraftCard(d, art, artId, headRev, ctx) {
   return card;
 }
 
-function renderDraftSection(drafts, art, artId, headRev, ctx) {
+function renderDraftSection(drafts, view, ctx) {
   const box = ctx.el("section", "doc-section-box");
   box.append(
     ctx.el(
@@ -190,11 +191,12 @@ function renderDraftSection(drafts, art, artId, headRev, ctx) {
       drafts.length === 1 ? "Rascunho aberto" : `Rascunhos abertos (${drafts.length})`,
     ),
   );
-  for (const d of drafts) box.append(renderDraftCard(d, art, artId, headRev, ctx));
+  for (const d of drafts) box.append(renderDraftCard(d, view, ctx));
   return box;
 }
 
-function renderHistoryRow(r, art, artId, headRev, diffSlot, ctx) {
+function renderHistoryRow(r, view, diffSlot, ctx) {
+  const { art, artId, headRev } = view;
   const {
     el,
     makeButton,
@@ -255,17 +257,17 @@ function renderHistoryRow(r, art, artId, headRev, diffSlot, ctx) {
   return row;
 }
 
-function renderHistorySection(canonicalRevs, art, artId, headRev, ctx) {
+function renderHistorySection(canonicalRevs, view, ctx) {
   const hist = ctx.el("details", "doc-details");
   hist.append(ctx.el("summary", "", `Histórico (${canonicalRevs.length})`));
   const diffSlot = ctx.el("div", "");
-  for (const r of canonicalRevs)
-    hist.append(renderHistoryRow(r, art, artId, headRev, diffSlot, ctx));
+  for (const r of canonicalRevs) hist.append(renderHistoryRow(r, view, diffSlot, ctx));
   hist.append(diffSlot);
   return hist;
 }
 
-function renderDocEditor(art, liveHead, headRev, ctx) {
+function renderDocEditor(view, liveHead, ctx) {
+  const { art, headRev } = view;
   const {
     el,
     makeButton,
@@ -333,14 +335,13 @@ export function mountRevisionInspector(host, zoom, ctx) {
     const revs = revRes.revisions || [];
     const drafts = draftRes.drafts || [];
     const liveHead = revs.find((r) => r.branchStatus === "canonical");
-    const headRev = liveHead ? liveHead.revision : 0;
+    const view = { art, artId, headRev: liveHead ? liveHead.revision : 0 };
     const canonicalRevs = revs.filter((r) => r.branchStatus !== "draft");
     const parts = [];
-    if (drafts.length > 0) parts.push(renderDraftSection(drafts, art, artId, headRev, ctx));
-    if (canonicalRevs.length > 0)
-      parts.push(renderHistorySection(canonicalRevs, art, artId, headRev, ctx));
+    if (drafts.length > 0) parts.push(renderDraftSection(drafts, view, ctx));
+    if (canonicalRevs.length > 0) parts.push(renderHistorySection(canonicalRevs, view, ctx));
     if (ctx.canWrite(art.scope) && art.canonicalKey.startsWith("doc:")) {
-      parts.push(renderDocEditor(art, liveHead, headRev, ctx));
+      parts.push(renderDocEditor(view, liveHead, ctx));
     }
     host.replaceChildren(...parts);
   });

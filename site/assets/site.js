@@ -47,7 +47,7 @@ const COPY = {
     ownerLbl: "Dono",
     agentLbl: "Agente (research/ia)",
     meta: (n, who, d, s) => {
-      const rec = n === 1 || n === "1" ? "1 registro visível" : `${n} registros visíveis`;
+      const rec = n === "1" ? "1 registro visível" : `${n} registros visíveis`;
       const dr = d ? ` · ${d} ${d === 1 ? "rascunho com 0 spans fora" : "rascunhos com 0 spans fora"} da busca` : "";
       const hi = s ? ` · ${s} ${s === 1 ? "oculto" : "ocultos"} por isolamento de escopo` : "";
       return `${rec} como ${who}${dr}${hi}`;
@@ -174,7 +174,7 @@ const COPY = {
     ownerLbl: "Owner",
     agentLbl: "Agent (research/ia)",
     meta: (n, who, d, s) => {
-      const rec = n === 1 || n === "1" ? "1 record visible" : `${n} records visible`;
+      const rec = n === "1" ? "1 record visible" : `${n} records visible`;
       const dr = d ? ` · ${d} ${d === 1 ? "draft" : "drafts"} with 0 spans excluded from search` : "";
       const hi = s ? ` · ${s} hidden by scope isolation` : "";
       return `${rec} as ${who}${dr}${hi}`;
@@ -428,9 +428,24 @@ const mk = (tag, cls, txt) => {
 };
 
 function ssrfText(c, code, detail) {
-  const tpl = c.ssrfErr[code] ?? c.ssrfErr.ip;
-  return tpl.replace("{d}", detail);
+  const tpl = Object.hasOwn(c.ssrfErr, code) ? c.ssrfErr[code] : c.ssrfErr.ip;
+  return tpl.replace("{d}", () => detail);
 }
+
+const OWNER_ACTIONS = {
+  publish: {
+    denied: "deniedPub",
+    ok: (c, rec) => c.pubOk(rec.id, rec.revision, rec.spans),
+  },
+  promote: {
+    denied: "deniedPromo",
+    ok: (c, rec, lang) => c.promoOk(rec.id, rec.scope, (lang === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140)),
+  },
+  purge: {
+    denied: "deniedPurge",
+    ok: (c, rec) => c.purgeOk(rec.id, hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`)),
+  },
+};
 
 function makeActionBtn(label, cls, disabled, onClick) {
   const b = mk("button", cls, label);
@@ -441,20 +456,15 @@ function makeActionBtn(label, cls, disabled, onClick) {
 }
 
 function handleOwnerAction(rec, action) {
-  const deniedKey = action === "publish" ? "deniedPub" : action === "promote" ? "deniedPromo" : "deniedPurge";
+  const spec = OWNER_ACTIONS[action];
   if (applyOwnerAction(rec, action, principal) === "denied") {
-    renderReceipt(() => COPY[curLang()][deniedKey]);
+    renderReceipt(() => COPY[curLang()][spec.denied]);
     return;
   }
-  if (action === "publish") {
-    renderReceipt(() => COPY[curLang()].pubOk(rec.id, rec.revision, rec.spans));
-  } else if (action === "promote") {
-    const txt = (curLang() === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140);
-    renderReceipt(() => COPY[curLang()].promoOk(rec.id, rec.scope, txt));
-  } else {
-    const tok = hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`);
-    renderReceipt(() => COPY[curLang()].purgeOk(rec.id, tok));
-  }
+  renderReceipt(() => {
+    const lang = curLang();
+    return spec.ok(COPY[lang], rec, lang);
+  });
   renderResults();
 }
 

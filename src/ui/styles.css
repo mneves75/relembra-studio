@@ -177,7 +177,6 @@ p {
   font-weight: 600;
   text-decoration: none;
   transform: translateY(-150%);
-  transition: transform 160ms var(--ease-out);
 }
 
 .skip-link:focus {
@@ -530,14 +529,6 @@ button[aria-busy="true"] {
     transform 100ms var(--ease-out);
 }
 
-.btn-primary:active,
-.btn-secondary:active,
-.btn-danger:active,
-.btn-ghost:active,
-.icon-btn:active {
-  transform: scale(0.97);
-}
-
 .search-trigger {
   display: inline-flex;
   align-items: center;
@@ -603,10 +594,6 @@ kbd {
   background: var(--surface-soft);
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--line);
-}
-
-.theme-switch button:active {
-  transform: scale(0.97);
 }
 
 .chip,
@@ -1823,13 +1810,31 @@ dialog[open]::backdrop {
   }
 }
 
+@media (pointer: coarse) and (min-width: 561px) {
+  .theme-switch button {
+    min-width: 44px;
+    height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skip-link {
+    transition: transform 160ms var(--ease-out);
+  }
+
+  .btn-primary:active,
+  .btn-secondary:active,
+  .btn-danger:active,
+  .btn-ghost:active,
+  .icon-btn:active,
+  .theme-switch button:active {
+    transform: scale(0.97);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton {
     animation: none;
-  }
-
-  button:active {
-    transform: none;
   }
 
   dialog,

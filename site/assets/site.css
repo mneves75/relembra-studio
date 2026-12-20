@@ -74,7 +74,7 @@ html {
   scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
-  overscroll-behavior: none;
+  overscroll-behavior-y: none;
   scroll-padding-top: 84px;
   @media (prefers-reduced-motion: no-preference) { scroll-behavior: smooth; }
 }
@@ -199,11 +199,6 @@ html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-B
     transform: scale(0.97);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  :is(.btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .layer-btn, .lang-seg button):active {
-    transform: none;
-  }
-}
 
 @media (hover: hover) and (pointer: fine) {
   a:hover { color: var(--accent-hi); }
@@ -255,7 +250,7 @@ main {
   padding: 16px 18px; border-radius: var(--r-md); background: #13161d;
   border: 1px solid var(--g-line); display: grid; gap: 10px; align-content: start; min-block-size: 324px;
   & h2 { font-size: 0.9375rem; font-weight: 600; color: var(--g-ink); }
-  & p { font-size: 0.9375rem; line-height: 1.5; color: var(--g-muted); }
+  & p { font-size: 0.9375rem; line-height: 1.5; color: var(--g-muted); min-block-size: 4.5em; }
   & dl { display: grid; gap: 6px; margin: 0; padding-block-start: 10px; border-block-start: 1px solid var(--g-line); font-size: 0.875rem; }
 }
 .layer-row {
@@ -497,10 +492,12 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
 .foot-legal { font-size: 0.875rem; color: var(--muted); }
 
 /* Responsive */
-@media (max-width: 1060px) {
-  .hero, .sim-grid, .split, .tab-body, .step, .routine { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 1180px) {
   .top-nav { display: none; }
   .mobile-nav { display: inline-block; }
+}
+@media (max-width: 1060px) {
+  .hero, .sim-grid, .split, .tab-body, .step, .routine { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
   .topbar-in { gap: 6px; }
@@ -513,6 +510,7 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
   .layer-out { min-block-size: 504px; }
   .verdict { min-block-size: 192px; }
   .sim-meta { min-block-size: 4.5em; }
+  .sim-list { block-size: 24rem; }
   .receipt { min-block-size: 140px; }
   .stage { border-radius: var(--r-lg); padding: 14px; }
   .stage .surface { border-radius: var(--r-md); }
@@ -520,4 +518,5 @@ html[lang="en"] .proof { --l2: "Method"; --l3: "Result"; }
 @media (pointer: coarse) {
   .field :is(input[type="text"], input[type="search"], select) { font-size: 1rem; min-block-size: 44px; }
   .btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .check-row, .sim-acts .btn, .lang-seg button { min-block-size: 44px; }
+  .lang-seg button { min-inline-size: 44px; }
 }
