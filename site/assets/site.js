@@ -18,7 +18,7 @@ const curLang = () => (root.lang === "pt-BR" ? "pt-BR" : "en");
 const COPY = {
   "pt-BR": {
     title: "Relembra Studio: segundo cérebro local-first para agentes de IA",
-    desc: "Guia prático do Relembra Studio v0.9.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
+    desc: "Guia prático do Relembra Studio v0.10.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
     copied: "Copiado",
     copyFail: "Falha ao copiar",
     layers: {
@@ -46,13 +46,17 @@ const COPY = {
     },
     ownerLbl: "Dono",
     agentLbl: "Agente (research/ia)",
-    meta: (n, who, d, s) =>
-      `${n} registro(s) visível(is) como ${who}${d ? ` · ${d} rascunho(s) com 0 spans fora da busca` : ""}${s ? ` · ${s} oculto(s) por isolamento de escopo` : ""}`,
+    meta: (n, who, d, s) => {
+      const rec = n === "1" ? "1 registro visível" : `${n} registros visíveis`;
+      const dr = d ? ` · ${d} ${d === 1 ? "rascunho com 0 spans fora" : "rascunhos com 0 spans fora"} da busca` : "";
+      const hi = s ? ` · ${s} ${s === 1 ? "oculto" : "ocultos"} por isolamento de escopo` : "";
+      return `${rec} como ${who}${dr}${hi}`;
+    },
     emptyQ:
       "Nenhum trecho publicado corresponde à busca nesse escopo. Rascunhos (0 spans) não aparecem na pesquisa.",
     empty: "Nenhum artefato ativo visível neste escopo.",
     draftTag: "draft · 0 spans",
-    liveTag: (n) => `live · ${n} spans`,
+    liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
     scopeLbl: "escopo",
     promoted: "promovido Camada 3",
     pubBtn: "Publicar rascunho",
@@ -83,18 +87,14 @@ const COPY = {
     },
     docTitle: "Bloqueado · docPath inválido",
     ssrfTitle: "Bloqueado · Anti-SSRF",
-    ssrfMsg: (code, d) =>
-      code === "invalid_url"
-        ? "URL inválida. Informe http:// ou https:// com host público."
-        : code === "scheme"
-          ? `Esquema bloqueado (${d}). Apenas http: e https: passam pelo proxy.`
-          : code === "userinfo"
-            ? "URL com userinfo (@) bloqueada pelo guarda anti-SSRF."
-            : code === "internal_host"
-              ? `Host interno bloqueado (${d}).`
-              : code === "ipv6"
-                ? "IPv6 literal recusado nesta simulação (loopback/ULA/NAT64 bloqueados no proxy)."
-                : `IP bloqueado pelo resolveAndPinFetch: ${d}.`,
+    ssrfErr: {
+      invalid_url: "URL inválida. Informe http:// ou https:// com host público.",
+      scheme: "Esquema bloqueado ({d}). Apenas http: e https: passam pelo proxy.",
+      userinfo: "URL com userinfo (@) bloqueada pelo guarda anti-SSRF.",
+      internal_host: "Host interno bloqueado ({d}).",
+      ipv6: "IPv6 literal recusado nesta simulação (loopback/ULA/NAT64 bloqueados no proxy).",
+      ip: "IP bloqueado pelo resolveAndPinFetch: {d}.",
+    },
     spdxMsg: (lic, tier) => [
       `Bloqueado · Firewall SPDX (${lic} · ${tier === "unknown" ? "fail-closed" : tier})`,
       "No modo strict_mit, apenas licenças permissivas da allowlist ficam visíveis (e repos GitHub com expectedLicenseSpdx são recusados antes do clone).",
@@ -145,7 +145,7 @@ const COPY = {
   },
   en: {
     title: "Relembra Studio: local-first second brain for AI agents",
-    desc: "Practical guide to Relembra Studio v0.9.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
+    desc: "Practical guide to Relembra Studio v0.10.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
     copied: "Copied",
     copyFail: "Copy failed",
     layers: {
@@ -173,13 +173,17 @@ const COPY = {
     },
     ownerLbl: "Owner",
     agentLbl: "Agent (research/ia)",
-    meta: (n, who, d, s) =>
-      `${n} record(s) visible as ${who}${d ? ` · ${d} draft(s) with 0 spans excluded from search` : ""}${s ? ` · ${s} hidden by scope isolation` : ""}`,
+    meta: (n, who, d, s) => {
+      const rec = n === "1" ? "1 record visible" : `${n} records visible`;
+      const dr = d ? ` · ${d} ${d === 1 ? "draft" : "drafts"} with 0 spans excluded from search` : "";
+      const hi = s ? ` · ${s} hidden by scope isolation` : "";
+      return `${rec} as ${who}${dr}${hi}`;
+    },
     emptyQ:
       "No published span matches that query in this scope. Drafts (0 spans) stay invisible to search.",
     empty: "No active artifact visible in this scope.",
     draftTag: "draft · 0 spans",
-    liveTag: (n) => `live · ${n} spans`,
+    liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
     scopeLbl: "scope",
     promoted: "promoted Layer 3",
     pubBtn: "Publish draft",
@@ -210,18 +214,14 @@ const COPY = {
     },
     docTitle: "Blocked · invalid docPath",
     ssrfTitle: "Blocked · Anti-SSRF",
-    ssrfMsg: (code, d) =>
-      code === "invalid_url"
-        ? "Invalid URL. Provide http:// or https:// with a public host."
-        : code === "scheme"
-          ? `Blocked scheme (${d}). Only http: and https: pass the proxy.`
-          : code === "userinfo"
-            ? "URL with userinfo (@) blocked by the anti-SSRF guard."
-            : code === "internal_host"
-              ? `Internal host blocked (${d}).`
-              : code === "ipv6"
-                ? "Literal IPv6 rejected in this simulation (loopback/ULA/NAT64 blocked by proxy)."
-                : `IP blocked by resolveAndPinFetch: ${d}.`,
+    ssrfErr: {
+      invalid_url: "Invalid URL. Provide http:// or https:// with a public host.",
+      scheme: "Blocked scheme ({d}). Only http: and https: pass the proxy.",
+      userinfo: "URL with userinfo (@) blocked by the anti-SSRF guard.",
+      internal_host: "Internal host blocked ({d}).",
+      ipv6: "Literal IPv6 rejected in this simulation (loopback/ULA/NAT64 blocked by proxy).",
+      ip: "IP blocked by resolveAndPinFetch: {d}.",
+    },
     spdxMsg: (lic, tier) => [
       `Blocked · SPDX Firewall (${lic} · ${tier === "unknown" ? "fail-closed" : tier})`,
       "In strict_mit mode only allowlisted permissive licenses are visible (and GitHub repos with expectedLicenseSpdx are rejected pre-clone).",
@@ -289,6 +289,10 @@ function setStored(key, val) {
 
 function applyTheme(val) {
   if (metaScheme) metaScheme.setAttribute("content", val ?? "light dark");
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    m.content =
+      val === "dark" || (!val && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
+  }
 }
 
 function syncStaticAttrs(lang) {
@@ -423,6 +427,75 @@ const mk = (tag, cls, txt) => {
   return n;
 };
 
+function ssrfText(c, code, detail) {
+  const tpl = Object.hasOwn(c.ssrfErr, code) ? c.ssrfErr[code] : c.ssrfErr.ip;
+  return tpl.replace("{d}", () => detail);
+}
+
+const OWNER_ACTIONS = {
+  publish: {
+    denied: "deniedPub",
+    ok: (c, rec) => c.pubOk(rec.id, rec.revision, rec.spans),
+  },
+  promote: {
+    denied: "deniedPromo",
+    ok: (c, rec, lang) => c.promoOk(rec.id, rec.scope, (lang === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140)),
+  },
+  purge: {
+    denied: "deniedPurge",
+    ok: (c, rec) => c.purgeOk(rec.id, hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`)),
+  },
+};
+
+function makeActionBtn(label, cls, disabled, onClick) {
+  const b = mk("button", cls, label);
+  b.type = "button";
+  b.disabled = disabled;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function handleOwnerAction(rec, action) {
+  const spec = OWNER_ACTIONS[action];
+  if (applyOwnerAction(rec, action, principal) === "denied") {
+    renderReceipt(() => COPY[curLang()][spec.denied]);
+    return;
+  }
+  renderReceipt(() => {
+    const lang = curLang();
+    return spec.ok(COPY[lang], rec, lang);
+  });
+  renderResults();
+}
+
+function buildSimItem(rec, lang, c) {
+  const li = mk("li", "sim-item");
+  const head = mk("div", "sim-head");
+  const isDraft = rec.status === "draft";
+  head.append(
+    mk("span", "sim-title", lang === "en" ? rec.titleEn : rec.title),
+    mk("span", isDraft ? "tag-warn" : "tag-ok", isDraft ? c.draftTag : c.liveTag(rec.spans)),
+  );
+  const meta = mk("div", "sim-line");
+  meta.append(
+    mk("span", "", `${rec.id} · rev ${rec.revision}`),
+    mk("span", "", `${c.scopeLbl}: ${rec.scope}`),
+    mk("span", "", `SPDX: ${rec.license} (${rec.tier})`),
+  );
+  if (rec.promoted) meta.append(mk("span", "tag-ok", c.promoted));
+  const acts = mk("div", "sim-acts");
+  acts.append(
+    isDraft
+      ? makeActionBtn(c.pubBtn, "btn btn-prim", false, () => handleOwnerAction(rec, "publish"))
+      : makeActionBtn(rec.promoted ? c.promoDone : c.promoBtn, "btn", rec.promoted, () =>
+          handleOwnerAction(rec, "promote"),
+        ),
+    makeActionBtn(c.purgeBtn, "btn btn-danger", false, () => handleOwnerAction(rec, "purge")),
+  );
+  li.append(head, meta, mk("p", "note", lang === "en" ? rec.excerptEn : rec.excerpt), acts);
+  return li;
+}
+
 function renderResults() {
   const listEl = $("sim-results");
   const metaEl = $("sim-meta");
@@ -432,87 +505,20 @@ function renderResults() {
   const nf = new Intl.NumberFormat(lang);
   const query = ($("sim-search")?.value || "").trim();
   const list = visibleSimRecords(records, principal, query, lang);
+  const isAgent = principal === "agent";
   const drafts = query
-    ? records.filter((r) => r.status === "draft" && (principal === "owner" || r.scope === "research/ia"))
-        .length
+    ? records.filter((r) => r.status === "draft" && (!isAgent || r.scope === "research/ia")).length
     : 0;
-  const hidden =
-    principal === "agent"
-      ? records.filter((r) => r.status !== "purged" && r.scope !== "research/ia").length
-      : 0;
-  metaEl.textContent = c.meta(
-    nf.format(list.length),
-    principal === "owner" ? c.ownerLbl : c.agentLbl,
-    drafts,
-    hidden,
-  );
+  const hidden = isAgent
+    ? records.filter((r) => r.status !== "purged" && r.scope !== "research/ia").length
+    : 0;
+  metaEl.textContent = c.meta(nf.format(list.length), isAgent ? c.agentLbl : c.ownerLbl, drafts, hidden);
   listEl.textContent = "";
   if (list.length === 0) {
     listEl.append(mk("li", "sim-empty", query ? c.emptyQ : c.empty));
     return;
   }
-  for (const rec of list) {
-    const li = mk("li", "sim-item");
-    const head = mk("div", "sim-head");
-    head.append(mk("span", "sim-title", lang === "en" ? rec.titleEn : rec.title));
-    head.append(
-      mk(
-        "span",
-        rec.status === "draft" ? "tag-warn" : "tag-ok",
-        rec.status === "draft" ? c.draftTag : c.liveTag(rec.spans),
-      ),
-    );
-    li.append(head);
-    const meta = mk("div", "sim-line");
-    meta.append(mk("span", "", `${rec.id} · rev ${rec.revision}`));
-    meta.append(mk("span", "", `${c.scopeLbl}: ${rec.scope}`));
-    meta.append(mk("span", "", `SPDX: ${rec.license} (${rec.tier})`));
-    if (rec.promoted) meta.append(mk("span", "tag-ok", c.promoted));
-    li.append(meta);
-    li.append(mk("p", "note", lang === "en" ? rec.excerptEn : rec.excerpt));
-    const acts = mk("div", "sim-acts");
-    if (rec.status === "draft") {
-      const b = mk("button", "btn btn-prim", c.pubBtn);
-      b.type = "button";
-      b.addEventListener("click", () => {
-        if (applyOwnerAction(rec, "publish", principal) === "denied") {
-          renderReceipt(() => COPY[curLang()].deniedPub);
-          return;
-        }
-        renderReceipt(() => COPY[curLang()].pubOk(rec.id, rec.revision, rec.spans));
-        renderResults();
-      });
-      acts.append(b);
-    } else {
-      const b = mk("button", "btn", rec.promoted ? c.promoDone : c.promoBtn);
-      b.type = "button";
-      b.disabled = rec.promoted;
-      b.addEventListener("click", () => {
-        if (applyOwnerAction(rec, "promote", principal) === "denied") {
-          renderReceipt(() => COPY[curLang()].deniedPromo);
-          return;
-        }
-        const txt = (curLang() === "en" ? rec.excerptEn : rec.excerpt).slice(0, 140);
-        renderReceipt(() => COPY[curLang()].promoOk(rec.id, rec.scope, txt));
-        renderResults();
-      });
-      acts.append(b);
-    }
-    const pBtn = mk("button", "btn btn-danger", c.purgeBtn);
-    pBtn.type = "button";
-    pBtn.addEventListener("click", () => {
-      if (applyOwnerAction(rec, "purge", principal) === "denied") {
-        renderReceipt(() => COPY[curLang()].deniedPurge);
-        return;
-      }
-      const tok = hexReceipt(`${rec.id}:${rec.revision}:${rec.scope}`);
-      renderReceipt(() => COPY[curLang()].purgeOk(rec.id, tok));
-      renderResults();
-    });
-    acts.append(pBtn);
-    li.append(acts);
-    listEl.append(li);
-  }
+  for (const rec of list) listEl.append(buildSimItem(rec, lang, c));
 }
 
 function setLanguage(raw, persist = true) {
@@ -746,7 +752,7 @@ function runSimSubmit() {
       const i = res.detail.indexOf(":");
       const code = res.detail.slice(0, i);
       const det = res.detail.slice(i + 1);
-      return renderVerdict("blocked", () => [COPY[curLang()].ssrfTitle, COPY[curLang()].ssrfMsg(code, det)]);
+      return renderVerdict("blocked", () => [COPY[curLang()].ssrfTitle, ssrfText(COPY[curLang()], code, det)]);
     }
     const [lic, tier] = res.detail.split(":");
     return renderVerdict("blocked", () => COPY[curLang()].spdxMsg(lic, tier));
