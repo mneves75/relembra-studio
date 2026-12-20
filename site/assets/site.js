@@ -18,7 +18,7 @@ const curLang = () => (root.lang === "pt-BR" ? "pt-BR" : "en");
 const COPY = {
   "pt-BR": {
     title: "Relembra Studio: segundo cérebro local-first para agentes de IA",
-    desc: "Guia prático do Relembra Studio v0.9.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
+    desc: "Guia prático do Relembra Studio v0.10.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
     copied: "Copiado",
     copyFail: "Falha ao copiar",
     layers: {
@@ -145,7 +145,7 @@ const COPY = {
   },
   en: {
     title: "Relembra Studio: local-first second brain for AI agents",
-    desc: "Practical guide to Relembra Studio v0.9.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
+    desc: "Practical guide to Relembra Studio v0.10.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
     copied: "Copied",
     copyFail: "Copy failed",
     layers: {

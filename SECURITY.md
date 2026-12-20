@@ -1,6 +1,6 @@
 # Security, Privacy & Local Operations Policy (`relembra-studio`)
 
-Relembra Studio (`v0.9.0`) is a **local-first, single-owner workstation service** bound strictly to loopback (`127.0.0.1`), with optional single-origin reverse-proxy Company Mode (`--public-origin https://host`) admitting strictly scoped member tokens (`rsm_...`). It does not expose a multi-tenant public SaaS registration surface, accept third-party payments, or run telemetry/analytics SDKs.
+Relembra Studio (`v0.10.0`) is a **local-first, single-owner workstation service** bound strictly to loopback (`127.0.0.1`), with optional single-origin reverse-proxy Company Mode (`--public-origin https://host`) admitting strictly scoped member tokens (`rsm_...`). It does not expose a multi-tenant public SaaS registration surface, accept third-party payments, or run telemetry/analytics SDKs.
 
 ## 1. Threat Model & Authentication Boundaries
 
@@ -50,5 +50,5 @@ Relembra Studio (`v0.9.0`) is a **local-first, single-owner workstation service*
 
 ## 5. Disclosure & Ownership
 
-- **Bilingual `pt-BR`/`en-US` static surfaces (`v0.9.0`):** Console (`src/ui/`) and manual (`src/ui/manual.html`) auto-detect language (`?lang=` → `localStorage("studio-lang")` → `navigator.languages`) and lazy-load `/i18n-en.js` / `/manual-en.js` using reversible `WeakMap` text/attribute maps with zero `innerHTML` or HTML injection; public guide (`site/`) embeds both languages under strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`), zero inline scripts/styles, and a `file://`-safe client simulator sharing pure logic with `src/site/logic.ts`.
+- **Bilingual `pt-BR`/`en-US` static surfaces (`v0.9.0`–`v0.10.0`):** Console (`src/ui/`) and manual (`src/ui/manual.html`) auto-detect language (`?lang=` → `localStorage("studio-lang")` → `navigator.languages`) and lazy-load `/i18n-en.js` / `/manual-en.js` using reversible `WeakMap` text/attribute maps with zero `innerHTML` or HTML injection; public guide (`site/`) embeds both languages under strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`), zero inline scripts/styles, `Object.hasOwn`-guarded lookup + callback `replace("{d}", () => detail)` preventing pattern injection in simulator messages, and a `file://`-safe client simulator sharing pure logic with `src/site/logic.ts`.
 - **Operator & security contact:** `mneves75` (https://github.com/mneves75/relembra-studio). Report vulnerabilities privately via GitHub Security Advisories (`https://github.com/mneves75/relembra-studio/security/advisories/new`); avoid opening public issues for undisclosed vulnerabilities.

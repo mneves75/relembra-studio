@@ -1,5 +1,37 @@
 # Studio performance and layout stability
 
+## 0.10.0 console, public guide & complexity
+
+After the five sequential polish passes (`/break-ui`, `/fix-layout-shift`, `/mobile-native`,
+`/review-animations`, `/emil-design-eng`), `cccc` simplification, and Standards/Spec review
+fixes (incl. `1180px` compact nav, `768px` tablet `.layer-out p` reservation, `overscroll-behavior-y`,
+and GPU-only reduced-motion transitions), `UI_SEED_COUNT=0 node scripts/measure-ui.mjs 3` and
+`UI_SEED_COUNT=100 node scripts/measure-ui.mjs 3` measured three-run medians in uncached Chrome
+(`400 ms` RTT, `500 kbit/s` down, `250 kbit/s` up); the manual median stayed at `24,521` bytes
+(`< 30,000`).
+
+| Sources | Width (px) | Cold HTTP bytes | Full HTTP bytes | Full requests | Ready (ms) | First contentful paint (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 375 | 32721 | 58922 | 26 | 19495 | 1124 |
+| 0 | 1440 | 32721 | 58926 | 26 | 19239 | 1088 |
+| 100 | 375 | 32973 | 67753 | 26 | 19664 | 1092 |
+| 100 | 1440 | 32975 | 67764 | 26 | 19303 | 1084 |
+
+All twelve runs recorded `0` layout shifts, `0` horizontal overflow, `0` page errors, and
+`{"localeCheck":"en-US","ok":true}`. Separate post-interaction CLS probe (including
+`hadRecentInput: true`) recorded raw `[]` across `375`/`390`/`1440 px` on both console and site,
+and `0 px` `<dl>` shift at `768 px` tablet.
+
+| Metric (`site/` & `cccc`) | `v0.9.0` | `v0.10.0` |
+| --- | ---: | ---: |
+| `site/assets/site.css` lines | 497 | 522 |
+| `inter-tight.woff2` (WOFF2) | 7,148 B | 7,148 B |
+| Text-only wire bytes (Brotli-11) | 26,060 B | 26,610 B |
+| Total incl. display font (gzip-9) | 37,032 B | 37,685 B |
+| Total incl. display font (Brotli-11) | 33,208 B | 33,758 B (**-51.2%** vs `v0.8.1`) |
+| `cccc 1.8.0` `cognitive.sum` (44 files) | 5,236 (`p90=13`, `p95=23`) | **5,151** (`p90=12`, `p95=22`, **-85**) |
+| `boot.js` / `site.js` / `i18n-en.js` / `doc-inspector.js` maxFn | 40 / 26 / 32 / 46 | **8 / 11 / 7 / 18** |
+
 ## 0.9.0 console & public guide
 
 After upgrading to `relembra@1.0.0-beta.22`, adding lazy bilingual `pt-BR`/`en-US` support
