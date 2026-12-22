@@ -305,9 +305,6 @@ p {
   text-decoration: none;
   cursor: pointer;
   -webkit-touch-callout: none;
-  transition:
-    background-color 160ms var(--ease-out),
-    box-shadow 160ms var(--ease-out);
 }
 
 .tablist [role="tab"][aria-selected="true"] {
@@ -1243,6 +1240,11 @@ input[type="search"]::-webkit-search-cancel-button {
   border-top: 1px solid var(--line);
 }
 
+/* The tap flash is off, so every control answers the press itself, with or without motion. */
+:is(button, .nav-link, .check-label, .toc a, .path-card):active {
+  box-shadow: inset 0 0 0 100vmax color-mix(in srgb, currentColor 12%, transparent);
+}
+
 @media (hover: hover) and (pointer: fine) {
   a:hover {
     color: var(--accent-strong);
@@ -1586,6 +1588,11 @@ dialog::backdrop {
     overlay 180ms allow-discrete;
 }
 
+dialog:not([open]),
+dialog:not([open])::backdrop {
+  transition-duration: 120ms;
+}
+
 dialog[open]::backdrop {
   opacity: 1;
 }
@@ -1724,6 +1731,10 @@ dialog[open]::backdrop {
 }
 
 @media (max-width: 560px) {
+  .search-bar .field:not(.grow) {
+    flex-basis: 100%;
+  }
+
   .topbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;

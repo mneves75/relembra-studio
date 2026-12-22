@@ -480,7 +480,7 @@ async function loadOverview(read) {
   const artSub = document.getElementById("stat-artifacts-sub");
   if (artSub) {
     artSub.textContent = stale
-      ? `${stale} precisam revalidar`
+      ? count(stale, "precisa revalidar", "precisam revalidar")
       : total
         ? "todos atualizados"
         : "acervo vazio";
@@ -490,7 +490,7 @@ async function loadOverview(read) {
   setText("stat-jobs", String(active));
   const jobSub = document.getElementById("stat-jobs-sub");
   if (jobSub) {
-    jobSub.textContent = failed ? `${failed} falharam` : "em andamento";
+    jobSub.textContent = failed ? count(failed, "falhou", "falharam") : "em andamento";
     jobSub.classList.toggle("is-alert", failed > 0);
   }
 

@@ -28,7 +28,6 @@
   font-weight: 500;
   text-decoration: none;
   touch-action: manipulation;
-  transition: background-color 160ms var(--ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -98,10 +97,6 @@
   transition:
     border-color 160ms var(--ease-out),
     transform 120ms var(--ease-out);
-}
-
-.path-card:active {
-  transform: scale(0.97);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -359,9 +354,9 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: no-preference) {
   .path-card:active {
-    transform: none;
+    transform: scale(0.97);
   }
 }
 
