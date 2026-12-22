@@ -1,6 +1,6 @@
 ----------------------------- MODULE LiveStream -----------------------------
 EXTENDS Naturals, Sequences
-CONSTANTS UseSnapshot, CountSurvivesRestart, TrustOldCount
+CONSTANTS UseSnapshot, CountSurvivesRestart, TrustOldCount, ForgetAhead
 VARIABLES version, seq,
           conn, wire, known,
           visible, shown, cover, pending, read, dirty, booted, failed,
@@ -14,7 +14,8 @@ vars == <<stored, stream, screen, faults>>
 \* wire holds the undelivered frames of one stream. known is the last number it delivered.
 \* The rest is one resource in a panel that can be hidden and shown again.
 Writes == 3
-Unknown == 99
+Unknown == 999
+Start == 100
 Max(a, b) == IF a > b THEN a ELSE b
 None == [at |-> "none", version |-> 0, seq |-> 0]
 Sent == [at |-> "server", version |-> 0, seq |-> 0]
@@ -23,7 +24,7 @@ Request(needed) == /\ read' = IF needed /\ read = None THEN Sent ELSE read
 
 \* The first read and the subscription leave together.
 Init ==
-  /\ version = 0 /\ seq = 0
+  /\ version = 0 /\ seq = Start
   /\ conn = "connecting" /\ wire = <<>> /\ known = Unknown
   /\ visible = TRUE /\ shown = 0 /\ cover = 0 /\ pending = 0
   /\ read = Sent /\ dirty = FALSE /\ booted = FALSE /\ failed = FALSE /\ faults = 0
@@ -42,21 +43,29 @@ Retry ==
   /\ conn = "waiting" /\ conn' = "connecting"
   /\ UNCHANGED <<stored, wire, known, screen, faults>>
 
-\* A drop loses the undelivered frames. A new server run numbers events above every earlier one.
+\* A drop loses the undelivered frames. A new server run numbers events above every earlier one, or
+\* far below them when the clock went back. Assumed: a read in flight fails with that second kind.
 Lose(restart) ==
   /\ faults < 2 /\ faults' = faults + 1
   /\ conn # "waiting" /\ conn' = "waiting" /\ wire' = <<>>
   /\ known' = IF TrustOldCount THEN known ELSE Unknown
-  /\ seq' = IF ~restart THEN seq ELSE IF CountSurvivesRestart THEN seq + 1 ELSE 0
-  /\ UNCHANGED <<version, screen>>
+  /\ seq' \in IF ~restart THEN {seq}
+             ELSE IF CountSurvivesRestart THEN {seq + 1, Start - 40 * faults'} ELSE {Start}
+  /\ LET fails == CountSurvivesRestart /\ seq' < seq /\ read # None IN
+       /\ read' = (IF fails THEN None ELSE read) /\ dirty' = (dirty /\ ~fails)
+       /\ booted' = (booted \/ fails) /\ failed' = (failed \/ fails)
+  /\ UNCHANGED <<version, visible, shown, cover, pending>>
 
-\* A snapshot frame says which events this stream will never send.
+\* A snapshot frame says which events this stream will never send. No read is ahead of its server, so
+\* one with a higher number predates the restart and counts for nothing.
 Deliver ==
   /\ wire # <<>> /\ wire' = Tail(wire) /\ known' = Head(wire).seq
+  /\ cover' = IF ForgetAhead /\ Head(wire).kind = "snapshot" /\ cover > Head(wire).seq
+              THEN 0 ELSE cover
   /\ pending' = IF Head(wire).kind = "event" \/ UseSnapshot
                 THEN Max(pending, Head(wire).seq) ELSE pending
   /\ failed' = (failed /\ Head(wire).kind = "snapshot")
-  /\ UNCHANGED <<stored, conn, visible, shown, cover, read, dirty, booted, faults>>
+  /\ UNCHANGED <<stored, conn, visible, shown, read, dirty, booted, faults>>
 
 \* The timer waits for the first render. A read in flight gets one trailing read.
 Refresh ==

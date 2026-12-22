@@ -336,11 +336,16 @@ function loadPanels() {
 const lazyLoader = (name) => async (read) => (await loadPanels())[name](read);
 const loadFacts = lazyLoader("loadFacts");
 
-function openZoom(query) {
-  return runAction("Não foi possível abrir a evidência", async () =>
-    (await loadPanels()).openZoom(query),
-  );
+/** Runs a panel action, unless the session changed while its code was downloading. */
+function runPanelAction(errPrefix, call) {
+  return runAction(errPrefix, async (epoch) => {
+    const panel = await loadPanels();
+    if (isSessionCurrent(epoch)) await call(panel);
+  });
 }
+
+const openZoom = (query) =>
+  runPanelAction("Não foi possível abrir a evidência", (panel) => panel.openZoom(query));
 
 // The listeners live here so a form sent before the module arrives never submits natively.
 for (const [formId, action] of [
@@ -352,12 +357,12 @@ for (const [formId, action] of [
     ev.preventDefault();
     // Not every submit names its button, and the button carries the busy mark.
     const button = form.querySelector("button[type=submit]");
-    void runAction("Não foi possível enviar", async () => (await loadPanels())[action](button));
+    void runPanelAction("Não foi possível enviar", (panel) => panel[action](button));
   });
 }
 document.getElementById("btn-run-eval")?.addEventListener("click", (ev) => {
   const btn = ev.currentTarget;
-  void runAction("A avaliação falhou", async () => (await loadPanels()).runEvaluation(btn));
+  void runPanelAction("A avaliação falhou", (panel) => panel.runEvaluation(btn));
 });
 
 // ---------------------------------------------------------------- Visão geral
@@ -472,7 +477,7 @@ async function loadOverview(read) {
   if (document.getElementById("panel-inbox").hidden) setCount("nav-count-jobs", active);
   if (document.getElementById("panel-promotion").hidden)
     setCount("nav-count-facts", isOwner() ? proposed : 0);
-  if (document.getElementById("panel-overview").hidden) return;
+  // Rendered even while hidden: opening this area again may cost no request.
   const name = displayName(currentPrincipal);
   setText("overview-greeting", name ? `${greeting()}, ${name.split(" ")[0]}` : greeting());
 
@@ -728,8 +733,8 @@ async function connectSession() {
   earlyOverview.catch(() => {});
   // Events that arrive before the first render wait for it, then reload only what it missed.
   const releaseLiveRefresh = holdLiveRefresh();
-  openLiveStream(epoch);
-  const me = await apiFetch("/api/me");
+  // The token can be revoked after /api/me accepted it and before that answer arrives.
+  const me = await Promise.race([apiFetch("/api/me"), openLiveStream(epoch)]);
   if (!isSessionCurrent(epoch)) return;
   currentPrincipal = me;
   applySession(me);
@@ -802,26 +807,36 @@ function holdLiveRefresh() {
   };
 }
 
+/** Returns a promise that only ever rejects: the server refused the token. */
 function openLiveStream(epoch) {
   liveStream?.close();
-  liveStream = startLiveStream({
-    open: (signal) =>
-      fetch("/api/events?view=signals", {
-        headers: { Authorization: `Bearer ${getToken()}` },
-        signal,
-      }),
-    onState(state) {
-      showStreamState(state);
-      if (state !== "live") knownSeq = Infinity;
-      // Before /api/me answers, connectSession reports the refusal.
-      if (state === "refused" && currentPrincipal && isSessionCurrent(epoch))
-        endSession("Sessão encerrada: o token expirou ou foi revogado.");
-    },
-    onProgress(seq) {
-      knownSeq = seq;
-      scheduleRefresh(seq);
-    },
+  return new Promise((_, refuse) => {
+    liveStream = startLiveStream({
+      open: (signal) =>
+        fetch("/api/events?view=signals", {
+          headers: { Authorization: `Bearer ${getToken()}` },
+          signal,
+        }),
+      onState(state) {
+        showStreamState(state);
+        if (state !== "live") knownSeq = Infinity;
+        if (state !== "refused") return;
+        refuse(new Error("unauthorized"));
+        if (currentPrincipal && isSessionCurrent(epoch))
+          endSession("Sessão encerrada: o token expirou ou foi revogado.");
+      },
+      onProgress(seq) {
+        if (knownSeq === Infinity) forgetReadsAfter(seq);
+        knownSeq = seq;
+        scheduleRefresh(seq);
+      },
+    });
   });
+}
+
+/** No read is ahead of its server. Such a read predates a restart that found the clock set back. */
+function forgetReadsAfter(seq) {
+  for (const [load, covered] of coveredThrough) if (covered > seq) coveredThrough.delete(load);
 }
 
 window.addEventListener("online", () => liveStream?.retryNow());

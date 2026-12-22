@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -909,6 +909,38 @@ test("LiveStream: the page learns the last event number across drops, errors and
   }
 });
 
+test("LiveStream: a server that never answers is asked again, and close leaves no timer", async () => {
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  jest.useFakeTimers();
+  try {
+    const attempts: AbortSignal[] = [];
+    const stream = startLiveStream({
+      open(signal) {
+        attempts.push(signal);
+        return new Promise(() => {});
+      },
+      onState() {},
+      onProgress() {},
+    });
+    jest.advanceTimersByTime(45_000);
+    await settle();
+    expect(attempts[0]?.aborted).toBe(true);
+    jest.advanceTimersByTime(1_000);
+    await settle();
+    expect(attempts.length).toBe(2);
+    jest.advanceTimersByTime(45_000);
+    await settle();
+    // Waiting for the next attempt now.
+    expect(jest.getTimerCount()).toBe(1);
+    stream.close();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surface in search, and stale publishes refuse unless forced", () =>
   withHub(async (hub) => {
     const next = samples(0xd0c8);
@@ -1018,16 +1050,30 @@ test("SitePreferences keeps query > storage > browser precedence and pins across
   const next = samples(0x517e);
   const queries = [null, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
   const storedLangs = [null, "", "pt-BR", "en", "de"];
-  const browsers = [[], ["pt-BR", "en-US"], ["en-US"], ["es-ES"], ["fr-FR", "pt"]];
+  const browsers = [
+    [],
+    ["pt-BR", "en-US"],
+    ["en-US", "pt-BR"],
+    ["en-US"],
+    ["es-ES"],
+    ["fr-FR", "pt"],
+  ];
   const asLang = (tag: string | null | undefined) =>
     tag?.startsWith("pt") ? "pt-BR" : tag?.startsWith("en") ? "en" : null;
-  for (const file of ["site/assets/boot.js", "src/ui/theme-init.js"]) {
+  // The guide takes the first language it has. The console takes Portuguese wherever it is listed.
+  const firstOf = (tags: readonly string[]) => tags.map(asLang).find(Boolean);
+  const portugueseIn = (tags: readonly string[]) =>
+    tags.some((tag) => asLang(tag) === "pt-BR") ? "pt-BR" : undefined;
+  for (const [file, fromBrowser] of [
+    ["site/assets/boot.js", firstOf],
+    ["src/ui/theme-init.js", portugueseIn],
+  ] as const) {
     const script = readFileSync(file, "utf8");
     for (let i = 0; i < 200; i++) {
       const query = queries[next(queries.length)] ?? null;
       const stored = storedLangs[next(storedLangs.length)] ?? null;
       const browser = browsers[next(browsers.length)] ?? [];
-      const expected = asLang(query) ?? asLang(stored) ?? browser.map(asLang).find(Boolean) ?? "en";
+      const expected = asLang(query) ?? asLang(stored) ?? fromBrowser(browser) ?? "en";
       const input = { query, stored, browser };
       expect({ file, ...input, lang: bootLang(script, input) }).toEqual({
         file,

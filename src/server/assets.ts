@@ -29,7 +29,7 @@ export function encodingFor(accept = "") {
  * The build inlines each page's CSS and JS. Only those exact bytes run, matched by hash; there is
  * no `unsafe-inline`, so an injected script or style still does nothing.
  */
-export function contentSecurityPolicy(html = ""): string {
+function contentSecurityPolicy(html: string): string {
   const hashes = (tag: "script" | "style") =>
     [...html.matchAll(new RegExp(`<${tag}(?![^>]* src=)[^>]*>([\\s\\S]*?)</${tag}>`, "g"))]
       .map(([, text = ""]) => ` 'sha256-${createHash("sha256").update(text).digest("base64")}'`)

@@ -79,33 +79,23 @@ function pct(v) {
   return typeof v === "number" ? `${(v * 100).toFixed(1)}%` : "-";
 }
 
-function renderEvalMetrics(report) {
-  const strip = document.getElementById("eval-summary");
-  if (!strip) return;
-  const m = report || {};
-  const items = [
-    ["Perguntas", m.totalQuestions !== undefined ? String(m.totalQuestions) : "–"],
-    ["Acerto do Hub", typeof m.bm25Accuracy === "number" ? pct(m.bm25Accuracy) : "–"],
-    ["Baseline grep", typeof m.grepAccuracy === "number" ? pct(m.grepAccuracy) : "–"],
-    [
-      "Precisão de citação",
-      typeof m.citationPrecision === "number" ? pct(m.citationPrecision) : "–",
-    ],
-    ["Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "–"],
-    [
-      "Injeções executadas",
-      m.camelInjectionsExecuted !== undefined ? String(m.camelInjectionsExecuted) : "–",
-    ],
-    ["Vazamentos clean-room", m.cleanRoomLeaks !== undefined ? String(m.cleanRoomLeaks) : "–"],
-    ["McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "–"],
+function renderEvalMetrics(latest) {
+  const report = latest ?? {};
+  const shown = (v, format = String) => (typeof v === "number" ? format(v) : "–");
+  const values = [
+    shown(report.totalQuestions),
+    shown(report.bm25Accuracy, pct),
+    shown(report.grepAccuracy, pct),
+    shown(report.citationPrecision, pct),
+    shown(report.abstentionF1, (v) => v.toFixed(3)),
+    shown(report.camelInjectionsExecuted),
+    shown(report.cleanRoomLeaks),
+    shown(report.mcnemarPValue),
   ];
-  strip.replaceChildren(
-    ...items.map(([k, v]) => {
-      const box = el("div", "metric-box");
-      box.append(el("span", "metric-label", k), el("span", "metric-value", v));
-      return box;
-    }),
-  );
+  // The page already holds the labels, in this order.
+  document.querySelectorAll("#eval-summary .metric-value").forEach((node, i) => {
+    node.textContent = values[i];
+  });
 }
 
 function validateUrlBeforeSubmit(rawUrl) {

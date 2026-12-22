@@ -1,7 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import {
@@ -31,7 +29,7 @@ import {
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
-import { contentSecurityPolicy, createAssetSender, encodingFor } from "./assets.js";
+import { createAssetSender, encodingFor } from "./assets.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -71,14 +69,8 @@ function parsePublicOrigin(raw: string): { readonly origin: string; readonly hos
   return { origin: url.origin, host: url.host };
 }
 
-function resolveUiDir(): string | null {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [join(here, "..", "ui"), join(here, "..", "..", "src", "ui")];
-  for (const dir of candidates) {
-    if (existsSync(join(dir, "index.html"))) return dir;
-  }
-  return null;
-}
+/** The built pages, also when the server itself runs from source. */
+const UI_DIR = fileURLToPath(new URL("../../dist/ui", import.meta.url));
 
 /** Everything the build writes to dist/ui. Pages carry their own CSS and JS. */
 const STATIC_MIME: Readonly<Record<string, string>> = {
@@ -100,10 +92,20 @@ function applySecurityHeaders(res: ServerResponse): void {
 const WRITE_TOOLS = new Set(
   STUDIO_TOOL_MANIFEST.filter((tool) => !tool.annotations.readOnlyHint).map((tool) => tool.name),
 );
+/** What a write tool can also do without writing. */
+const READ_ACTIONS = new Set(["get", "list", "history", "diff", "list_drafts"]);
 
-function callsWriteTool(body: unknown): boolean {
-  const { method, params } = (body ?? {}) as { method?: unknown; params?: { name?: unknown } };
-  return method === "tools/call" && WRITE_TOOLS.has(String(params?.name));
+/** A refused call counts too, because an approval can fail after it has written. */
+function mayWrite(body: unknown): boolean {
+  const { method, params } = (body ?? {}) as {
+    method?: unknown;
+    params?: { name?: unknown; arguments?: { action?: unknown } | null };
+  };
+  return (
+    method === "tools/call" &&
+    WRITE_TOOLS.has(String(params?.name)) &&
+    !READ_ACTIONS.has(String(params?.arguments?.action))
+  );
 }
 
 function decodePathSegment(raw: string): string {
@@ -357,22 +359,11 @@ export async function startStudioHttpServer(
   const servePublicUi = options.publicUi === true;
   const org = options.orgDirectory;
 
-  // Member access can change at any time, from this process or from the CLI in another one.
-  // The directory generation says when: open streams are then re-resolved, so an offboarded
-  // member's stream ends and a narrowed grant stops delivering events.
-  let orgGeneration = org?.generation();
+  // Member access can change at any time, from this process or from the CLI in another one, and
+  // tokens expire on their own. Open streams are then re-resolved, so an offboarded member's
+  // stream ends and a narrowed grant stops delivering events.
   const syncOrgAccess = (): void => {
-    if (!org || sse.clientCount() === 0) return;
-    let current: number | undefined;
-    try {
-      current = org.generation();
-    } catch {
-      current = undefined;
-    }
-    if (current !== undefined && current !== orgGeneration) {
-      orgGeneration = current;
-    }
-    sse.revalidate();
+    if (org && sse.clientCount() > 0) sse.revalidate();
   };
   const sse: SseBroker = new SseBroker({ beforePublish: syncOrgAccess });
   const orgTimer = org
@@ -453,8 +444,7 @@ export async function startStudioHttpServer(
     return { hosts, origins };
   };
 
-  const uiDir = resolveUiDir();
-  const sendAsset = uiDir && createAssetSender(uiDir);
+  const sendAsset = createAssetSender(UI_DIR);
   const server = createServer(async (req, res) => {
     const replyJson = (
       status: number,
@@ -520,14 +510,6 @@ export async function startStudioHttpServer(
         }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
         applySecurityHeaders(res);
-        if (!sendAsset) {
-          res.setHeader("Content-Security-Policy", contentSecurityPolicy());
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(
-            "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Relembra Studio</title></head><body><h1>Relembra Studio</h1></body></html>",
-          );
-          return;
-        }
         if (!sendAsset(req, res, assetPath, STATIC_MIME[assetPath] ?? "application/octet-stream")) {
           replyJson(404, { error: "not_found" });
         }
@@ -640,7 +622,7 @@ export async function startStudioHttpServer(
         }
         const body = await readJsonBody(req);
         const rpcResp = await dispatcher.dispatch(body, principal);
-        if (callsWriteTool(body)) sse.announce();
+        if (mayWrite(body)) sse.announce();
         if (rpcResp === null) {
           applySecurityHeaders(res);
           res.writeHead(202, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });

@@ -288,6 +288,8 @@ const consoleFlow = (width) =>
     await click("#purge-cancel-btn");
     await settle();
     await navigate("overview");
+    // Captured while this area was hidden.
+    await page.locator("#overview-recent").getByText("Test note", { exact: true }).waitFor();
     await settle();
 
     const paint = await page.evaluate(
@@ -498,6 +500,21 @@ const liveFlow = (width) =>
     await count(2);
     await assertStill("reconnect");
 
+    // A restart that found the clock set back numbers events below what the page already read.
+    await page.route(
+      "**/api/events?*",
+      (request) =>
+        request.fulfill({
+          contentType: "text/event-stream",
+          body: "id: 1\nevent: snapshot\ndata: null\n\n",
+        }),
+      { times: 1 },
+    );
+    const reread = page.waitForRequest("**/api/overview");
+    for (const socket of sockets) socket.destroy();
+    await reread;
+    await page.locator('#sse-indicator[data-state="online"]').waitFor({ state: "attached" });
+
     const opened = page.waitForResponse("**/api/inbox");
     await navigate("inbox");
     await (await opened).finished();
@@ -566,11 +583,32 @@ const englishFlow = () =>
 
 /** Off loopback, a link never signs anyone in, and an owner token never leaves the browser. */
 const tokenFlow = () =>
-  withStudio({ width: 1440, seeds: 0 }, async ({ page, srv, token }) => {
+  withStudio({ width: 1440, seeds: 0 }, async (studio) => {
+    const { page, srv, token, errors, requests, navigate } = studio;
+    const submit = async (value) => {
+      await page.fill("#bearer-token-input", value);
+      await page.click("#auth-form button[type=submit]");
+    };
+    const signedIn = () => page.locator("#stat-artifacts").filter({ hasText: /[0-9]/ }).waitFor();
+    const panels = Promise.withResolvers();
+    await page.route("**/panels.js", async (route) => {
+      await panels.promise;
+      await route.continue();
+    });
     // A path that starts with two slashes looks like another host to a relative URL.
     await page.goto(`${srv.url}//elsewhere/#token=${token}`);
-    await page.locator("#stat-artifacts").filter({ hasText: /[0-9]/ }).waitFor();
+    await signedIn();
     assert.equal(await page.evaluate(() => location.hash), "", "the token stayed in the address");
+
+    // This action waits for its code. The next session must not run it.
+    await page.evaluate(() => document.getElementById("btn-run-eval").click());
+    await page.click("#btn-sign-out");
+    await submit(token);
+    await signedIn();
+    panels.resolve();
+    await navigate("eval");
+    await page.waitForResponse("**/api/eval/runs*");
+    assert(!requests.some(([, path]) => path === "/api/eval/run"), "an old action ran");
 
     const publicUrl = "https://studio.example.test";
     const sent = [];
@@ -581,10 +619,6 @@ const tokenFlow = () =>
       if (pathname.startsWith("/api/")) await route.fulfill({ json: {} });
       else await route.fulfill({ response: await route.fetch({ url: srv.url + pathname }) });
     });
-    const submit = async (value) => {
-      await page.fill("#bearer-token-input", value);
-      await page.click("#auth-form button[type=submit]");
-    };
     // Someone else's member token in a link would sign the reader into that account.
     await page.goto(`${publicUrl}/#token=${generateCsprngToken("rsm")}`);
     await page.locator("#auth-form").waitFor();
@@ -600,6 +634,21 @@ const tokenFlow = () =>
     await first.response();
 
     assert.deepEqual([...new Set(sent)], [`Bearer ${member}`]);
+
+    // Revoked right after /api/me accepted it: the stream says no before that answer arrives.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(publicUrl);
+    const refused = page.waitForResponse("**/api/events?*");
+    await page.route("**/api/events?*", (route) => route.fulfill({ status: 401, json: {} }));
+    await page.route("**/api/me", async (route) => {
+      await (await refused).finished();
+      await page.waitForTimeout(300);
+      await route.fulfill({ json: { id: "member", readable: [], writable: [] } }).catch(() => {});
+    });
+    await submit(member);
+    await page.locator("#err-token").waitFor();
+    assert.equal(await page.getAttribute("body", "data-session"), "offline");
+    assert.deepEqual(errors.splice(0), [[401, "/api/events"]]);
     console.log(JSON.stringify({ flow: "token", ok: true }));
   });
 

@@ -127,12 +127,11 @@ export function setFieldError(inputId, errId, message) {
       errEl.textContent = message;
       errEl.hidden = false;
     }
-    return false;
+    return;
   }
   input?.removeAttribute("aria-invalid");
   if (errEl) {
     errEl.textContent = "";
     errEl.hidden = true;
   }
-  return true;
 }

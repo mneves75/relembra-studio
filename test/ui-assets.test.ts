@@ -56,7 +56,7 @@ test("static UI negotiates smaller, byte-equivalent bodies and revalidates on lo
         compressed = 0;
       for (const path of ["/", "/panels.js", "/doc-inspector.css"]) {
         const source = readFileSync(
-          new URL(`../src/ui${path === "/" ? "/index.html" : path}`, import.meta.url),
+          new URL(`../dist/ui${path === "/" ? "/index.html" : path}`, import.meta.url),
         );
         const plain = await download(url + path, "br;q=0, gzip;q=0");
         expect(plain.status).toBe(200);
@@ -326,6 +326,31 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
       expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session A note");
       expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session B concurrent note");
       expect(Number(snapFinal.headers["x-event-seq"])).toBeGreaterThanOrEqual(seqAfterB);
+
+      // Over MCP, a write moves the number and a read through the same tool does not.
+      const callDoc = async (args: Record<string, unknown>) => {
+        await download(`${url}/mcp`, "identity", undefined, {
+          method: "POST",
+          token: tokenA,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "kb_doc", arguments: args },
+          }),
+        });
+        const after = await download(`${url}/api/inbox`, "identity", undefined, { token: tokenA });
+        return Number(after.headers["x-event-seq"]);
+      };
+      const seqAfterList = await callDoc({ action: "list" });
+      expect(seqAfterList).toBe(Number(snapFinal.headers["x-event-seq"]));
+      const draft = {
+        scope: scopes[0],
+        docPath: "guide.md",
+        text: "Draft",
+        whySaved: "Sequence check",
+      };
+      expect(await callDoc({ action: "propose_draft", ...draft })).toBeGreaterThan(seqAfterList);
 
       sseController.abort();
       await reader.cancel().catch(() => {});

@@ -22,6 +22,15 @@ const MAX_RETRY_MS = 30_000;
 /** The server pings every 20 s. Two missed pings mean a dead socket the browser has not noticed. */
 const SILENCE_MS = 45_000;
 
+/** A dead socket never answers and never fails, so every wait for the server has a limit. */
+function beforeSilence<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const silence = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("stream silent")), SILENCE_MS);
+  });
+  return Promise.race([work, silence]).finally(() => clearTimeout(timer));
+}
+
 async function readFrames(
   body: ReadableStream<Uint8Array>,
   onFrame: (frame: string) => void,
@@ -29,22 +38,12 @@ async function readFrames(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  try {
-    for (;;) {
-      let silence: ReturnType<typeof setTimeout> | undefined;
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<never>((_, reject) => {
-          silence = setTimeout(() => reject(new Error("stream silent")), SILENCE_MS);
-        }),
-      ]).finally(() => clearTimeout(silence));
-      if (chunk.done) return;
-      const frames = (buffer + decoder.decode(chunk.value, { stream: true })).split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) onFrame(frame);
-    }
-  } finally {
-    void reader.cancel().catch(() => {});
+  for (;;) {
+    const chunk = await beforeSilence(reader.read());
+    if (chunk.done) return;
+    const frames = (buffer + decoder.decode(chunk.value, { stream: true })).split("\n\n");
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) onFrame(frame);
   }
 }
 
@@ -63,13 +62,19 @@ export function startLiveStream(options: LiveStreamOptions): LiveStream {
 
   /** One connection, from request to end. Returns false when the server refused the credential. */
   const connect = async (): Promise<boolean> => {
-    const response = await options.open(signal);
-    if (signal.aborted) return true;
-    if (response.status === 401 || response.status === 403) return false;
-    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-    options.onState("live");
-    await readFrames(response.body, onFrame);
-    return true;
+    const attempt = new AbortController();
+    try {
+      const response = await beforeSilence(options.open(AbortSignal.any([signal, attempt.signal])));
+      if (signal.aborted) return true;
+      if (response.status === 401 || response.status === 403) return false;
+      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+      options.onState("live");
+      await readFrames(response.body, onFrame);
+      return true;
+    } finally {
+      // Whatever ended this attempt, its socket must not stay open next to the following one.
+      attempt.abort();
+    }
   };
 
   const run = async (): Promise<void> => {
@@ -83,9 +88,12 @@ export function startLiveStream(options: LiveStreamOptions): LiveStream {
       }
       options.onState("waiting");
       await new Promise<void>((resolve) => {
-        wake = resolve;
         // Spread the retries of many tabs after one server restart.
-        setTimeout(resolve, retryMs * (0.5 + Math.random() / 2));
+        const timer = setTimeout(resolve, retryMs * (0.5 + Math.random() / 2));
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
       });
       retryMs = Math.min(retryMs * 2, MAX_RETRY_MS);
     }

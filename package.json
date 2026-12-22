@@ -31,7 +31,7 @@
     "lint": "biome check --error-on-warnings .",
     "test": "bun test --parallel=4 --timeout 20000",
     "test:node": "env -u NODE_OPTIONS node --test test/node-smoke.test.mjs",
-    "dev": "bun run src/cli/main.ts",
+    "dev": "bun run build && bun run src/cli/main.ts",
     "measure:ci": "UI_SEED_COUNT=100 node scripts/measure-ui.mjs 1",
     "measure:ui": "node scripts/measure-ui.mjs",
     "build:site": "bun scripts/build-site.mjs",

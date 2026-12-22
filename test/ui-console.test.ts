@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -29,7 +29,7 @@ const UI_ASSETS: ReadonlyArray<readonly [string, string]> = [
   ["/manual-en.js", "application/javascript"],
 ];
 
-/** The console is one page in three files: boot, live stream and the panels loaded on demand. */
+/** Every script the console page can run. */
 const consoleSource = () =>
   ["app.js", "live-stream.ts", "panels.js", "doc-inspector.js"]
     .map((name) => readFileSync(join(uiDir, name), "utf8"))
@@ -373,15 +373,15 @@ describe("console markup contract", () => {
     }
   });
 
-  test("pages refer only to files the build can inline or serve, with no inline script or style", () => {
+  test("built pages refer only to served files, and sources have no inline script or style", () => {
+    const served = UI_ASSETS.map(([path]) => path);
+    for (const page of ["index.html", "manual.html"]) {
+      const built = readFileSync(join(root, "dist", "ui", page), "utf8");
+      const refs = [...built.matchAll(/(?:src|href)="(\/[^"#?]*)"/g)].map((m) => m[1] as string);
+      expect(refs.length).toBeGreaterThan(0);
+      for (const ref of refs) expect(served).toContain(ref);
+    }
     for (const html of [indexHtml, manualHtml]) {
-      const refs = [...html.matchAll(/(?:src|href)="(\/[^"#?]*)"/g)].map((m) => m[1] as string);
-      expect(refs.length).toBeGreaterThan(2);
-      for (const ref of refs)
-        expect({ ref, found: existsSync(join(uiDir, ref === "/" ? "index.html" : ref)) }).toEqual({
-          ref,
-          found: true,
-        });
       expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
       expect(html).not.toMatch(/<style[\s>]/);
       expect(html).not.toMatch(/\sstyle="/);
