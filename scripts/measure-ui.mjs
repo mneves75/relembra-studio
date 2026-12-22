@@ -38,6 +38,15 @@ const OWNER = {
   actorKind: "human",
   provenance: { agent: "fixture", harness: "browser", model: "fixture", host: "local" },
 };
+const AGENT = {
+  ...OWNER,
+  id: "agent",
+  owned: [],
+  promotable: [],
+  pinnable: [],
+  trustCeiling: "agent",
+  actorKind: "agent",
+};
 
 const webArticle = (url, title) => ({
   scope: SCOPES[0],
@@ -82,7 +91,7 @@ function observeShifts() {
 }
 
 /** Start one Studio and one slow page, run `flow`, and require a page without errors. */
-async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) {
+async function withStudio({ width, seeds = seedCount, locale = "pt-BR", principal = OWNER }, flow) {
   const dir = mkdtempSync(join(tmpdir(), "studio-ui-"));
   const studioDb = openStudioDatabase({
     dbPath: join(dir, "studio.db"),
@@ -90,7 +99,7 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) 
   });
   const tokenStore = new TokenPolicyStore();
   const token = generateCsprngToken();
-  tokenStore.register(token, OWNER);
+  tokenStore.register(token, principal);
   const hub = new StudioHub({ studioDb });
   seed(hub, seeds);
   const srv = await startStudioHttpServer({ hub, tokenStore, host: "127.0.0.1", port: 0 });
@@ -125,7 +134,6 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) 
     const total = (key) => [...sockets].reduce((sum, socket) => sum + socket[key], 0);
     const studio = {
       page,
-      cdp,
       srv,
       token,
       sockets,
@@ -232,15 +240,13 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) 
 /** Every panel once, with byte, request and first-paint numbers. */
 const consoleFlow = (width) =>
   withStudio({ width }, async (studio) => {
-    const { page, cdp, srv, click, navigate, settle, checkpoints, requests } = studio;
-    // The panels load one second after the first render. On a slow runner that can land inside the
-    // boot window, so their response is reported apart from what the start needed.
-    const preload = { id: "", bytes: 0 };
-    cdp.on("Network.requestWillBeSent", ({ request, requestId }) => {
-      if (request.url === `${srv.url}/panels.js`) preload.id = requestId;
-    });
-    cdp.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
-      if (requestId === preload.id) preload.bytes = encodedDataLength;
+    const { page, click, navigate, settle, checkpoints, requests } = studio;
+    // The page asks for its panel code one second after the first render. On a slow runner that is
+    // before the start is measured, so the server gets the request only afterwards.
+    const booted = Promise.withResolvers();
+    await page.route("**/panels.js", async (route) => {
+      await booted.promise;
+      await route.continue();
     });
     await studio.open();
     assert.equal(
@@ -248,7 +254,7 @@ const consoleFlow = (width) =>
       seedCount === 100 ? "100+" : String(seedCount),
     );
     await studio.record();
-    const bootPreload = preload.bytes;
+    booted.resolve();
     const bootRequests = requests.filter(([, path]) => path !== "/panels.js").length;
     if (process.env.UI_SHOTS)
       await page.screenshot({ path: `${process.env.UI_SHOTS}/${width}.png` });
@@ -295,12 +301,10 @@ const consoleFlow = (width) =>
     const paint = await page.evaluate(
       () => performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
     );
-    console.log(
-      JSON.stringify({ flow: "console", width, seedCount, paint, bootPreload, checkpoints }),
-    );
+    console.log(JSON.stringify({ flow: "console", width, seedCount, paint, checkpoints }));
     const boot = checkpoints[0];
     const end = checkpoints.at(-1);
-    assert(bootRequests <= 4 && boot.sent + boot.received - bootPreload < 27000);
+    assert(bootRequests <= 4 && boot.sent + boot.received < 27000);
     // Nothing changed since the page last read it, so going back costs no request.
     assert.deepEqual(
       requests.filter(([step]) => step === "overview"),
@@ -532,6 +536,25 @@ const liveFlow = (width) =>
     console.log(JSON.stringify({ flow: "live", width, ok: true }));
   });
 
+/** Nobody but the owner is told about a write of unknown scope, so opening an area always asks. */
+const agentFlow = () =>
+  withStudio({ width: 1440, seeds: 0, principal: AGENT }, async (studio) => {
+    const { navigate, requests } = studio;
+    await studio.open();
+    await navigate("inbox");
+    await studio.writeNote("Announced to its readers");
+    await studio.note("Announced to its readers");
+    await navigate("overview");
+    await studio.settle();
+    const before = requests.length;
+    await studio.writeFromAnotherProcess("From another process");
+    await studio.page.waitForTimeout(2500);
+    assert.equal(requests.length, before, "an agent's page heard of a write of unknown scope");
+    await navigate("inbox");
+    await studio.note("From another process");
+    console.log(JSON.stringify({ flow: "agent", ok: true }));
+  });
+
 const manualFlow = (width) =>
   withStudio({ width, seeds: 0 }, async (studio) => {
     const { page, srv, click, checkpoints } = studio;
@@ -670,6 +693,7 @@ try {
     ...atEachWidth("live", liveFlow),
     ...atEachWidth("manual", manualFlow),
     ["english", englishFlow],
+    ["agent", agentFlow],
     ["token", tokenFlow],
     ["partial pages", () => checkPartialPages(browser)],
     ["partial pages, control", () => checkPartialPages(browser, { expectShifts: true })],

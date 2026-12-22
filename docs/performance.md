@@ -25,13 +25,16 @@ shared host differ more than the builds do. The new build was faster in all 12.
 | First contentful paint | 1,144 ms | 616 ms | -46% |
 | Overview data visible | 2,140 ms | 1,252 ms | -41% |
 
+These numbers are for the owner. An agent or a member is not told about writes of unknown scope, so
+their page asks each time an area opens and reads the overview once more after the stream opens.
+
 The goal was to halve the bytes. The full walk did not get there: most of what is left is the
 document itself, compressed once, and the API responses.
 
 `scripts/measure-ui.mjs` fails above 4 requests or 27,000 bytes for the first render, 60,000 bytes
 for the walk on an empty workspace, or 85,000 with 100 sources. It also fails on any layout shift,
-horizontal overflow, page error, or request from an idle page. On demand scripts that arrive during
-the first render are reported apart.
+horizontal overflow, page error, or request from an idle page. The panel code is held back until the
+first render is measured.
 
 ### What moved, and why
 

@@ -22,6 +22,7 @@ import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
+  isStudioOwner,
   LicenseFirewallError,
   type TokenPolicyStore,
   validateHostAndOrigin,
@@ -131,9 +132,7 @@ function trimmedString(body: Record<string, unknown>, key: string): string | und
 }
 
 function requireOwner(principal: StudioPrincipal): void {
-  if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-    throw new ScopeDeniedError("own");
-  }
+  if (!isStudioOwner(principal)) throw new ScopeDeniedError("own");
 }
 
 function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
@@ -451,10 +450,6 @@ export async function startStudioHttpServer(
       body: unknown,
       extraHeaders?: Readonly<Record<string, string>>,
     ) => sendJson(res, status, body, extraHeaders, req.headers["accept-encoding"]);
-    const replySnapshotJson = (load: () => unknown) => {
-      const snapshotSeq = sse.currentSeq();
-      replyJson(200, load(), { "X-Event-Seq": String(snapshotSeq) });
-    };
     try {
       const rawHost = req.headers["host"];
       const viaPublic =
@@ -604,6 +599,11 @@ export async function startStudioHttpServer(
         res.end(JSON.stringify({ error: "unauthorized" }));
         return;
       }
+      const replySnapshotJson = (load: () => unknown) => {
+        // Taken before the read, so a write in between makes the page read again.
+        const seq = sse.seqFor(principal);
+        replyJson(200, load(), seq === undefined ? undefined : { "X-Event-Seq": String(seq) });
+      };
 
       if (method === "POST" && pathname === "/mcp") {
         const headerProto = req.headers["mcp-protocol-version"];

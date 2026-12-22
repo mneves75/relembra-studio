@@ -301,6 +301,11 @@ export function isCleanRoomVisible(
   return itemKind === "github_release";
 }
 
+/** The person who runs this Studio, as opposed to an agent or a directory member. */
+export function isStudioOwner(principal: StudioPrincipal): boolean {
+  return principal.actorKind === "human" && principal.trustCeiling === "owner";
+}
+
 export function canPrincipalViewJob(
   principal: StudioPrincipal,
   scope: string,

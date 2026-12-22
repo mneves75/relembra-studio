@@ -326,6 +326,10 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             headers: { Authorization: `Bearer ${token}` },
             signal: ownerSseAc.signal,
           });
+          const agentSignals = await fetch(`${srv.url}/api/events?view=signals`, {
+            headers: { Authorization: `Bearer ${agentToken}` },
+            signal: agentSseAc.signal,
+          });
           const readStreamFor = async (resp: Response, durationMs: number): Promise<string> => {
             const rdr = resp.body?.getReader();
             if (!rdr) return "";
@@ -381,10 +385,18 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(agentIngestResp.status).toBe(201);
           const agentIngestBody = (await agentIngestResp.json()) as { job: { taskId: string } };
 
-          const [agentSseData, ownerSseData, signalData] = await Promise.all([
+          // A change with no scope of its own is announced to the owner alone.
+          const unscoped = await fetch(`${srv.url}/api/purge/resume`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          expect(unscoped.status).toBe(200);
+
+          const [agentSseData, ownerSseData, signalData, agentSignalData] = await Promise.all([
             readStreamFor(agentSse, 300),
             readStreamFor(ownerSse, 300),
             readStreamFor(signals, 300),
+            readStreamFor(agentSignals, 300),
           ]);
           agentSseAc.abort();
           ownerSseAc.abort();
@@ -394,9 +406,24 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(agentSseData).toContain(agentIngestBody.job.taskId);
           expect(signalData).toMatch(/^id: \d+\nevent: snapshot\ndata: null\n\n/);
           expect(signalData).toContain("event: upsert\ndata: null\n\n");
-          expect(signalData.match(/^event:/gm)?.length).toBe(
-            ownerSseData.match(/^event:/gm)?.length,
-          );
+          const eventsIn = (text: string) => text.match(/^event:/gm)?.length ?? 0;
+          expect(eventsIn(signalData)).toBe(eventsIn(ownerSseData) + 1);
+
+          // Neither the count, the numbers nor a snapshot tells an agent that others were active.
+          const agentEvents = eventsIn(agentSseData);
+          expect(eventsIn(agentSignalData)).toBe(agentEvents);
+          for (const stream of [agentSseData, agentSignalData])
+            expect(Array.from(stream.matchAll(/^id: (\d+)$/gm), ([, id]) => Number(id))).toEqual(
+              Array.from({ length: agentEvents }, (_, index) => index + 1),
+            );
+          const numberFor = async (bearer: string) =>
+            (
+              await fetch(`${srv.url}/api/inbox`, {
+                headers: { Authorization: `Bearer ${bearer}` },
+              })
+            ).headers.get("x-event-seq");
+          expect(await numberFor(token)).toMatch(/^\d+$/);
+          expect(await numberFor(agentToken)).toBeNull();
           expect(signalData.length).toBeLessThan(ownerSseData.length / 2);
 
           // 11. SEC-18: Owner security audit trail records denied/launch/policy events without leaking tokens

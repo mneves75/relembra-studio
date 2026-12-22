@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { StudioHub } from "../db/hub.js";
-import { canPrincipalViewJob } from "../security/policy.js";
+import { canPrincipalViewJob, isStudioOwner } from "../security/policy.js";
 import type { StudioPrincipal } from "../types.js";
 
 export interface SseEventMessage {
@@ -22,6 +22,7 @@ interface SseClient {
   readonly res: ServerResponse;
   principal: StudioPrincipal;
   readonly resolve: SsePrincipalResolver | undefined;
+  frames: number;
 }
 
 export interface SseBrokerOptions {
@@ -37,11 +38,15 @@ export class SseBroker {
    * Starts at the clock so numbers keep growing across restarts, and a page that reconnects can
    * compare them with what it already read. If the clock went back, the page sees a lower number
    * and reads again. See LiveStream in docs/formal/README.md.
+   *
+   * It counts every scope, so only the owner sees it. Anyone else could tell from the gaps that
+   * others were active: their streams number their own frames, and their reads carry no number.
    */
   private seq = Date.now();
 
-  currentSeq(): number {
-    return this.seq;
+  /** The number a read may carry. A page without one never takes an earlier read for current. */
+  seqFor(principal: StudioPrincipal): number | undefined {
+    return isStudioOwner(principal) ? this.seq : undefined;
   }
 
   constructor(options: SseBrokerOptions = {}) {
@@ -77,7 +82,7 @@ export class SseBroker {
       "X-Accel-Buffering": "no",
     });
 
-    const client: SseClient = { id, res, principal, resolve, view };
+    const client: SseClient = { id, res, principal, resolve, view, frames: 0 };
     this.clients.set(id, client);
 
     const snapshot =
@@ -92,7 +97,7 @@ export class SseBroker {
             policies: hub.listScopePolicies(principal),
           };
     // The number tells the client which earlier events this stream will never send.
-    this.sendRaw(client, "snapshot", snapshot, this.seq);
+    this.sendRaw(client, "snapshot", snapshot);
 
     res.on("close", () => {
       this.clients.delete(id);
@@ -127,7 +132,7 @@ export class SseBroker {
 
   publish(msg: SseEventMessage): void {
     this.beforePublish?.();
-    const seq = ++this.seq;
+    this.seq++;
     for (const client of this.clients.values()) {
       let allowed = false;
       if (msg.ownerOnly === true) {
@@ -151,28 +156,29 @@ export class SseBroker {
                 entityKind: msg.entityKind,
                 data: msg.data,
               },
-          seq,
         );
       }
     }
   }
 
   /**
-   * Something changed that has no event of its own, such as a write by another process. Only the
-   * streams that carry numbers alone hear about it, so it names no scope and no entity.
+   * Something changed that has no event of its own, such as a write by another process. Its scope
+   * is unknown, so only the owner's page hears about it.
    */
   announce(): void {
     this.beforePublish?.();
-    const seq = ++this.seq;
+    this.seq++;
     for (const client of this.clients.values()) {
-      if (client.view === "signals") this.sendRaw(client, "upsert", null, seq);
+      if (client.view === "signals" && isStudioOwner(client.principal))
+        this.sendRaw(client, "upsert", null);
     }
   }
 
-  private sendRaw(client: SseClient, event: string, data: unknown, seq?: number): void {
+  private sendRaw(client: SseClient, event: string, data: unknown): void {
+    client.frames++;
+    const id = this.seqFor(client.principal) ?? client.frames;
     try {
-      const prefix = seq !== undefined ? `id: ${seq}\n` : "";
-      client.res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      client.res.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     } catch {
       this.clients.delete(client.id);
     }

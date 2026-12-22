@@ -13,13 +13,13 @@ The console starts from one document, keeps its live updates after a dropped con
 
 ### Added
 
-- `docs/formal/LiveStream.tla` models the stream between server and page. Its four controls each bring back one way of losing an update.
+- `docs/formal/LiveStream.tla` models the stream between server and page, for the owner and for everyone else. Its five controls each bring back one way of losing an update.
 - The build inlines each page's CSS and JS. The Content Security Policy allows those exact bytes by SHA-256 hash and still has no `unsafe-inline`.
 - Browser checks now cover reconnection, writes missed before the subscription, writes by another process, sign-in tokens off loopback, a token revoked during sign-in, and pages that arrive in pieces.
 
 ### Changed
 
-- The first render needs 4 requests instead of 7 and 22% fewer bytes. Panel code loads after it. An area that nothing changed opens again without a request.
+- The first render needs 4 requests instead of 7 and 22% fewer bytes. Panel code loads after it. For the owner, an area that nothing changed opens again without a request.
 - Pages reconnect to the live stream on their own and read only what they missed.
 - Every pressed control answers, with reduced motion too. Tabs and the manual index switch at once, and dialogs close faster than they open.
 - CI runs tests, console and guide as three jobs.
@@ -28,7 +28,8 @@ The console starts from one document, keeps its live updates after a dropped con
 
 ### Fixed
 
-- The live stream never reconnected after a drop. A write between the first read and the subscription, by another process, or over MCP never reached an open page.
+- The live stream never reconnected after a drop. A write between the first read and the subscription, by another process, or over MCP never reached an open page. The owner's page now hears of writes by another process or over MCP. Other pages find them when an area opens.
+- `X-Event-Seq` and the stream's event numbers counted every scope, so an agent or a member could tell from the gaps that others were active. Only the owner receives them now.
 - Submitting the capture form twice in a row stored the capture twice.
 - `main` could shift the top bar when Chrome painted a page that was still arriving. English readers saw the Portuguese page first.
 - Evidence cards ran up to 234 px off a phone screen. Counts of one read as plurals. The queue showed raw error class names.

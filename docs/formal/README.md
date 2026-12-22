@@ -14,11 +14,12 @@ for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle Membe
     everystate -workers 1 -config "$control" "$file.tla" || result=$?
     expected=12
     case "$control" in
-      docs/formal/SnapshotCoverage-stale.cfg|docs/formal/SitePreferences-retroactive-clear.cfg|docs/formal/SiteSimulator-agent-promote.cfg|docs/formal/LiveStream-old-count.cfg) expected=13 ;;
+      docs/formal/SnapshotCoverage-stale.cfg|docs/formal/SitePreferences-retroactive-clear.cfg|docs/formal/SiteSimulator-agent-promote.cfg|docs/formal/LiveStream-old-count.cfg|docs/formal/LiveStream-member-numbered.cfg) expected=13 ;;
     esac
     test "$result" = "$expected" || exit 1
   done
 done
+everystate -workers 1 -config docs/formal/LiveStreamMember.cfg docs/formal/LiveStream.tla || exit 1
 env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 ```
 
@@ -35,6 +36,7 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | SitePreferences | Two-state theme pin vs OS shifts + query > storage > browser language precedence (`src/site/logic.ts`, `site/assets/boot.js`, `src/ui/theme-init.js`) | 540 / 108 | 3 | Buggy OS handler clears explicit pin (`NoUnexpectedClear`, exit 13); click desyncs `htmlLang` from query/storage (`LangMatchesPrecedence`, exit 12) |
 | SiteSimulator | Client-side second-brain simulator capture, draft isolation, agent scope boundary & owner-only actions (`src/site/logic.ts`) | 204 / 40 | 6 | Agent promotes candidate (`NoAgentPromote`, exit 13); draft leaks into keyword search (`DraftNeverInSearch`, exit 12) |
 | LiveStream | One resource, three writes, two faults: a dropped stream, a failed read, or a restart that can also find the clock set back | 1,114,608 / 249,333 | 25 | Ignore the snapshot number, restart the count, or trust a read from before the clock went back: the page stays stale (`NoLostUpdate`). Trust the last number while disconnected: an area opens without asking (`OfflineShowReads`, exit 13) |
+| LiveStream, not the owner | The same page for an agent or a member, who is not told about writes of unknown scope | 1,401,015 / 290,115 | 24 | Give its reads a number: an area opens without asking (`OpenReads`, exit 13) |
 
 [TLA-ts](https://tla-ts.com/llms.txt) 0.0.21 is a second, independent checker. It gave the same
 verdict for all 11 models and their controls. It also explored the TypeScript of the theme toggle
@@ -116,7 +118,7 @@ references for both earlier and newer bridges. The HTTP regression in
 | Member lifetime | Issued → active → idle-expired, absolute-expired or revoked | At either deadline the member token is inactive. Passive stream checks never renew the idle deadline. |
 | Temporary grants | Issued → consumed or expired | Launch codes in `src/server/http.ts` and attachment tickets in `StudioHub` are one-use, with separate deadlines. |
 | Capture envelopes | Sealed → committed or discarded on rollback → shredded on purge | `ingestExtractedArtifact` tracks newly created envelope IDs so rollback only shreds files from that failed transaction. |
-| Stream, server | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. A change without an event of its own calls `announce()`, which sends a number and names no scope. |
+| Stream, server | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. A change of unknown scope calls `announce()`, which only the owner hears. The global number goes to the owner alone. Other streams number their own frames, and their reads carry no number. |
 | Stream, page | Connecting → live → waiting → connecting, or refused | `src/ui/live-stream.ts` retries with backoff and treats 45 s of silence as a dead connection. A refused token ends the session, also during sign-in. |
 | MCP input | Accumulating → dispatch or discard until newline → resume, EOF → drain | `src/mcp/stdio.ts` bounds frames and tracks outstanding requests. Notifications have no response. |
 | UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. An area is read again only when its last read is older than the last event number. An action that waits for its code is dropped if the session changes. The visible panel owns its badge during refresh. |

@@ -43,6 +43,7 @@ planted back.
 | The overview shows old data after a capture in another area | `console` |
 | Two submits store two captures | `interaction` |
 | An action that waited for its code runs in the next session | `token` |
+| An agent's page hears that someone wrote in a scope it cannot read, or misses such a write when an area opens | `agent`, and the stream check in `test/http-security.test.ts` |
 | A token revoked during sign-in leaves a session open without updates | `token` |
 | An owner token leaves the browser off loopback, or a link signs a reader in | `token` |
 | A page that arrives in pieces moves | `partial pages` |

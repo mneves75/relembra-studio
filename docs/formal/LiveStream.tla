@@ -1,11 +1,11 @@
 ----------------------------- MODULE LiveStream -----------------------------
 EXTENDS Naturals, Sequences
-CONSTANTS UseSnapshot, CountSurvivesRestart, TrustOldCount, ForgetAhead
-VARIABLES version, seq,
+CONSTANTS UseSnapshot, CountSurvivesRestart, TrustOldCount, ForgetAhead, HearsAll, Numbered
+VARIABLES version, heard, seq,
           conn, wire, known,
           visible, shown, cover, pending, read, dirty, booted, failed,
           faults
-stored == <<version, seq>>
+stored == <<version, heard, seq>>
 stream == <<conn, wire, known>>
 screen == <<visible, shown, cover, pending, read, dirty, booted, failed>>
 vars == <<stored, stream, screen, faults>>
@@ -13,6 +13,9 @@ vars == <<stored, stream, screen, faults>>
 \* version counts stored writes. seq numbers the events of every server run.
 \* wire holds the undelivered frames of one stream. known is the last number it delivered.
 \* The rest is one resource in a panel that can be hidden and shown again.
+\* The owner hears every write (HearsAll) and every read carries its number (Numbered). Another
+\* principal misses writes of unknown scope, so its reads carry none, which counts as zero. heard is
+\* the last version announced to this page.
 Writes == 3
 Unknown == 999
 Start == 100
@@ -24,15 +27,19 @@ Request(needed) == /\ read' = IF needed /\ read = None THEN Sent ELSE read
 
 \* The first read and the subscription leave together.
 Init ==
-  /\ version = 0 /\ seq = Start
+  /\ version = 0 /\ heard = 0 /\ seq = Start
   /\ conn = "connecting" /\ wire = <<>> /\ known = Unknown
   /\ visible = TRUE /\ shown = 0 /\ cover = 0 /\ pending = 0
   /\ read = Sent /\ dirty = FALSE /\ booted = FALSE /\ failed = FALSE /\ faults = 0
 
 Write ==
-  /\ version < Writes /\ version' = version + 1 /\ seq' = seq + 1
+  /\ version < Writes /\ version' = version + 1 /\ seq' = seq + 1 /\ heard' = version + 1
   /\ wire' = IF conn = "live" THEN Append(wire, [kind |-> "event", seq |-> seq + 1]) ELSE wire
   /\ UNCHANGED <<conn, known, screen, faults>>
+
+WriteUnheard ==
+  /\ ~HearsAll /\ version < Writes /\ version' = version + 1
+  /\ UNCHANGED <<heard, seq, stream, screen, faults>>
 
 Subscribe ==
   /\ conn = "connecting" /\ conn' = "live"
@@ -54,7 +61,7 @@ Lose(restart) ==
   /\ LET fails == CountSurvivesRestart /\ seq' < seq /\ read # None IN
        /\ read' = (IF fails THEN None ELSE read) /\ dirty' = (dirty /\ ~fails)
        /\ booted' = (booted \/ fails) /\ failed' = (failed \/ fails)
-  /\ UNCHANGED <<version, visible, shown, cover, pending>>
+  /\ UNCHANGED <<version, heard, visible, shown, cover, pending>>
 
 \* A snapshot frame says which events this stream will never send. No read is ahead of its server, so
 \* one with a higher number predates the restart and counts for nothing.
@@ -88,7 +95,8 @@ Answer ==
   /\ UNCHANGED <<stored, stream, visible, shown, cover, pending, dirty, booted, failed, faults>>
 
 Render ==
-  /\ read.at = "client" /\ shown' = read.version /\ cover' = read.seq
+  /\ read.at = "client" /\ shown' = read.version
+  /\ cover' = IF Numbered THEN read.seq ELSE 0
   /\ read' = (IF dirty THEN Sent ELSE None) /\ dirty' = FALSE
   /\ booted' = TRUE /\ failed' = FALSE
   /\ UNCHANGED <<stored, stream, visible, pending, faults>>
@@ -100,12 +108,14 @@ Fail ==
   /\ booted' = TRUE /\ failed' = ~dirty
   /\ UNCHANGED <<stored, stream, visible, shown, cover, pending>>
 
-Next == Write \/ Subscribe \/ Retry \/ (\E restart \in BOOLEAN : Lose(restart))
+Next == Write \/ WriteUnheard \/ Subscribe \/ Retry \/ (\E restart \in BOOLEAN : Lose(restart))
         \/ Deliver \/ Refresh \/ Hide \/ Show \/ Answer \/ Render \/ Fail
 Spec == Init /\ [][Next]_vars
 
 Quiet == visible /\ conn = "live" /\ wire = <<>> /\ pending = 0 /\ read = None /\ ~failed
-NoLostUpdate == Quiet => shown = version
+NoLostUpdate == Quiet => shown >= heard
 \* Reopening an area while the connection is down must ask the server.
 OfflineShowReads == [][(~visible /\ visible' /\ conn = "waiting") => read' # None]_vars
+\* A page that can miss a write asks the server every time an area opens.
+OpenReads == [][(~visible /\ visible') => read' # None]_vars
 =============================================================================
