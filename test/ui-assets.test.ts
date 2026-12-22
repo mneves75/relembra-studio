@@ -54,7 +54,7 @@ test("static UI negotiates smaller, byte-equivalent bodies and revalidates on lo
     try {
       let raw = 0,
         compressed = 0;
-      for (const path of ["/", "/app.js", "/styles.css", "/theme-init.js"]) {
+      for (const path of ["/", "/panels.js", "/doc-inspector.css"]) {
         const source = readFileSync(
           new URL(`../src/ui${path === "/" ? "/index.html" : path}`, import.meta.url),
         );

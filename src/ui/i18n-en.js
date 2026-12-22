@@ -46,7 +46,7 @@ const EXACT = new Map([
   ["Membro da empresa", "Company member"],
   ["Agente MCP", "MCP agent"],
   ["Ao vivo", "Live"],
-  ["Conectando", "Connecting"],
+  ["Sem sinal", "No signal"],
   ["Offline", "Offline"],
   ["Entrar", "Sign in"],
   ["Atualizar", "Refresh"],

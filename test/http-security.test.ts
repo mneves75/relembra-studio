@@ -392,7 +392,7 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(ownerSseData).toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).not.toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).toContain(agentIngestBody.job.taskId);
-          expect(signalData).toStartWith("event: snapshot\ndata: null\n\n");
+          expect(signalData).toMatch(/^id: \d+\nevent: snapshot\ndata: null\n\n/);
           expect(signalData).toContain("event: upsert\ndata: null\n\n");
           expect(signalData.match(/^event:/gm)?.length).toBe(
             ownerSseData.match(/^event:/gm)?.length,

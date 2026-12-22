@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -175,15 +176,20 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
 
         const htmlRes = await fetch(`${baseUrl}/`);
         expect(htmlRes.status).toBe(200);
-        expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+        const policy = htmlRes.headers.get("content-security-policy") ?? "";
         const htmlText = await htmlRes.text();
+        // The built page is self-contained, and only its own inline blocks may run.
+        const inline = [...htmlText.matchAll(/<(script|style)[^>]*>([\s\S]*?)<\/\1>/g)];
+        expect(inline.length).toBeGreaterThanOrEqual(3);
+        for (const [, , text = ""] of inline)
+          expect(policy).toContain(
+            `'sha256-${createHash("sha256").update(text).digest("base64")}'`,
+          );
+        expect(policy).not.toContain("unsafe-inline");
         expect(htmlText).toContain('<meta name="color-scheme" content="light dark"/>');
         expect(htmlText).toContain('role="tablist"');
 
-        const cssRes = await fetch(`${baseUrl}/styles.css`);
-        expect(cssRes.status).toBe(200);
-        const jsRes = await fetch(`${baseUrl}/app.js`);
-        expect(jsRes.status).toBe(200);
+        expect((await fetch(`${baseUrl}/panels.js`)).status).toBe(200);
 
         const artRes = await fetch(`${baseUrl}/api/artifacts`, {
           headers: { Authorization: `Bearer ${token}` },

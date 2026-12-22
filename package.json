@@ -26,7 +26,7 @@
     }
   },
   "scripts": {
-    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs && bun build --minify --target browser --root src/ui --external /doc-inspector.js --external /i18n-en.js --external /manual-en.js src/ui/app.js src/ui/doc-inspector.js src/ui/doc-inspector.css src/ui/i18n-en.js src/ui/manual-en.js src/ui/theme-init.js src/ui/styles.css src/ui/manual.js src/ui/manual.css --outdir dist/ui",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && bun scripts/build-assets.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
     "test": "bun test --parallel=4 --timeout 20000",

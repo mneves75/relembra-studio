@@ -9,6 +9,7 @@ import { openStudioDatabase } from "../dist/db/database.js";
 import { StudioHub } from "../dist/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../dist/security/policy.js";
 import { startStudioHttpServer } from "../dist/server/http.js";
+import { checkPartialPages } from "./partial-page.mjs";
 
 const seedCount = Number(process.env.UI_SEED_COUNT ?? 0);
 assert(Number.isInteger(seedCount) && seedCount >= 0 && seedCount <= 100);
@@ -154,7 +155,14 @@ async function measure(width, run) {
     page.on("response", (r) => {
       if (!r.ok()) errors.push([r.status(), new URL(r.url()).pathname]);
     });
-    cdp.on("Network.requestWillBeSent", ({ request }) => {
+    // The on-demand panels load one second after the first render. On a slow runner that can land
+    // inside the boot window, so their response is reported apart from what the start needed.
+    const preload = { id: "", bytes: 0 };
+    cdp.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
+      if (requestId === preload.id) preload.bytes = encodedDataLength;
+    });
+    cdp.on("Network.requestWillBeSent", ({ request, requestId }) => {
+      if (request.url === `${srv.url}/panels.js`) preload.id = requestId;
       if (request.url.startsWith(srv.url)) requests.push([phase, new URL(request.url).pathname]);
     });
     await page.addInitScript(() => {
@@ -217,6 +225,8 @@ async function measure(width, run) {
       seedCount === 100 ? "100+" : String(seedCount),
     );
     await record();
+    const bootPreload = preload.bytes;
+    const bootRequests = requests.filter(([, path]) => path !== "/panels.js").length;
     if (process.env.UI_SHOTS)
       await page.screenshot({ path: `${process.env.UI_SHOTS}/${width}.png` });
     await navigate("inbox");
@@ -269,10 +279,12 @@ async function measure(width, run) {
     const paint = await page.evaluate(
       () => performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
     );
-    console.log(JSON.stringify({ width, run, seedCount, paint, checkpoints, requests, errors }));
+    console.log(
+      JSON.stringify({ width, run, seedCount, paint, bootPreload, checkpoints, requests, errors }),
+    );
     const boot = checkpoints[0];
     const end = checkpoints.at(-1);
-    assert(boot.count <= 7 && boot.sent + boot.received < 33000);
+    assert(bootRequests <= 4 && boot.sent + boot.received - bootPreload < 27000);
     assert(requests.some(([step, path]) => step === "overview" && path === "/api/overview"));
     assert(
       end.sent + end.received < (seedCount ? 85000 : 60000),
@@ -525,7 +537,11 @@ async function checkEnglishLocale() {
 try {
   for (let run = 0; run < samples; run++)
     await Promise.all([measure(375, run), measure(1440, run)]);
-  await checkEnglishLocale();
+  await Promise.all([
+    checkEnglishLocale(),
+    checkPartialPages(browser),
+    checkPartialPages(browser, { expectShifts: true }),
+  ]);
 } finally {
   await browser.close();
 }

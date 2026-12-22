@@ -30,7 +30,7 @@ import {
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { EvalRunReport, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
-import { createAssetSender, encodingFor } from "./assets.js";
+import { contentSecurityPolicy, createAssetSender, encodingFor } from "./assets.js";
 import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -78,32 +78,21 @@ function resolveUiDir(): string | null {
   return null;
 }
 
+/** Everything the build writes to dist/ui. Pages carry their own CSS and JS. */
 const STATIC_MIME: Readonly<Record<string, string>> = {
   "/index.html": "text/html; charset=utf-8",
-  "/styles.css": "text/css; charset=utf-8",
-  "/app.js": "application/javascript; charset=utf-8",
+  "/panels.js": "application/javascript; charset=utf-8",
   "/doc-inspector.js": "application/javascript; charset=utf-8",
   "/doc-inspector.css": "text/css; charset=utf-8",
-  "/theme-init.js": "application/javascript; charset=utf-8",
   "/manual.html": "text/html; charset=utf-8",
-  "/manual.css": "text/css; charset=utf-8",
-  "/manual.js": "application/javascript; charset=utf-8",
   "/i18n-en.js": "application/javascript; charset=utf-8",
   "/manual-en.js": "application/javascript; charset=utf-8",
-  "/session-handoff.js": "application/javascript; charset=utf-8",
-  "/fonts/inter-tight.woff2": "font/woff2",
 };
 
-function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
+function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
-  if (isHtmlOrUi) {
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-    );
-  }
 }
 
 function decodePathSegment(raw: string): string {
@@ -508,8 +497,9 @@ export async function startStudioHttpServer(
           return;
         }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
-        applySecurityHeaders(res, true);
+        applySecurityHeaders(res);
         if (!sendAsset) {
+          res.setHeader("Content-Security-Policy", contentSecurityPolicy());
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
           res.end(
             "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Relembra Studio</title></head><body><h1>Relembra Studio</h1></body></html>",

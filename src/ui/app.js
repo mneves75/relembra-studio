@@ -5,6 +5,20 @@ import {
   matchesShortcut,
   prepareAnnouncements,
 } from "@ui-sdk/core";
+import {
+  chip,
+  el,
+  emptyState,
+  JOB_STATE,
+  makeButton,
+  modalityLabel,
+  setCount,
+  setFieldError,
+  setText,
+  shortDate,
+  skeleton,
+} from "./dom.js";
+import { startLiveStream } from "./live-stream.js";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
 import { loadSnapshot } from "./snapshot.js";
 
@@ -330,47 +344,6 @@ if (todayChip) {
 }
 
 // ---------------------------------------------------------------- Safe DOM builders
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
-}
-
-function td(label, textOrNode, className) {
-  const cell = document.createElement("td");
-  cell.setAttribute("data-label", label);
-  if (className) cell.className = className;
-  if (typeof textOrNode === "string") cell.textContent = textOrNode;
-  else cell.replaceChildren(textOrNode);
-  return cell;
-}
-
-function emptyRow(colspan, text) {
-  const tr = document.createElement("tr");
-  const cell = el("td", "empty-cell", text);
-  cell.colSpan = colspan;
-  tr.append(cell);
-  return tr;
-}
-
-function makeButton(label, cls, onClick) {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = cls;
-  btn.textContent = label;
-  btn.addEventListener("click", async () => {
-    if (btn.getAttribute("aria-busy") === "true") return;
-    btn.setAttribute("aria-busy", "true");
-    try {
-      await onClick();
-    } finally {
-      btn.removeAttribute("aria-busy");
-    }
-  });
-  return btn;
-}
-
 async function runAction(errPrefix, work) {
   const epoch = sessionEpoch;
   try {
@@ -381,644 +354,66 @@ async function runAction(errPrefix, work) {
   }
 }
 
-const STAGE_LABEL = {
-  accepted: "Aceita",
-  extracting: "Extraindo",
-  indexed: "Indexada",
-  not_modified_304: "Sem mudança",
-  error: "Erro",
-  cancelled_by_principal: "Cancelada",
-};
+// ---------------------------------------------------------------- Panels, on demand
+let panelsLoading = null;
+let panelsApi = null;
 
-function stageLabel(stage) {
-  if (!stage) return "-";
-  return STAGE_LABEL[stage] ?? stage;
+function loadPanels() {
+  panelsLoading ??= import("/panels.js").then(
+    ({ connectPanels }) => {
+      panelsApi = connectPanels({
+        announceStatus,
+        apiFetch,
+        canOwn,
+        canWrite,
+        epoch: () => sessionEpoch,
+        getSignal: () => sessionAbortController.signal,
+        getToken,
+        holdLiveRefresh,
+        isOwner,
+        isSessionCurrent,
+        get principalId() {
+          return currentPrincipal?.id;
+        },
+        refreshFacts: (epoch) => refreshResource(loadFacts, epoch),
+        refreshVisible,
+        runAction,
+      });
+      return panelsApi;
+    },
+    (err) => {
+      // A failed download must not disable the panels until the next page load.
+      panelsLoading = null;
+      throw err;
+    },
+  );
+  return panelsLoading;
 }
 
-const CLEAN_ROOM_LABEL = { strict_mit: "Estrita (MIT)", standard: "Padrão" };
+const lazyLoader = (name) => async (read) => (await loadPanels())[name](read);
+const loadFacts = lazyLoader("loadFacts");
 
-function cleanRoomLabel(mode) {
-  return CLEAN_ROOM_LABEL[mode] ?? mode;
-}
-
-function chip(text, tone = "quiet") {
-  return el("span", `chip chip-${tone}`, text);
-}
-
-function emptyState(title, hint) {
-  const box = el("div", "empty");
-  box.append(el("p", "empty-title", title));
-  if (hint) box.append(el("p", "", hint));
-  return box;
-}
-
-function skeleton() {
-  const box = el("div", "evidence-card");
-  box.setAttribute("aria-hidden", "true");
-  box.append(el("div", "skeleton"), el("div", "skeleton"));
-  return box;
-}
-
-const MODALITY_LABEL = {
-  agent_note: "Nota",
-  web_article: "Artigo",
-  link: "Link",
-  video: "Vídeo",
-  github_repo: "GitHub",
-  local_doc: "Documento",
-  pdf_paper: "PDF",
-  refresh: "Revalidação",
-};
-
-const FRESHNESS = {
-  fresh: ["Atualizado", "ok"],
-  stale: ["Desatualizado", "warn"],
-  superseded: ["Substituído", "warn"],
-  unreachable: ["Inacessível", "alert"],
-  archived_only: ["Só arquivo", "quiet"],
-};
-
-const JOB_STATE = {
-  queued: ["Na fila", "quiet"],
-  working: ["Processando", "warn"],
-  input_required: ["Aguarda ação", "alert"],
-  completed: ["Concluída", "ok"],
-  failed: ["Falhou", "alert"],
-  cancelled: ["Cancelada", "quiet"],
-};
-
-const FACT_STATUS = {
-  proposed: ["Aguarda o dono", "warn"],
-  accepted: ["Aprovado", "ok"],
-  rejected: ["Rejeitado", "quiet"],
-};
-
-const DOSSIER_STATUS = {
-  fresh: ["Atual", "ok"],
-  stale: ["Desatualizado", "warn"],
-  rebuilding: ["Recompilando", "quiet"],
-  archived: ["Arquivado", "quiet"],
-};
-
-function labelled(map, key) {
-  const entry = map[key];
-  return entry ? chip(entry[0], entry[1]) : chip(String(key ?? "-"));
-}
-
-function modalityLabel(m) {
-  return MODALITY_LABEL[m] || String(m || "-");
-}
-
-function shortDate(ms) {
-  if (!ms) return "-";
-  return new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short" }).format(new Date(ms));
-}
-
-function isActiveJob(j) {
-  return j.state === "queued" || j.state === "working" || j.state === "input_required";
-}
-
-function setCount(id, n) {
-  const node = document.getElementById(id);
-  if (!node) return;
-  node.textContent = String(n);
-  node.hidden = !(n > 0);
-}
-
-// ---------------------------------------------------------------- Dialogs
-const zoomDialog = document.getElementById("zoom-dialog");
-const zoomBody = document.getElementById("zoom-dialog-body");
-document.getElementById("zoom-close-btn")?.addEventListener("click", () => zoomDialog?.close());
-
-const purgeDialog = document.getElementById("purge-dialog");
-const purgeSummary = document.getElementById("purge-plan-summary");
-const purgeTokenInput = document.getElementById("purge-token-input");
-const errPurgeToken = document.getElementById("err-purge-token");
-let pendingPurgeArtifactId = "";
-
-document.getElementById("purge-cancel-btn")?.addEventListener("click", () => purgeDialog?.close());
-
-async function openZoom(query) {
-  const epoch = sessionEpoch;
-  try {
-    const qs = query.spanId
-      ? `spanId=${encodeURIComponent(query.spanId)}&requestTicket=1`
-      : `artifactId=${encodeURIComponent(query.artifactId)}&requestTicket=1`;
-    const [zoom, mod] = await Promise.all([
-      apiFetch(`/api/zoom?${qs}`),
-      import("/doc-inspector.js"),
-    ]);
-    if (!isSessionCurrent(epoch)) return;
-    mod.renderZoomContent(zoomBody, zoomDialog, zoom, {
-      el,
-      makeButton,
-      chip,
-      labelled,
-      shortDate,
-      freshnessMap: FRESHNESS,
-      focusDraftId: query.draftItemId,
-      apiFetch,
-      getToken,
-      getSignal: () => sessionAbortController.signal,
-      isSessionCurrent,
-      sessionEpoch: epoch,
-      runAction,
-      announceStatus,
-      refreshVisible,
-      closeDialog: () => zoomDialog?.close(),
-      isOwner,
-      canOwn,
-      canWrite,
-      principalId: currentPrincipal?.id,
-    });
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Não foi possível abrir a evidência: ${err.message}`, "error");
-  }
-}
-
-async function openPurgePlan(artifactId) {
-  const epoch = sessionEpoch;
-  try {
-    const [out, mod] = await Promise.all([
-      apiFetch("/api/purge/plan", {
-        method: "POST",
-        body: JSON.stringify({ artifactId }),
-      }),
-      import("/doc-inspector.js"),
-    ]);
-    if (!isSessionCurrent(epoch)) return;
-    mod.openPurgeDialog(out, artifactId, {
-      purgeDialog,
-      purgeSummary,
-      purgeTokenInput,
-      errPurgeToken,
-      getPendingPurgeArtifactId: () => pendingPurgeArtifactId,
-      setPendingPurgeArtifactId: (id) => {
-        pendingPurgeArtifactId = id;
-      },
-      getSessionEpoch: () => sessionEpoch,
-      isSessionCurrent,
-      apiFetch,
-      announceStatus,
-      refreshVisible,
-    });
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Não foi possível planejar o apagamento: ${err.message}`, "error");
-  }
-}
-
-// ---------------------------------------------------------------- Captura
-async function loadInbox(read) {
-  const epoch = sessionEpoch;
-  const { jobs, artifacts, drafts = [] } = await read("/api/inbox");
-  if (!isSessionCurrent(epoch)) return;
-
-  const jRows = jobs.map((j) => {
-    const tr = document.createElement("tr");
-    const state = labelled(JOB_STATE, j.state);
-    if (isActiveJob(j) && j.progressPct > 0) state.textContent += ` · ${j.progressPct}%`;
-    tr.append(
-      td("Tarefa", j.taskId.slice(0, 12), "cell-mono"),
-      td("Escopo", j.scope),
-      td("Tipo", modalityLabel(j.modality)),
-      td("Estado", state),
-      td("Etapa", j.errorCode || stageLabel(j.stage)),
-    );
-    return tr;
-  });
-  document
-    .getElementById("jobs-tbody")
-    ?.replaceChildren(
-      ...(jRows.length
-        ? jRows
-        : [
-            emptyRow(
-              5,
-              "Nenhuma tarefa ainda. Capturas por URL aparecem aqui enquanto são processadas.",
-            ),
-          ]),
-    );
-  setCount("nav-count-jobs", jobs.filter(isActiveJob).length);
-
-  const aRows = artifacts.map((a) => {
-    const tr = document.createElement("tr");
-    const acts = el("div", "actions-row");
-    acts.append(makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id })));
-    if (canWrite(a.scope)) {
-      acts.append(
-        makeButton("Revalidar", "btn-ghost", () =>
-          runAction("Não foi possível revalidar", async (btnEpoch) => {
-            const ref = await apiFetch(`/api/artifacts/${encodeURIComponent(a.id)}/refresh`, {
-              method: "POST",
-            });
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus(
-              `Revalidado: ${FRESHNESS[ref.refresh.freshnessStatus]?.[0] ?? ref.refresh.freshnessStatus}.`,
-            );
-            await refreshVisible();
-          }),
-        ),
-      );
-    }
-    if (isOwner() && canOwn(a.scope)) {
-      acts.append(makeButton("Apagar", "btn-danger", () => openPurgePlan(a.id)));
-    }
-    tr.append(
-      td("Título", a.title || "Sem título", "cell-strong"),
-      td("Chave", a.canonicalKey, "cell-mono"),
-      td("Tipo", modalityLabel(a.modality)),
-      td("Licença", a.license),
-      td("Frescor", labelled(FRESHNESS, a.freshnessStatus)),
-      td("Ações", acts),
-    );
-    return tr;
-  });
-  document
-    .getElementById("artifacts-tbody")
-    ?.replaceChildren(
-      ...(aRows.length
-        ? aRows
-        : [emptyRow(6, "O acervo está vazio. Capture a primeira referência no formulário acima.")]),
-    );
-
-  setChipCount("drafts-count", drafts.length ? String(drafts.length) : "");
-  const dBody = document.getElementById("drafts-tbody");
-  if (drafts.length) {
-    const mod = await import("/doc-inspector.js");
-    if (!isSessionCurrent(epoch)) return;
-    mod.renderDraftRows(dBody, drafts, { el, td, chip, makeButton, openZoom });
-  } else {
-    dBody?.replaceChildren(emptyRow(5, "Nenhum rascunho aguardando revisão."));
-  }
-}
-
-// ---------------------------------------------------------------- Pesquisa
-function setChipCount(id, text) {
-  const node = document.getElementById(id);
-  if (!node) return;
-  node.textContent = text;
-  node.hidden = !text;
-}
-
-function renderSearchHits(res) {
-  const container = document.getElementById("search-results-list");
-  if (!container) return;
-  if (res.abstained) {
-    setChipCount("search-count", "");
-    container.replaceChildren(
-      emptyState(
-        "Sem evidência suficiente para responder",
-        `Motivo: ${res.abstainReason || "nenhum trecho passou do limite de confiança"}. Política clean-room: ${res.effectiveCleanRoomMode}.`,
-      ),
-    );
-    return;
-  }
-  setChipCount("search-count", `${res.hits.length}`);
-  if (res.hits.length === 0) {
-    container.replaceChildren(
-      emptyState("Nenhum trecho encontrado", "Tente outras palavras ou o modo híbrido."),
-    );
-    return;
-  }
-
-  const cards = res.hits.map((h) => {
-    const card = el("article", "evidence-card");
-    const meta = el("div", "evidence-meta");
-    meta.append(
-      chip(h.scope),
-      labelled(FRESHNESS, h.freshnessStatus),
-      chip(`relevância ${h.score.toFixed(2)}`),
-      chip(`confiança ${h.trust}`),
-    );
-    const body = el("p", "evidence-text is-clamped", h.text);
-    const acts = el("div", "actions-row");
-    acts.append(makeButton("Abrir trecho", "btn-secondary", () => openZoom({ spanId: h.spanId })));
-    if (canWrite(h.scope)) {
-      acts.append(
-        makeButton("Propor como fato", "btn-ghost", () =>
-          runAction("Não foi possível propor o fato", async (btnEpoch) => {
-            await apiFetch("/api/facts", {
-              method: "POST",
-              body: JSON.stringify({
-                scope: h.scope,
-                itemId: h.itemId,
-                spanId: h.spanId,
-                proposedText: h.text.slice(0, 240),
-              }),
-            });
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus("Fato proposto. Ele aparece em Memória curada até o dono decidir.");
-            await refreshResource(loadFacts, btnEpoch);
-          }),
-        ),
-      );
-    }
-    card.append(meta, body, el("p", "cite", h.citation), acts);
-    return card;
-  });
-  container.replaceChildren(...cards);
-}
-
-function renderRelembraHits(memRes) {
-  const container = document.getElementById("relembra-results-list");
-  if (!container) return;
-  const results = Array.isArray(memRes?.results) ? memRes.results : [];
-  setChipCount("memory-count", results.length ? String(results.length) : "");
-  if (results.length === 0) {
-    container.replaceChildren(
-      emptyState(
-        "Nenhuma memória curada para esta consulta",
-        "Memórias entram aqui quando o dono aprova um fato.",
-      ),
-    );
-    return;
-  }
-  const cards = results.map((m) => {
-    const card = el("article", "evidence-card");
-    const meta = el("div", "evidence-meta");
-    meta.append(chip(m.scope), chip(`confiança ${m.trust}`));
-    if (m.pinned) meta.append(chip("Fixada", "ok"));
-    if (m.notedAt) meta.append(chip(shortDate(m.notedAt)));
-    card.append(
-      meta,
-      el("p", "evidence-text", m.text),
-      el("p", "cite", `relembra://${m.scope}/${m.id}`),
-    );
-    return card;
-  });
-  container.replaceChildren(...cards);
-}
-
-// ---------------------------------------------------------------- Dossiês
-async function loadDossiersAndMatrices(read) {
-  const epoch = sessionEpoch;
-  const [dRes, mRes] = await Promise.all([read("/api/dossiers"), read("/api/matrices")]);
-  if (!isSessionCurrent(epoch)) return;
-
-  const dNodes = dRes.dossiers.map((d) => {
-    const card = el("article", "evidence-card");
-    const meta = el("div", "evidence-meta");
-    meta.append(
-      chip(d.scope),
-      labelled(DOSSIER_STATUS, d.status),
-      chip(`${d.claims?.length ?? 0} afirmações`),
-    );
-    card.append(meta, el("h3", "evidence-title", d.title));
-    if (d.staleReason) card.append(el("p", "muted-text", `Motivo: ${d.staleReason}`));
-    card.append(el("p", "evidence-text is-clamped", d.bodyMarkdown), el("p", "cite", d.slug));
-    return card;
-  });
-  document
-    .getElementById("dossiers-list")
-    ?.replaceChildren(
-      ...(dNodes.length
-        ? dNodes
-        : [
-            emptyState(
-              "Nenhum dossiê compilado",
-              "Agentes compilam dossiês pela ferramenta MCP kb_dossier.",
-            ),
-          ]),
-    );
-
-  const mNodes = mRes.matrices.map((m) => {
-    const card = el("article", "evidence-card");
-    const meta = el("div", "evidence-meta");
-    meta.append(chip(m.scope ?? "-"), labelled(DOSSIER_STATUS, m.status));
-    card.append(
-      meta,
-      el("h3", "evidence-title", m.title),
-      el("p", "muted-text", `Critérios: ${m.criteria.join(", ")}`),
-    );
-    return card;
-  });
-  document
-    .getElementById("matrices-list")
-    ?.replaceChildren(
-      ...(mNodes.length
-        ? mNodes
-        : [
-            emptyState(
-              "Nenhuma matriz comparativa",
-              "Matrizes comparam opções por critério, com evidência em cada célula.",
-            ),
-          ]),
-    );
-}
-
-// ---------------------------------------------------------------- Memória curada
-async function loadFacts(read) {
-  const epoch = sessionEpoch;
-  const res = await read("/api/facts");
-  if (!isSessionCurrent(epoch)) return;
-  const nodes = res.facts.map((f) => {
-    const card = el("article", "evidence-card");
-    const meta = el("div", "evidence-meta");
-    meta.append(labelled(FACT_STATUS, f.status), chip(f.scope));
-    if (f.subjectName) meta.append(chip(f.subjectName));
-    const acts = el("div", "actions-row");
-    if (f.status === "proposed" && isOwner()) {
-      acts.append(
-        makeButton("Aprovar e promover", "btn-primary", () =>
-          runAction("Promoção recusada", async (btnEpoch) => {
-            await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/approve`, {
-              method: "POST",
-              body: JSON.stringify({}),
-            });
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus("Fato aprovado e promovido à memória curada.");
-            await refreshVisible();
-          }),
-        ),
-        makeButton("Rejeitar", "btn-secondary", () =>
-          runAction("Não foi possível rejeitar", async (btnEpoch) => {
-            await apiFetch(`/api/facts/${encodeURIComponent(f.id)}/reject`, {
-              method: "POST",
-              body: JSON.stringify({}),
-            });
-            if (!isSessionCurrent(btnEpoch)) return;
-            announceStatus("Fato rejeitado.");
-            await refreshVisible();
-          }),
-        ),
-      );
-    }
-    card.append(meta, el("p", "evidence-text", f.objectText));
-    if (acts.childElementCount) card.append(acts);
-    return card;
-  });
-  document
-    .getElementById("facts-list")
-    ?.replaceChildren(
-      ...(nodes.length
-        ? nodes
-        : [
-            emptyState(
-              "Nenhum fato candidato",
-              "Na Pesquisa, use “Propor como fato” num trecho que merece virar memória.",
-            ),
-          ]),
-    );
-  setCount(
-    "nav-count-facts",
-    isOwner() ? res.facts.filter((f) => f.status === "proposed").length : 0,
+function openZoom(query) {
+  return runAction("Não foi possível abrir a evidência", async () =>
+    (await loadPanels()).openZoom(query),
   );
 }
 
-async function loadWake(read) {
-  const epoch = sessionEpoch;
-  const box = document.getElementById("wake-output");
-  try {
-    const wake = await read("/api/relembra/wake");
-    if (!isSessionCurrent(epoch)) return;
-    if (box)
-      box.textContent = wake.text || "Ainda não há memórias curadas para entregar aos agentes.";
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    if (box) box.textContent = `Não foi possível carregar: ${err.message}`;
-  }
-}
-
-// ---------------------------------------------------------------- Governança
-async function loadGovernance(read) {
-  const epoch = sessionEpoch;
-  const [polRes, audRes] = await Promise.all([read("/api/policies"), read("/api/audit")]);
-  if (!isSessionCurrent(epoch)) return;
-  const pRows = polRes.policies.map((p) => {
-    const tr = document.createElement("tr");
-    let action = el("span", "muted-text", isOwner() ? "-" : "Só o dono altera");
-    if (isOwner() && canOwn(p.scope)) {
-      const nextMode = p.cleanRoomMode === "strict_mit" ? "standard" : "strict_mit";
-      action = makeButton(`Mudar para ${cleanRoomLabel(nextMode)}`, "btn-secondary", () =>
-        runAction("Não foi possível alterar a política", async (btnEpoch) => {
-          await apiFetch(`/api/policies/${encodeURIComponent(p.scope)}`, {
-            method: "PUT",
-            body: JSON.stringify({ cleanRoomMode: nextMode }),
-          });
-          if (!isSessionCurrent(btnEpoch)) return;
-          announceStatus(`Política de ${p.scope} agora é ${cleanRoomLabel(nextMode)}.`);
-          await refreshVisible();
-        }),
-      );
-    }
-    tr.append(
-      td("Escopo", p.scope, "cell-strong"),
-      td("Busca externa", p.allowExternalFetch ? chip("Permitida", "ok") : chip("Bloqueada")),
-      td("APIs externas", p.allowExternalApis ? chip("Permitidas", "ok") : chip("Desligadas")),
-      td(
-        "Licenças",
-        chip(cleanRoomLabel(p.cleanRoomMode), p.cleanRoomMode === "strict_mit" ? "ok" : "quiet"),
-      ),
-      td("Ação", action),
-    );
-    return tr;
+// The listeners live here so a form sent before the module arrives never submits natively.
+for (const [formId, action] of [
+  ["ingest-form", "submitCapture"],
+  ["search-form", "submitSearch"],
+]) {
+  document.getElementById(formId)?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const { submitter } = ev;
+    void runAction("Não foi possível enviar", async () => (await loadPanels())[action](submitter));
   });
-  document
-    .getElementById("policies-tbody")
-    ?.replaceChildren(
-      ...(pRows.length ? pRows : [emptyRow(5, "Nenhum escopo visível para esta conta.")]),
-    );
-
-  const aRows = audRes.audit.map((a) => {
-    const tr = document.createElement("tr");
-    tr.append(
-      td("Ação", a.action, "cell-strong"),
-      td("Escopo", a.scope),
-      td("Quem", a.actor),
-      td("Resultados", a.resultCount === null ? "-" : String(a.resultCount)),
-      td("Detalhe", a.detail || "-"),
-    );
-    return tr;
-  });
-  document
-    .getElementById("audit-tbody")
-    ?.replaceChildren(
-      ...(aRows.length ? aRows : [emptyRow(5, "Nenhuma leitura registrada ainda.")]),
-    );
 }
-
-// ---------------------------------------------------------------- Avaliação e reuso
-function pct(v) {
-  return typeof v === "number" ? `${(v * 100).toFixed(1)}%` : "-";
-}
-
-function renderEvalMetrics(report) {
-  const strip = document.getElementById("eval-summary");
-  if (!strip) return;
-  const m = report || {};
-  const items = [
-    ["Perguntas", m.totalQuestions !== undefined ? String(m.totalQuestions) : "–"],
-    ["Acerto do Hub", typeof m.bm25Accuracy === "number" ? pct(m.bm25Accuracy) : "–"],
-    ["Baseline grep", typeof m.grepAccuracy === "number" ? pct(m.grepAccuracy) : "–"],
-    [
-      "Precisão de citação",
-      typeof m.citationPrecision === "number" ? pct(m.citationPrecision) : "–",
-    ],
-    ["Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "–"],
-    [
-      "Injeções executadas",
-      m.camelInjectionsExecuted !== undefined ? String(m.camelInjectionsExecuted) : "–",
-    ],
-    ["Vazamentos clean-room", m.cleanRoomLeaks !== undefined ? String(m.cleanRoomLeaks) : "–"],
-    ["McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "–"],
-  ];
-  strip.replaceChildren(
-    ...items.map(([k, v]) => {
-      const box = el("div", "metric-box");
-      box.append(el("span", "metric-label", k), el("span", "metric-value", v));
-      return box;
-    }),
-  );
-}
-
-async function loadEvalAndCemetery(read) {
-  const epoch = sessionEpoch;
-  const [evRes, cemRes] = await Promise.all([
-    isOwner() ? read("/api/eval/runs") : Promise.resolve({ runs: [] }),
-    read("/api/cemetery"),
-  ]);
-  if (!isSessionCurrent(epoch)) return;
-  const runs = evRes.runs || [];
-  renderEvalMetrics(runs[0]?.metrics ?? null);
-
-  const rRows = runs.map((r) => {
-    const m = r.metrics || {};
-    const tr = document.createElement("tr");
-    tr.append(
-      td("Execução", r.id.slice(0, 12), "cell-mono"),
-      td("Hub BM25", pct(m.bm25Accuracy)),
-      td("Baseline grep", pct(m.grepAccuracy)),
-      td("Precisão de citação", pct(m.citationPrecision)),
-      td("Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "-"),
-      td("McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "-"),
-    );
-    return tr;
-  });
-  document
-    .getElementById("eval-runs-tbody")
-    ?.replaceChildren(
-      ...(rRows.length
-        ? rRows
-        : [emptyRow(6, "Nenhuma execução ainda. Use “Executar avaliação”.")]),
-    );
-
-  const cRows = (cemRes.stats || []).map((c) => {
-    const tr = document.createElement("tr");
-    tr.append(
-      td("Escopo", c.scope, "cell-strong"),
-      td("Tipo", modalityLabel(c.modality)),
-      td("Total", String(c.totalArtifacts)),
-      td("Reutilizados", String(c.usedArtifacts)),
-      td("Taxa de reuso", pct(c.reuseRate)),
-    );
-    return tr;
-  });
-  document
-    .getElementById("cemetery-tbody")
-    ?.replaceChildren(...(cRows.length ? cRows : [emptyRow(5, "Sem dados de reuso ainda.")]));
-}
+document.getElementById("btn-run-eval")?.addEventListener("click", (ev) => {
+  const btn = ev.currentTarget;
+  void runAction("A avaliação falhou", async () => (await loadPanels()).runEvaluation(btn));
+});
 
 // ---------------------------------------------------------------- Visão geral
 function greeting() {
@@ -1033,11 +428,6 @@ function displayName(me) {
   if (me?.displayName) return me.displayName;
   if (roleOf(me) === "owner") return "";
   return ROLE_LABEL[roleOf(me)] || "";
-}
-
-function setText(id, text) {
-  const node = document.getElementById(id);
-  if (node) node.textContent = text;
 }
 
 function renderFocus({ proposed, openDrafts = 0, draft, active, failed, job, fact, total }) {
@@ -1317,17 +707,27 @@ function showLoading() {
 
 const panelLoaders = {
   "panel-overview": [loadOverview],
-  "panel-inbox": [loadInbox],
+  "panel-inbox": [lazyLoader("loadInbox")],
   "panel-search": [],
-  "panel-dossiers": [loadDossiersAndMatrices],
-  "panel-promotion": [loadFacts, loadWake],
-  "panel-governance": [loadGovernance],
-  "panel-eval": [loadEvalAndCemetery],
+  "panel-dossiers": [lazyLoader("loadDossiersAndMatrices")],
+  "panel-promotion": [loadFacts, lazyLoader("loadWake")],
+  "panel-governance": [lazyLoader("loadGovernance")],
+  "panel-eval": [lazyLoader("loadEvalAndCemetery")],
 };
 
 // A write during a read needs a trailing snapshot. More events can share that snapshot.
 const refreshing = new Map();
 const coveredThrough = new Map();
+
+// The overview request leaves together with /api/me; the first overview render takes its response.
+let earlyOverview = null;
+
+function readSnapshot(path) {
+  const early = path === "/api/overview" ? earlyOverview : null;
+  if (!early) return requestJson(path);
+  earlyOverview = null;
+  return early;
+}
 
 async function refreshResource(load, epoch) {
   const pending = refreshing.get(load);
@@ -1342,7 +742,7 @@ async function refreshResource(load, epoch) {
       do {
         state.dirty = false;
         try {
-          const seq = await loadSnapshot(load, requestJson);
+          const seq = await loadSnapshot(load, readSnapshot);
           if (isSessionCurrent(epoch)) coveredThrough.set(load, seq);
         } catch (err) {
           // A queued refresh supersedes this failed snapshot.
@@ -1381,6 +781,12 @@ async function refreshVisible(updateBadges = false, seq = Infinity) {
 async function connectSession() {
   const epoch = sessionEpoch;
   if (!getToken()) return;
+  earlyOverview = requestJson("/api/overview");
+  // Its failure is reported by the render that takes it, or by /api/me below.
+  earlyOverview.catch(() => {});
+  // Events that arrive before the first render wait for it, then reload only what it missed.
+  const releaseLiveRefresh = holdLiveRefresh();
+  openLiveStream(epoch);
   const me = await apiFetch("/api/me");
   if (!isSessionCurrent(epoch)) return;
   currentPrincipal = me;
@@ -1390,43 +796,102 @@ async function connectSession() {
   const tokInput = document.getElementById("bearer-token-input");
   if (tokInput) tokInput.value = "";
   announceStatus("");
-  void connectSse(epoch);
   await refreshVisible(true);
+  releaseLiveRefresh();
+  // Ready before the first click, but only after the overview has the connection to itself.
+  setTimeout(() => void loadPanels().catch(() => {}), 1_000);
+}
+
+/** Return to the sign-in form because the server no longer accepts this token. */
+function endSession(message) {
+  setToken("");
+  clearProtectedViews();
+  announceStatus(message, "error");
+}
+
+function startStoredSession() {
+  const epoch = sessionEpoch;
+  void connectSession().catch((err) => {
+    if (epoch === sessionEpoch) endSession(`Token inválido ou expirado: ${err.message}`);
+  });
 }
 
 // ---------------------------------------------------------------- Live updates
-let sseController = null;
-let sseRefreshTimer = 0;
-let pendingSseSeq = 0;
-let activeMutations = 0;
+const STREAM_LABEL = { live: "Ao vivo", waiting: "Sem sinal", refused: "Sem sinal" };
+let liveStream = null;
+let refreshTimer = 0;
+let pendingSeq = 0;
+let refreshHeld = false;
+
+function showStreamState(state) {
+  // A reconnection attempt keeps the last label instead of flickering between two.
+  if (!sseIndicator || state === "connecting") return;
+  sseIndicator.textContent = STREAM_LABEL[state] ?? "Offline";
+  sseIndicator.dataset.state = state === "live" ? "online" : "offline";
+}
 
 function scheduleRefresh(seq) {
-  pendingSseSeq = Math.max(pendingSseSeq, seq);
-  if (activeMutations > 0) return;
-  clearTimeout(sseRefreshTimer);
-  sseRefreshTimer = setTimeout(() => {
-    void refreshVisible(true, pendingSseSeq);
-    pendingSseSeq = 0;
+  pendingSeq = Math.max(pendingSeq, seq);
+  if (refreshHeld) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    void refreshVisible(true, pendingSeq);
+    pendingSeq = 0;
   }, 250);
 }
+
+/** The first render and a capture load the view themselves, so events wait. Returns the release. */
+function holdLiveRefresh() {
+  const epoch = sessionEpoch;
+  refreshHeld = true;
+  clearTimeout(refreshTimer);
+  return () => {
+    if (!isSessionCurrent(epoch)) return;
+    refreshHeld = false;
+    if (pendingSeq > 0) scheduleRefresh(pendingSeq);
+  };
+}
+
+function openLiveStream(epoch) {
+  liveStream?.close();
+  liveStream = startLiveStream({
+    open: (signal) =>
+      fetch("/api/events?view=signals", {
+        headers: { Authorization: `Bearer ${getToken()}` },
+        signal,
+      }),
+    onState(state) {
+      showStreamState(state);
+      // Before /api/me answers, connectSession reports the refusal.
+      if (state === "refused" && currentPrincipal && isSessionCurrent(epoch))
+        endSession("Sessão encerrada: o token expirou ou foi revogado.");
+    },
+    // An event published between a read and this subscription is never sent. Its number is here.
+    onSnapshot(seq, resumed) {
+      if (resumed) coveredThrough.clear();
+      scheduleRefresh(resumed ? Infinity : seq);
+    },
+    onEvent: scheduleRefresh,
+  });
+}
+
+window.addEventListener("online", () => liveStream?.retryNow());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) liveStream?.retryNow();
+});
 
 function clearProtectedViews() {
   refreshing.clear();
   currentPrincipal = null;
   bumpSessionEpoch();
-  clearTimeout(sseRefreshTimer);
+  clearTimeout(refreshTimer);
   coveredThrough.clear();
-  document.querySelector("#ingest-form [aria-busy]")?.removeAttribute("aria-busy");
-  pendingSseSeq = 0;
-  activeMutations = 0;
-  if (sseController) {
-    sseController.abort();
-    sseController = null;
-  }
-  if (sseIndicator) {
-    sseIndicator.textContent = "Offline";
-    sseIndicator.setAttribute("data-state", "offline");
-  }
+  earlyOverview = null;
+  pendingSeq = 0;
+  refreshHeld = false;
+  liveStream?.close();
+  liveStream = null;
+  showStreamState("offline");
   for (const id of [
     "jobs-tbody",
     "artifacts-tbody",
@@ -1453,243 +918,15 @@ function clearProtectedViews() {
   for (const sub of document.querySelectorAll(".stat-sub")) sub.textContent = "";
   setCount("nav-count-jobs", 0);
   setCount("nav-count-facts", 0);
-  setChipCount("drafts-count", "");
-  setChipCount("search-count", "");
-  setChipCount("memory-count", "");
-  renderEvalMetrics(null);
-  zoomBody?.replaceChildren();
-  pendingPurgeArtifactId = "";
-  if (purgeSummary) purgeSummary.textContent = "";
-  if (purgeTokenInput) {
-    purgeTokenInput.value = "";
-    purgeTokenInput.removeAttribute("aria-invalid");
-  }
-  if (errPurgeToken) {
-    errPurgeToken.textContent = "";
-    errPurgeToken.hidden = true;
-  }
+  for (const id of ["drafts-count", "search-count", "memory-count"]) setCount(id, 0);
+  panelsApi?.reset();
   const wakeBox = document.getElementById("wake-output");
   if (wakeBox) wakeBox.textContent = "";
   const tokInput = document.getElementById("bearer-token-input");
   if (tokInput) tokInput.value = "";
-  zoomDialog?.close();
-  purgeDialog?.close();
   const overviewTab = document.getElementById("tab-overview");
   if (overviewTab) activateTab(overviewTab);
 }
-
-async function connectSse(expectedEpoch = sessionEpoch) {
-  if (sseController) sseController.abort();
-  const token = getToken();
-  if (!token || expectedEpoch !== sessionEpoch) return;
-  sseController = new AbortController();
-  try {
-    const res = await fetch("/api/events?view=signals", {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: sseController.signal,
-    });
-    if (!isSessionCurrent(expectedEpoch)) return;
-    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-    if (sseIndicator) {
-      sseIndicator.textContent = "Ao vivo";
-      sseIndicator.setAttribute("data-state", "online");
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done || !isSessionCurrent(expectedEpoch)) break;
-      buf += decoder.decode(value, { stream: true });
-      if (buf.includes("\n\n")) {
-        const frames = buf.split("\n\n");
-        buf = frames.pop() || "";
-        for (const frame of frames) {
-          if (!isSessionCurrent(expectedEpoch)) break;
-          if (frame.includes("event: upsert") || frame.includes("event: purge")) {
-            const idMatch = frame.match(/^id:\s*(\d+)$/m);
-            const seq = idMatch ? Number(idMatch[1]) : Number.POSITIVE_INFINITY;
-            scheduleRefresh(seq);
-          }
-        }
-      }
-    }
-  } catch {
-    // Network drop or server closed the stream; the indicator below says so.
-  }
-  if (sseIndicator && expectedEpoch === sessionEpoch) {
-    sseIndicator.textContent = getToken() ? "Sem sinal" : "Offline";
-    sseIndicator.setAttribute("data-state", "offline");
-  }
-}
-
-// ---------------------------------------------------------------- Forms
-function validateUrlBeforeSubmit(rawUrl) {
-  if (!rawUrl) return null;
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return "Informe a URL completa com http ou https.";
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return "Use apenas http ou https.";
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host.startsWith("100.64.") || host === "169.254.169.254" || host.endsWith(".ts.net")) {
-    return "Use um endereço público.";
-  }
-  return null;
-}
-
-function setFieldError(inputId, errId, message) {
-  const input = document.getElementById(inputId);
-  const errEl = document.getElementById(errId);
-  if (message) {
-    input?.setAttribute("aria-invalid", "true");
-    if (errEl) {
-      errEl.textContent = message;
-      errEl.hidden = false;
-    }
-    return false;
-  }
-  input?.removeAttribute("aria-invalid");
-  if (errEl) {
-    errEl.textContent = "";
-    errEl.hidden = true;
-  }
-  return true;
-}
-
-document.getElementById("ingest-form")?.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const scope = document.getElementById("ingest-scope").value;
-  const modality = document.getElementById("ingest-modality").value || undefined;
-  const url = document.getElementById("ingest-url").value.trim();
-  const docPath = document.getElementById("ingest-doc-path").value.trim();
-  const asDraft = Boolean(document.getElementById("ingest-as-draft").checked);
-  const title = document.getElementById("ingest-title").value.trim();
-  const text = document.getElementById("ingest-text").value;
-  const whySaved = document.getElementById("ingest-why").value;
-
-  const urlErr = validateUrlBeforeSubmit(url);
-  setFieldError("ingest-url", "err-ingest-url", urlErr);
-
-  const pathErr =
-    asDraft && !docPath
-      ? "Informe o caminho para propor rascunho."
-      : docPath && url
-        ? "Não combine caminho com URL."
-        : null;
-  setFieldError("ingest-doc-path", "err-ingest-doc-path", pathErr);
-
-  const textErr = !url && !text.trim() ? "Informe uma URL ou escreva a nota." : null;
-  setFieldError("ingest-text", "err-ingest-text", textErr);
-
-  const meaningfulWhy = whySaved.replace(/[\s ​﻿]+/g, "");
-  const whyErr = meaningfulWhy.length < 12 ? "Digite 12 caracteres sem contar espaços." : null;
-  setFieldError("ingest-why", "err-ingest-why", whyErr);
-
-  if (urlErr || pathErr || textErr || whyErr) {
-    announceStatus(urlErr || pathErr || textErr || whyErr, "error");
-    if (urlErr) document.getElementById("ingest-url")?.focus();
-    else if (pathErr) document.getElementById("ingest-doc-path")?.focus();
-    else if (textErr) document.getElementById("ingest-text")?.focus();
-    else document.getElementById("ingest-why")?.focus();
-    return;
-  }
-
-  const submitBtn = ev.submitter instanceof HTMLButtonElement ? ev.submitter : null;
-  submitBtn?.setAttribute("aria-busy", "true");
-  const epoch = sessionEpoch;
-  activeMutations++;
-  clearTimeout(sseRefreshTimer);
-  try {
-    const out = await apiFetch("/api/ingest", {
-      method: "POST",
-      body: JSON.stringify({
-        scope,
-        modality,
-        docPath: docPath || undefined,
-        asDraft: asDraft || undefined,
-        url: url || undefined,
-        title: title || undefined,
-        text: text.trim() ? text : undefined,
-        whySaved,
-      }),
-    });
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(
-      out.draft
-        ? `Rascunho proposto: ${out.draft.path || out.artifact.canonicalKey}`
-        : out.artifact
-          ? `Salvo no acervo: ${out.artifact.canonicalKey}`
-          : `Captura na fila (tarefa ${out.job.taskId.slice(0, 12)}). Acompanhe em Fila de tarefas.`,
-    );
-    document.getElementById("ingest-form")?.reset();
-    document.getElementById("ingest-scope").value = scope;
-    await refreshVisible(true);
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(`Captura recusada: ${err.message}`, "error");
-  } finally {
-    if (isSessionCurrent(epoch)) {
-      activeMutations--;
-      if (activeMutations === 0) {
-        submitBtn?.removeAttribute("aria-busy");
-        if (pendingSseSeq > 0) scheduleRefresh(pendingSseSeq);
-      }
-    }
-  }
-});
-
-document.getElementById("search-form")?.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const query = document.getElementById("search-query").value.trim();
-  if (!query) {
-    setFieldError("search-query", "err-search-query", "Digite o que procura.");
-    document.getElementById("search-query")?.focus();
-    return;
-  }
-  setFieldError("search-query", "err-search-query", null);
-  const scopeVal = document.getElementById("search-scope")?.value || "";
-  const epoch = sessionEpoch;
-  document.getElementById("search-results-list")?.replaceChildren(skeleton(), skeleton());
-  document.getElementById("relembra-results-list")?.replaceChildren(skeleton());
-  try {
-    const [res, memRes] = await Promise.all([
-      apiFetch("/api/search", {
-        method: "POST",
-        body: JSON.stringify({
-          query,
-          ...(scopeVal ? { scopes: [scopeVal] } : {}),
-          mode: document.getElementById("search-mode").value,
-          freshness: document.getElementById("search-freshness").value,
-        }),
-      }),
-      apiFetch("/api/relembra/find", {
-        method: "POST",
-        body: JSON.stringify({
-          query,
-          ...(scopeVal ? { scope: scopeVal } : {}),
-          includeText: false,
-        }),
-      }),
-    ]);
-    if (!isSessionCurrent(epoch)) return;
-    renderSearchHits(res);
-    renderRelembraHits(memRes);
-    const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
-    announceStatus(
-      `${res.abstained ? "Sem evidência suficiente no acervo" : `${res.hits.length} ${res.hits.length === 1 ? "trecho" : "trechos"} no acervo`} · ${memCount} ${memCount === 1 ? "memória curada" : "memórias curadas"}.`,
-    );
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    document.getElementById("search-results-list")?.replaceChildren();
-    document.getElementById("relembra-results-list")?.replaceChildren();
-    announceStatus(`Erro na pesquisa: ${err.message}`, "error");
-  }
-});
 
 document.getElementById("auth-form")?.addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1745,29 +982,6 @@ for (const id of [
 ]) {
   document.getElementById(id)?.addEventListener("click", () => void refreshVisible());
 }
-document.getElementById("btn-run-eval")?.addEventListener("click", async (ev) => {
-  const btn = ev.currentTarget;
-  if (!(btn instanceof HTMLButtonElement) || btn.getAttribute("aria-busy") === "true") return;
-  btn.setAttribute("aria-busy", "true");
-  const epoch = sessionEpoch;
-  announceStatus("Executando a suíte de 40 perguntas em 13 categorias…");
-  try {
-    const out = await apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
-    if (!isSessionCurrent(epoch)) return;
-    renderEvalMetrics(out.report);
-    await refreshVisible();
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(
-      `Avaliação concluída: Hub ${pct(out.report.bm25Accuracy)} contra grep ${pct(out.report.grepAccuracy)} (p=${out.report.mcnemarPValue}).`,
-    );
-  } catch (err) {
-    if (!isSessionCurrent(epoch)) return;
-    announceStatus(`A avaliação falhou: ${err.message}`, "error");
-  } finally {
-    btn.removeAttribute("aria-busy");
-  }
-});
-
 window.addEventListener("hashchange", () => {
   const hashState = consumeTokenFromHash();
   if (!hashState.found) return;
@@ -1783,16 +997,9 @@ window.addEventListener("hashchange", () => {
     announceStatus("Sessão encerrada.");
     return;
   }
-  const epoch = sessionEpoch;
-  void connectSession().catch((err) => {
-    if (epoch !== sessionEpoch) return;
-    setToken("");
-    clearProtectedViews();
-    announceStatus(`Token inválido ou expirado: ${err.message}`, "error");
-  });
+  startStoredSession();
 });
 
-renderEvalMetrics(null);
 if (!getToken()) applySession(null);
 if (initialHandoff.refused) {
   announceStatus(
@@ -1800,12 +1007,4 @@ if (initialHandoff.refused) {
     "error",
   );
 }
-if (getToken()) {
-  const epoch = sessionEpoch;
-  void connectSession().catch((err) => {
-    if (epoch !== sessionEpoch) return;
-    setToken("");
-    clearProtectedViews();
-    announceStatus(`Token inválido ou expirado: ${err.message}`, "error");
-  });
-}
+if (getToken()) startStoredSession();

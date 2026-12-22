@@ -86,7 +86,8 @@ export class SseBroker {
             facts: hub.listProposedFacts(principal),
             policies: hub.listScopePolicies(principal),
           };
-    this.sendRaw(client, "snapshot", snapshot);
+    // The number tells the client which earlier events this stream will never send.
+    this.sendRaw(client, "snapshot", snapshot, this.seq);
 
     res.on("close", () => {
       this.clients.delete(id);

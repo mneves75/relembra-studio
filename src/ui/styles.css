@@ -349,8 +349,9 @@ p {
   background: var(--surface);
 }
 
+/* Keep the space, so signing in or out never moves the manual link above it. */
 .session-card[hidden] {
-  display: none;
+  visibility: hidden;
 }
 
 .avatar {
@@ -1490,15 +1491,14 @@ html[data-restoring] .connect {
   display: none;
 }
 
-html:not([data-restoring])
-  body[data-session="offline"]
-  :is(.workspace-panel, .tablist, #btn-search-shortcut) {
+html:not([data-restoring]) body[data-session="offline"] :is(.workspace-panel, .tablist) {
   display: none;
 }
 
-html[data-restoring] .session-card[hidden],
-html[data-restoring] #btn-capture-shortcut[hidden] {
-  display: flex;
+/* These two lead their group, so an empty slot is invisible and signing out moves nothing. */
+#btn-capture-shortcut[hidden],
+html:not([data-restoring]) body[data-session="offline"] #btn-search-shortcut {
+  display: inline-flex;
   visibility: hidden;
 }
 
