@@ -7,6 +7,7 @@ import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
 import { type JsonRpcResponse, StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
+import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
 import { startMcpStdioTransport } from "../src/mcp/stdio.js";
 import type { StudioPrincipal } from "../src/types.js";
 
@@ -522,5 +523,55 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a tool that writes again without an opId is not marked idempotent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-mcp-idem-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const dispatcher = new StudioMcpDispatcher({ hub, runner: new IngestJobRunner({ hub }) });
+        const agent = makePrincipal("agent", ["research/global"]);
+        const note = async (id: number, extra: Record<string, unknown>) => {
+          const resp = await dispatcher.dispatch(
+            {
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: {
+                name: "note",
+                arguments: { scope: "research/global", text: "The build uses Bun.", ...extra },
+              },
+            },
+            agent,
+          );
+          return unwrapResult<{ structuredContent: { memory: { id: string } } }>(resp)
+            .structuredContent.memory.id;
+        };
+        expect(await note(1, {})).not.toBe(await note(2, {}));
+        expect(await note(3, { opId: "op-idem" })).toBe(await note(4, { opId: "op-idem" }));
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const optionalOpId = STUDIO_TOOL_MANIFEST.filter(({ inputSchema }) => {
+      const { properties, required } = inputSchema as {
+        properties: Record<string, unknown>;
+        required?: string[];
+      };
+      return "opId" in properties && !required?.includes("opId");
+    });
+    expect(optionalOpId.map((tool) => [tool.name, tool.annotations.idempotentHint])).toEqual([
+      ["note", false],
+      ["supersede", false],
+      ["kb_doc", false],
+    ]);
   });
 });
