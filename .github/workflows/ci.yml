@@ -13,8 +13,19 @@ concurrency:
 
 jobs:
   verify:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests
+            run: bun run --parallel lint typecheck test test:node
+          - name: console
+            run: bun run measure:ci
+          - name: site
+            run: bun run measure:site
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,5 +38,5 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-      - run: bun run --parallel build lint typecheck
-      - run: bun run --parallel test test:node measure:ci measure:site
+      - run: bun run build
+      - run: ${{ matrix.run }}
