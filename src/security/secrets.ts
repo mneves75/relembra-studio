@@ -1,8 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { redactUrlsInText } from "./canonicalize.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface SecretScanResult {
   readonly clean: boolean;
@@ -80,27 +76,4 @@ export function scanAndRedactSecrets(text: string): SecretScanResult {
     kinds,
     redactedText: redacted,
   };
-}
-
-export async function runGitleaksDirScan(targetDir: string): Promise<{
-  readonly available: boolean;
-  readonly clean: boolean;
-  readonly findingsCount: number;
-}> {
-  try {
-    await execFileAsync("gitleaks", ["dir", "--no-banner", "--redact", targetDir], {
-      timeout: 30_000,
-    });
-    return { available: true, clean: true, findingsCount: 0 };
-  } catch (err) {
-    const code = (err as { code?: unknown }).code;
-    if (code === "ENOENT") {
-      return { available: false, clean: true, findingsCount: 0 };
-    }
-    const status = (err as { code?: number }).code;
-    if (status === 1) {
-      return { available: true, clean: false, findingsCount: 1 };
-    }
-    return { available: false, clean: false, findingsCount: 1 };
-  }
 }

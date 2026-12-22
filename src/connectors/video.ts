@@ -93,21 +93,6 @@ export function parseWebVtt(vttText: string): VideoCueInput[] {
   return cues;
 }
 
-export function buildFfmpegKeyframeArgs(videoPath: string, outPattern: string): string[] {
-  return [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-i",
-    videoPath,
-    "-vf",
-    "select='gt(scene,0.28)',showinfo",
-    "-fps_mode",
-    "vfr",
-    outPattern,
-  ];
-}
-
 export async function extractVideoArtifact(input: {
   readonly rawUrl?: string | undefined;
   readonly localVttPath?: string | undefined;

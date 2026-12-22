@@ -234,10 +234,6 @@ function parseSpdxExpression(expr: string): SpdxEval | null {
   return result;
 }
 
-export function validateSpdxExpression(expr: string): boolean {
-  return parseSpdxExpression(expr) !== null;
-}
-
 function minRankForSpdx(expr: string): SpdxEval {
   return parseSpdxExpression(expr) ?? { rank: 3, tier: "unknown" };
 }

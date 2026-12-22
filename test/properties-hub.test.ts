@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +19,6 @@ import {
   applyOwnerAction,
   evaluateCapture,
   type Principal,
-  resolveInitialLang,
   type SimRecord,
   type StoredTheme,
   type ThemeScheme,
@@ -997,38 +996,45 @@ test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surfac
     }
   }));
 
+/** Runs a page's own boot script against a stub page and returns the language it chose. */
+function bootLang(
+  script: string,
+  input: { query: string | null; stored: string | null; browser: readonly string[] },
+): string {
+  const documentElement = { lang: "", dataset: {}, classList: { add() {} } };
+  const storage = { getItem: (key: string) => (key.endsWith("lang") ? input.stored : null) };
+  const search = input.query === null ? "" : `?lang=${encodeURIComponent(input.query)}`;
+  new Function("document", "location", "localStorage", "sessionStorage", "navigator", script)(
+    { documentElement, querySelector: () => null, querySelectorAll: () => [] },
+    { search, hash: "", pathname: "/" },
+    storage,
+    storage,
+    { languages: input.browser, language: input.browser[0] ?? "" },
+  );
+  return documentElement.lang;
+}
+
 test("SitePreferences keeps query > storage > browser precedence and pins across OS flips", () => {
   const next = samples(0x517e);
-  const queries = [null, undefined, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
-  const storedLangs = [null, undefined, "", "pt-BR", "en", "de"];
-  const browsers: (readonly string[] | undefined)[] = [
-    undefined,
-    [],
-    ["pt-BR", "en-US"],
-    ["en-US", "pt-BR"],
-    ["es-ES"],
-    ["fr-FR", "pt"],
-  ];
-
-  for (let i = 0; i < 200; i++) {
-    const queryLang = queries[next(queries.length)];
-    const storedLang = storedLangs[next(storedLangs.length)];
-    const browserLanguages = browsers[next(browsers.length)];
-    const got = resolveInitialLang({
-      queryLang,
-      storedLang,
-      browserLanguages,
-      browserLanguage: "en-US",
-    });
-    const norm = (v: string | null | undefined) => {
-      const s = v?.trim().toLowerCase() ?? "";
-      return s.startsWith("pt") ? "pt-BR" : s.startsWith("en") ? "en" : null;
-    };
-    const expectedBrowser =
-      browserLanguages && browserLanguages.length > 0
-        ? (browserLanguages.map((t) => norm(t)).find(Boolean) ?? "en")
-        : "en";
-    expect(got).toBe(norm(queryLang) ?? norm(storedLang) ?? expectedBrowser);
+  const queries = [null, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
+  const storedLangs = [null, "", "pt-BR", "en", "de"];
+  const browsers = [[], ["pt-BR", "en-US"], ["en-US"], ["es-ES"], ["fr-FR", "pt"]];
+  const asLang = (tag: string | null | undefined) =>
+    tag?.startsWith("pt") ? "pt-BR" : tag?.startsWith("en") ? "en" : null;
+  for (const file of ["site/assets/boot.js", "src/ui/theme-init.js"]) {
+    const script = readFileSync(file, "utf8");
+    for (let i = 0; i < 200; i++) {
+      const query = queries[next(queries.length)] ?? null;
+      const stored = storedLangs[next(storedLangs.length)] ?? null;
+      const browser = browsers[next(browsers.length)] ?? [];
+      const expected = asLang(query) ?? asLang(stored) ?? browser.map(asLang).find(Boolean) ?? "en";
+      const input = { query, stored, browser };
+      expect({ file, ...input, lang: bootLang(script, input) }).toEqual({
+        file,
+        ...input,
+        lang: expected,
+      });
+    }
   }
 
   let storedTheme: StoredTheme = null;

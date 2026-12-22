@@ -27,7 +27,7 @@ import {
   IngestJobRunner,
   IngestRateLimitError,
 } from "../src/connectors/runner.js";
-import { buildFfmpegKeyframeArgs, parseWebVtt } from "../src/connectors/video.js";
+import { parseWebVtt } from "../src/connectors/video.js";
 import { extractWebArticle } from "../src/connectors/web.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
@@ -208,7 +208,7 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
     }
   });
 
-  test("PDF page extraction, VTT + ffmpeg -fps_mode vfr args + video keyframe zoom", async () => {
+  test("PDF page extraction, VTT cues and video keyframe zoom", async () => {
     const pdfSample = Buffer.from(
       "%PDF-1.4\n1 0 obj\n<<>>\nstream\nBT (Zero-copy WAL checkpoint design on page one) Tj ET\nendstream\n2 0 obj\nstream\nBT (Citation precision benchmark table on page two) Tj ET\nendstream\n%%EOF",
       "latin1",
@@ -223,12 +223,6 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
     expect(pdfOut.data.canonicalKey).toBe("arxiv:2501.01234");
     const pdfSpans = pdfOut.data.items[0]?.spans ?? [];
     expect(pdfSpans.map((s) => s.sectionPath)).toEqual(["#p.1", "#p.2"]);
-
-    // Verify ffmpeg flags use -fps_mode vfr (NEVER -vsync)
-    const ffArgs = buildFfmpegKeyframeArgs("/tmp/in.mp4", "/tmp/slide-%04d.png");
-    expect(ffArgs).toContain("-fps_mode");
-    expect(ffArgs).toContain("vfr");
-    expect(ffArgs).not.toContain("-vsync");
 
     // Verify VTT parser handles hours/ms and removes inline VTT tags
     const cues = parseWebVtt(

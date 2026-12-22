@@ -123,7 +123,17 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) 
     });
     await page.addInitScript(observeShifts);
     const total = (key) => [...sockets].reduce((sum, socket) => sum + socket[key], 0);
-    const studio = { page, cdp, srv, sockets, errors, requests, phase: "boot", checkpoints: [] };
+    const studio = {
+      page,
+      cdp,
+      srv,
+      token,
+      sockets,
+      errors,
+      requests,
+      phase: "boot",
+      checkpoints: [],
+    };
     cdp.on("Network.requestWillBeSent", ({ request }) => {
       if (request.url.startsWith(srv.url))
         requests.push([studio.phase, new URL(request.url).pathname]);
@@ -554,6 +564,45 @@ const englishFlow = () =>
     console.log(JSON.stringify({ flow: "english", ok: true }));
   });
 
+/** Off loopback, a link never signs anyone in, and an owner token never leaves the browser. */
+const tokenFlow = () =>
+  withStudio({ width: 1440, seeds: 0 }, async ({ page, srv, token }) => {
+    // A path that starts with two slashes looks like another host to a relative URL.
+    await page.goto(`${srv.url}//elsewhere/#token=${token}`);
+    await page.locator("#stat-artifacts").filter({ hasText: /[0-9]/ }).waitFor();
+    assert.equal(await page.evaluate(() => location.hash), "", "the token stayed in the address");
+
+    const publicUrl = "https://studio.example.test";
+    const sent = [];
+    await page.route(`${publicUrl}/**`, async (route) => {
+      const bearer = await route.request().headerValue("authorization");
+      if (bearer) sent.push(bearer);
+      const { pathname } = new URL(route.request().url());
+      if (pathname.startsWith("/api/")) await route.fulfill({ json: {} });
+      else await route.fulfill({ response: await route.fetch({ url: srv.url + pathname }) });
+    });
+    const submit = async (value) => {
+      await page.fill("#bearer-token-input", value);
+      await page.click("#auth-form button[type=submit]");
+    };
+    // Someone else's member token in a link would sign the reader into that account.
+    await page.goto(`${publicUrl}/#token=${generateCsprngToken("rsm")}`);
+    await page.locator("#auth-form").waitFor();
+    assert.deepEqual(sent, [], "a link signed the reader in");
+    await page.evaluate((owner) => sessionStorage.setItem("studio-bearer-token", owner), token);
+    await page.reload();
+    await submit(token);
+    await page.locator("#err-token").waitFor();
+    assert.deepEqual(sent, [], "an owner token left the browser");
+
+    const member = generateCsprngToken("rsm");
+    const [first] = await Promise.all([page.waitForRequest(`${publicUrl}/api/**`), submit(member)]);
+    await first.response();
+
+    assert.deepEqual([...new Set(sent)], [`Bearer ${member}`]);
+    console.log(JSON.stringify({ flow: "token", ok: true }));
+  });
+
 // A failed flow closes its page, which also rejects waits it never reached. Report the flow instead.
 process.on("unhandledRejection", () => {});
 async function runAll(flows) {
@@ -572,6 +621,7 @@ try {
     ...atEachWidth("live", liveFlow),
     ...atEachWidth("manual", manualFlow),
     ["english", englishFlow],
+    ["token", tokenFlow],
     ["partial pages", () => checkPartialPages(browser)],
     ["partial pages, control", () => checkPartialPages(browser, { expectShifts: true })],
   ]);

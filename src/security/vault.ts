@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -13,9 +12,6 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
 
 const ENVELOPES_DIR = "envelopes";
 const KEYS_DIR = "keys";
@@ -187,63 +183,4 @@ export function shredEnvelope(
   const keyShredded = zeroOverwriteAndDelete(join(vaultDir, KEYS_DIR, `${safeId}.dek`));
   const dataShredded = zeroOverwriteAndDelete(join(vaultDir, ENVELOPES_DIR, `${safeId}.env`));
   return { keyShredded, dataShredded };
-}
-
-export async function createEncryptedSparsebundle(options: {
-  readonly bundlePath: string;
-  readonly volumeName: string;
-  readonly sizeSpec?: string | undefined;
-  readonly password: string;
-}): Promise<void> {
-  if (process.platform !== "darwin") {
-    throw new Error("encrypted APFS .sparsebundle is only supported on macOS");
-  }
-  const child = await execFileAsync(
-    "hdiutil",
-    [
-      "create",
-      "-size",
-      options.sizeSpec ?? "2g",
-      "-fs",
-      "APFS",
-      "-encryption",
-      "AES-256",
-      "-type",
-      "SPARSEBUNDLE",
-      "-volname",
-      options.volumeName,
-      "-stdinpass",
-      options.bundlePath,
-    ],
-    { encoding: "utf8" },
-  ).catch((err) => {
-    throw err;
-  });
-  void child;
-}
-
-/**
- * Attaches an encrypted APFS .sparsebundle at macOS's default /Volumes/<VolumeName> path
- * (macOS 26 Tahoe refuses external -mountpoint subdirectories with EACCES).
- */
-export async function attachEncryptedSparsebundle(
-  bundlePath: string,
-  volumeName: string,
-  password: string,
-): Promise<string> {
-  if (process.platform !== "darwin") {
-    throw new Error("encrypted APFS .sparsebundle is only supported on macOS");
-  }
-  await new Promise<void>((resolve, reject) => {
-    const proc = execFile("hdiutil", ["attach", "-stdinpass", "-nobrowse", bundlePath], (err) =>
-      err ? reject(err) : resolve(),
-    );
-    proc.stdin?.end(`${password}\n`);
-  });
-  return `/Volumes/${volumeName}`;
-}
-
-export async function detachSparsebundle(mountPath: string): Promise<void> {
-  if (process.platform !== "darwin") return;
-  await execFileAsync("hdiutil", ["detach", mountPath]);
 }

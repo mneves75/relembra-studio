@@ -407,8 +407,6 @@ describe("console markup contract", () => {
     }
     const inspectorJs = readFileSync(join(uiDir, "doc-inspector.js"), "utf8");
     expect(inspectorJs).not.toContain("innerHTML");
-    expect(inspectorJs).toContain('href = "/doc-inspector.css"');
-    expect(inspectorJs).toContain("isOwner() && canOwn(art.scope)");
 
     await withServer({}, async ({ hub, srv, ownerToken, memberToken }) => {
       hub.proposeDocumentDraft(ownerPrincipal(), {
@@ -493,31 +491,6 @@ describe("token handoff through the URL fragment", () => {
     ]) {
       expect(isTokenAllowedOnHost(tok, PUBLIC_HOST)).toBe(false);
     }
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).toContain("isTokenAllowedOnHost(tok, window.location.hostname)");
-  });
-
-  test("a stored token is re-checked on read, so no request off loopback carries a non-member bearer", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    const getTokenBody = /function getToken\(\) \{([\s\S]*?)\n\}/.exec(app)?.[1] ?? "";
-    expect(getTokenBody).toContain("isTokenAllowedOnHost(stored, window.location.hostname)");
-    // Every bearer the console sends comes from getToken().
-    const bearers = [...consoleSource().matchAll(/Bearer \$\{([^}]+)\}/g)].map((m) => m[1] ?? "");
-    expect(bearers.length).toBeGreaterThan(0);
-    for (const source of bearers) expect(["token", "getToken()"]).toContain(source);
-  });
-
-  test("fragment cleanup rebuilds the URL from href, so a //host path cannot make replaceState throw", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).not.toContain("window.location.pathname + window.location.search");
-    expect(app).toContain('cleanUrl.hash = ""');
-  });
-
-  test("app.js routes every fragment read through the loopback gate", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).toContain('from "./session-handoff.js"');
-    expect(app).not.toContain('hash.slice("#token=".length)');
-    expect(app).toContain("handoffTokenFromHash(window.location.hash, window.location.hostname)");
   });
 });
 

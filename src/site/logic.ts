@@ -25,43 +25,12 @@ export const PERMISSIVE_SPDX = new Set([
   "NCSA",
 ]);
 
-export interface PrefState {
-  storedTheme: StoredTheme;
-  systemTheme: ThemeScheme;
-  lang: SiteLang;
-}
-
 export function normalizeLang(raw: string | null | undefined): SiteLang | null {
   if (!raw) return null;
   const v = raw.trim().toLowerCase();
   if (v === "en" || v === "en-us" || v.startsWith("en-")) return "en";
   if (v === "pt" || v === "pt-br" || v.startsWith("pt-")) return "pt-BR";
   return null;
-}
-
-export function detectBrowserLang(
-  languages: readonly string[] | undefined,
-  fallback: string | undefined,
-): SiteLang {
-  const candidates = languages && languages.length > 0 ? languages : fallback ? [fallback] : [];
-  for (const tag of candidates) {
-    if (/^pt\b/i.test(tag)) return "pt-BR";
-    if (/^en\b/i.test(tag)) return "en";
-  }
-  return "en";
-}
-
-export function resolveInitialLang(input: {
-  queryLang: string | null | undefined;
-  storedLang: string | null | undefined;
-  browserLanguages?: readonly string[] | undefined;
-  browserLanguage?: string | undefined;
-}): SiteLang {
-  return (
-    normalizeLang(input.queryLang) ??
-    normalizeLang(input.storedLang) ??
-    detectBrowserLang(input.browserLanguages, input.browserLanguage)
-  );
 }
 
 export function effectiveTheme(stored: StoredTheme, system: ThemeScheme): ThemeScheme {
