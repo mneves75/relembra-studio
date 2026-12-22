@@ -822,6 +822,7 @@ input[type="search"]::-webkit-search-cancel-button {
 .stage-head h2 {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 1.0625rem;
   font-weight: 520;
   letter-spacing: -0.01em;
@@ -1096,6 +1097,7 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .evidence-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
   padding: 16px 18px;
@@ -1112,6 +1114,12 @@ input[type="search"]::-webkit-search-cancel-button {
   font-size: 0.8125rem;
   color: var(--ink-soft);
   overflow-wrap: anywhere;
+}
+
+/* A scope or subject name can be longer than a phone is wide. */
+.evidence-meta .chip {
+  flex-shrink: 1;
+  white-space: normal;
 }
 
 .evidence-title {
@@ -1291,8 +1299,15 @@ input[type="search"]::-webkit-search-cancel-button {
   overflow-wrap: anywhere;
 }
 
-.data-table td .actions-row {
-  flex-wrap: wrap;
+/* Keep the three actions of a row on one line and give the names what the short columns leave. */
+@container (width >= 900px) {
+  .data-table .col-short {
+    inline-size: 7.5rem;
+  }
+
+  .data-table .col-actions {
+    inline-size: 19rem;
+  }
 }
 
 @container (width < 620px) {
@@ -1339,10 +1354,6 @@ input[type="search"]::-webkit-search-cancel-button {
 
   .data-table td > * {
     justify-self: start;
-  }
-
-  .data-table td .actions-row {
-    flex-wrap: wrap;
   }
 
   .data-table td.cell-mono {

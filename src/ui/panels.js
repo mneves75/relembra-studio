@@ -1,9 +1,11 @@
 import {
   chip,
+  count,
   el,
   emptyRow,
   emptyState,
   JOB_STATE,
+  jobError,
   labelled,
   makeButton,
   modalityLabel,
@@ -180,7 +182,7 @@ async function loadInbox(read) {
       td("Escopo", j.scope),
       td("Tipo", modalityLabel(j.modality)),
       td("Estado", state),
-      td("Etapa", j.errorCode || stageLabel(j.stage)),
+      td("Etapa", jobError(j) || stageLabel(j.stage)),
     );
     return tr;
   });
@@ -350,7 +352,7 @@ async function loadDossiersAndMatrices(read) {
     meta.append(
       chip(d.scope),
       labelled(DOSSIER_STATUS, d.status),
-      chip(`${d.claims?.length ?? 0} afirmações`),
+      chip(count(d.claims?.length ?? 0, "afirmação", "afirmações")),
     );
     card.append(meta, el("h3", "evidence-title", d.title));
     if (d.staleReason) card.append(el("p", "muted-text", `Motivo: ${d.staleReason}`));
@@ -683,7 +685,7 @@ async function submitSearch() {
     renderRelembraHits(memRes);
     const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
     app.announceStatus(
-      `${res.abstained ? "Sem evidência suficiente no acervo" : `${res.hits.length} ${res.hits.length === 1 ? "trecho" : "trechos"} no acervo`} · ${memCount} ${memCount === 1 ? "memória curada" : "memórias curadas"}.`,
+      `${res.abstained ? "Sem evidência suficiente no acervo" : `${count(res.hits.length, "trecho", "trechos")} no acervo`} · ${count(memCount, "memória curada", "memórias curadas")}.`,
     );
   } catch (err) {
     if (!app.isSessionCurrent(epoch)) return;

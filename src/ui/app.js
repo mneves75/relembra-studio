@@ -7,9 +7,11 @@ import {
 } from "@ui-sdk/core";
 import {
   chip,
+  count,
   el,
   emptyState,
   JOB_STATE,
+  jobError,
   makeButton,
   modalityLabel,
   setCount,
@@ -418,7 +420,7 @@ function renderFocus({ proposed, openDrafts = 0, draft, active, failed, job, fac
       el("div", "focus-figure", failed),
       el("span", "focus-tag", failed === 1 ? "captura falhou" : "capturas falharam"),
       el("p", "focus-title", j.submittedUrl || modalityLabel(j.modality)),
-      el("p", "focus-sub", j.errorCode || j.errorDetail || j.scope),
+      el("p", "focus-sub", jobError(j) || j.scope),
     );
     actions.append(makeButton("Ver fila", "btn-primary", async () => goTo("tab-inbox")));
   } else if (active > 0) {
@@ -506,9 +508,7 @@ async function loadOverview(read) {
   setText("stat-memories", stats ? String(stats.liveMemories) : "–");
   setText(
     "stat-memories-sub",
-    stats
-      ? `em ${stats.scopesCount} ${stats.scopesCount === 1 ? "escopo" : "escopos"}`
-      : "indisponível",
+    stats ? `em ${count(stats.scopesCount, "escopo", "escopos")}` : "indisponível",
   );
 
   const recent = document.getElementById("overview-recent");
@@ -516,10 +516,9 @@ async function loadOverview(read) {
     const rows = arts.map((a) => {
       const row = el("div", "row-item");
       const main = el("div", "row-main");
-      main.append(
-        el("span", "row-title", a.title),
-        el("span", "row-sub", `${modalityLabel(a.modality)} · ${a.scope}`),
-      );
+      const origin = el("span", "row-sub", `${modalityLabel(a.modality)} · ${a.scope}`);
+      origin.title = a.scope;
+      main.append(el("span", "row-title", a.title), origin);
       const open = makeButton("Abrir", "btn-secondary", () => openZoom({ artifactId: a.id }));
       row.append(el("span", "row-date", shortDate(a.firstIngestedAt)), main, open);
       return row;
@@ -539,7 +538,7 @@ async function loadOverview(read) {
       const n = counts.get(scope) ?? 0;
       main.append(
         el("span", "row-title", scope),
-        el("span", "row-sub", `${n} ${n === 1 ? "memória" : "memórias"}`),
+        el("span", "row-sub", count(n, "memória", "memórias")),
       );
       row.append(
         main,

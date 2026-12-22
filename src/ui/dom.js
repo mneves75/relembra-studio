@@ -42,6 +42,18 @@ export function makeButton(label, cls, onClick) {
   return btn;
 }
 
+export const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+const JOB_ERROR = {
+  SsrfBlockedError: "Endereço bloqueado: não é público",
+  ExternalFetchBlockedError: "Busca externa desligada neste escopo",
+  IngestRateLimitError: "Muitos envios seguidos; tente mais tarde",
+  cancelled: "Cancelada",
+};
+
+/** What went wrong with a capture, in words. */
+export const jobError = (job) => JOB_ERROR[job.errorCode] ?? job.errorDetail ?? job.errorCode;
+
 export function chip(text, tone = "quiet") {
   return el("span", `chip chip-${tone}`, text);
 }
