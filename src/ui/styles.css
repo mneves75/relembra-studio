@@ -546,8 +546,9 @@ button[aria-busy="true"] {
   cursor: pointer;
 }
 
+/* Wide enough for either language, so switching moves nothing. */
 #btn-capture-shortcut {
-  min-inline-size: 7.75rem;
+  min-inline-size: 8.5rem;
 }
 
 .search-trigger-label {
@@ -1484,6 +1485,10 @@ input[type="search"]::-webkit-search-cancel-button {
 .connect-help {
   font-size: 0.8125rem;
   color: var(--ink-soft);
+}
+
+html[data-translating] body {
+  visibility: hidden;
 }
 
 body[data-session="online"] .connect,

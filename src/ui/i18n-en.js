@@ -1,4 +1,6 @@
-const EXACT = new Map([
+import { applyLang } from "./translate.js";
+
+const TEXT = new Map([
   ["Segundo cérebro local", "Local second brain"],
   ["Abrir menu de áreas", "Open areas menu"],
   ["Acervo", "Library"],
@@ -81,51 +83,9 @@ const ATTRS = [
   ],
 ];
 
-const originals = new WeakMap();
-const attrOriginals = new WeakMap();
-
-function swapTextNode(node, isEn) {
-  const raw = node.nodeValue;
-  const trimmed = raw?.trim();
-  if (!trimmed) return;
-  if (!isEn) {
-    if (!originals.has(node)) return;
-    node.nodeValue = originals.get(node);
-    originals.delete(node);
-    return;
-  }
-  const hit = EXACT.get(trimmed);
-  if (!hit || originals.has(node)) return;
-  originals.set(node, raw);
-  node.nodeValue = raw.replace(trimmed, hit);
-}
-
-function swapElementAttr(el, attr, map, isEn) {
-  let saved = attrOriginals.get(el);
-  if (!isEn) {
-    if (!saved?.has(attr)) return;
-    el.setAttribute(attr, saved.get(attr));
-    saved.delete(attr);
-    return;
-  }
-  const cur = el.getAttribute(attr) || "";
-  const hit = map.get(cur);
-  if (!hit || saved?.has(attr)) return;
-  if (!saved) {
-    saved = new Map();
-    attrOriginals.set(el, saved);
-  }
-  saved.set(attr, cur);
-  el.setAttribute(attr, hit);
-}
-
-export function applyConsoleLang(lang) {
-  const isEn = lang === "en";
-  document.documentElement.lang = isEn ? "en" : "pt-BR";
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) swapTextNode(node, isEn);
-  for (const [attr, map] of ATTRS) {
-    for (const el of document.querySelectorAll(`[${attr}]`)) swapElementAttr(el, attr, map, isEn);
-  }
-  document.title = isEn ? "Relembra Studio · Local Second Brain" : "Relembra Studio";
-}
+export const applyConsoleLang = (lang) =>
+  applyLang(lang, {
+    text: TEXT,
+    attrs: ATTRS,
+    title: ["Relembra Studio", "Relembra Studio · Local Second Brain"],
+  });

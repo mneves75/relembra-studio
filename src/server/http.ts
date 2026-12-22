@@ -21,6 +21,7 @@ import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
   LicenseFirewallError,
@@ -35,6 +36,7 @@ import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
+const EXTERNAL_CHANGE_CHECK_MS = 1_000;
 const FORWARDING_HEADERS = [
   "forwarded",
   "x-forwarded-for",
@@ -93,6 +95,15 @@ function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
+}
+
+const WRITE_TOOLS = new Set(
+  STUDIO_TOOL_MANIFEST.filter((tool) => !tool.annotations.readOnlyHint).map((tool) => tool.name),
+);
+
+function callsWriteTool(body: unknown): boolean {
+  const { method, params } = (body ?? {}) as { method?: unknown; params?: { name?: unknown } };
+  return method === "tools/call" && WRITE_TOOLS.has(String(params?.name));
 }
 
 function decodePathSegment(raw: string): string {
@@ -368,6 +379,17 @@ export async function startStudioHttpServer(
     ? setInterval(syncOrgAccess, Math.max(10, options.orgRevalidateMs ?? DEFAULT_ORG_REVALIDATE_MS))
     : undefined;
   orgTimer?.unref();
+  // Agents on stdio and the CLI write to the same database from other processes. SQLite counts
+  // their commits, so an open page hears about them too.
+  let seenVersion = options.hub.externalVersion();
+  const externalTimer = setInterval(() => {
+    if (sse.clientCount() === 0) return;
+    const current = options.hub.externalVersion();
+    if (current === seenVersion) return;
+    seenVersion = current;
+    sse.announce();
+  }, EXTERNAL_CHANGE_CHECK_MS);
+  externalTimer.unref();
   const launchCodes = new Map<
     string,
     { readonly bearerToken: string; readonly expiresAt: number }
@@ -618,6 +640,7 @@ export async function startStudioHttpServer(
         }
         const body = await readJsonBody(req);
         const rpcResp = await dispatcher.dispatch(body, principal);
+        if (callsWriteTool(body)) sse.announce();
         if (rpcResp === null) {
           applySecurityHeaders(res);
           res.writeHead(202, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
@@ -1140,6 +1163,7 @@ export async function startStudioHttpServer(
       if (method === "POST" && pathname.startsWith("/api/facts/") && pathname.endsWith("/reject")) {
         const factId = segmentBetween(pathname, "/api/facts/", "/reject");
         options.hub.rejectFactCandidate(principal, factId);
+        sse.announce();
         replyJson(200, { rejected: factId });
         return;
       }
@@ -1175,10 +1199,11 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        replySnapshotJson(() => ({
+        // Reads add audit rows and publish no event, so this answer never counts as current.
+        replyJson(200, {
           audit: options.hub.listAuditReads(principal, 100),
           securityEvents: options.hub.listSecurityEvents(principal, 100),
-        }));
+        });
         return;
       }
 
@@ -1208,6 +1233,7 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/purge/resume") {
         const result = await options.hub.resumePartialPurges(principal);
+        sse.announce();
         replyJson(200, { resume: result });
         return;
       }
@@ -1231,6 +1257,7 @@ export async function startStudioHttpServer(
         requireOwner(principal);
         const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
         const report = await runnerFn(options.hub, principal);
+        sse.announce();
         replyJson(200, { report });
         return;
       }
@@ -1362,6 +1389,7 @@ export async function startStudioHttpServer(
     issueLaunchCode,
     async close() {
       if (orgTimer) clearInterval(orgTimer);
+      clearInterval(externalTimer);
       launchCodes.clear();
       sse.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

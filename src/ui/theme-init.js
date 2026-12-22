@@ -22,5 +22,7 @@
               )
             ? "pt-BR"
             : "en";
+    // The markup is Portuguese. Keep it hidden until setLang has translated it.
+    if (d.lang === "en") d.dataset.translating = "";
   } catch {}
 })();

@@ -208,9 +208,13 @@ async function setLang(choice, persist = true) {
   for (const b of langBtns) {
     b.setAttribute("aria-pressed", b.dataset.langChoice === lang ? "true" : "false");
   }
-  if (lang === "en" || applyEnMod) {
-    applyEnMod ??= (await import("/i18n-en.js")).applyConsoleLang;
-    applyEnMod(lang);
+  try {
+    if (lang === "en" || applyEnMod) {
+      applyEnMod ??= (await import("/i18n-en.js")).applyConsoleLang;
+      applyEnMod(lang);
+    }
+  } finally {
+    delete document.documentElement.dataset.translating;
   }
 }
 for (const b of langBtns) {
@@ -268,7 +272,7 @@ function activateTab(tab, { keepMenu = false } = {}) {
       navToggle.focus({ preventScroll: true });
     setNavOpen(false);
   }
-  void refreshVisible();
+  void refreshVisible(false, knownSeq);
 }
 
 for (const tab of tabs) {
@@ -824,6 +828,8 @@ let liveStream = null;
 let refreshTimer = 0;
 let pendingSeq = 0;
 let refreshHeld = false;
+/** Last event number heard. While the stream is down, no reading counts as current. */
+let knownSeq = Infinity;
 
 function showStreamState(state) {
   // A reconnection attempt keeps the last label instead of flickering between two.
@@ -870,11 +876,15 @@ function openLiveStream(epoch) {
       }),
     onState(state) {
       showStreamState(state);
+      if (state !== "live") knownSeq = Infinity;
       // Before /api/me answers, connectSession reports the refusal.
       if (state === "refused" && currentPrincipal && isSessionCurrent(epoch))
         endSession("Sessão encerrada: o token expirou ou foi revogado.");
     },
-    onProgress: scheduleRefresh,
+    onProgress(seq) {
+      knownSeq = seq;
+      scheduleRefresh(seq);
+    },
   });
 }
 
@@ -891,6 +901,7 @@ function clearProtectedViews() {
   coveredThrough.clear();
   earlyOverview = null;
   pendingSeq = 0;
+  knownSeq = Infinity;
   refreshHeld = false;
   liveStream?.close();
   liveStream = null;

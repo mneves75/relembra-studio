@@ -156,6 +156,18 @@ export class SseBroker {
     }
   }
 
+  /**
+   * Something changed that has no event of its own, such as a write by another process. Only the
+   * streams that carry numbers alone hear about it, so it names no scope and no entity.
+   */
+  announce(): void {
+    this.beforePublish?.();
+    const seq = ++this.seq;
+    for (const client of this.clients.values()) {
+      if (client.view === "signals") this.sendRaw(client, "upsert", null, seq);
+    }
+  }
+
   private sendRaw(client: SseClient, event: string, data: unknown, seq?: number): void {
     try {
       const prefix = seq !== undefined ? `id: ${seq}\n` : "";

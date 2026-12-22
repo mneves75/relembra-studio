@@ -39,21 +39,23 @@ const OWNER = {
   provenance: { agent: "fixture", harness: "browser", model: "fixture", host: "local" },
 };
 
+const webArticle = (url, title) => ({
+  scope: SCOPES[0],
+  opId: url,
+  modality: "web_article",
+  canonicalKey: `url:${url}`,
+  rawSubmittedRef: url,
+  whySaved: "Initial collection",
+  title,
+  extractorUsed: "fixture",
+  ssrfPolicyOk: true,
+  items: [{ itemKind: "web_article", text: `Synthetic text of ${title}`, spans: [] }],
+});
+
 function seed(hub, count) {
   for (let i = 0; i < count; i++) {
     const url = `https://example.org/source/${i}`;
-    hub.ingestExtractedArtifact(OWNER, {
-      scope: SCOPES[0],
-      opId: `seed-${i}`,
-      modality: "web_article",
-      canonicalKey: `url:${url}`,
-      rawSubmittedRef: url,
-      whySaved: "Initial collection",
-      title: `Archive ${i}`,
-      extractorUsed: "fixture",
-      ssrfPolicyOk: true,
-      items: [{ itemKind: "web_article", text: `Synthetic source ${i}`, spans: [] }],
-    });
+    hub.ingestExtractedArtifact(OWNER, webArticle(url, `Archive ${i}`));
   }
 }
 
@@ -190,6 +192,15 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR" }, flow) 
           text: `${title} arrived from another writer.`,
           whySaved: "Exercise the live stream",
         }),
+      async writeFromAnotherProcess(title) {
+        const other = openStudioDatabase({
+          dbPath: join(dir, "studio.db"),
+          vaultDir: join(dir, "vault"),
+        });
+        const url = `https://example.org/${encodeURIComponent(title)}`;
+        new StudioHub({ studioDb: other }).ingestExtractedArtifact(OWNER, webArticle(url, title));
+        await other.close();
+      },
       note: (title) =>
         page.locator("#artifacts-tbody").getByText(title, { exact: true }).first().waitFor(),
     });
@@ -278,7 +289,11 @@ const consoleFlow = (width) =>
     const boot = checkpoints[0];
     const end = checkpoints.at(-1);
     assert(bootRequests <= 4 && boot.sent + boot.received - bootPreload < 27000);
-    assert(requests.some(([step, path]) => step === "overview" && path === "/api/overview"));
+    // Nothing changed since the page last read it, so going back costs no request.
+    assert.deepEqual(
+      requests.filter(([step]) => step === "overview"),
+      [],
+    );
     assert(
       end.sent + end.received < (seedCount ? 85000 : 60000),
       "console transfer budget exceeded",
@@ -477,6 +492,16 @@ const liveFlow = (width) =>
     await navigate("inbox");
     await (await opened).finished();
     await checkSplitSnapshot(studio);
+
+    // An agent on stdio writes from its own process, which publishes no event here.
+    await studio.writeFromAnotherProcess("From another process");
+    await studio.note("From another process");
+
+    // A page that only listens stays silent. A read that caused an event would loop.
+    await page.waitForTimeout(1500);
+    const before = studio.requests.length;
+    await page.waitForTimeout(2500);
+    assert.equal(studio.requests.length, before, "an idle page kept asking");
     console.log(JSON.stringify({ flow: "live", width, ok: true }));
   });
 

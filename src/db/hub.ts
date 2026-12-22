@@ -542,6 +542,11 @@ export class StudioHub {
     }));
   }
 
+  /** Changes whenever another connection or process commits to this database. */
+  externalVersion(): unknown {
+    return this.db.prepare("PRAGMA data_version").get()?.["data_version"];
+  }
+
   recordAudit(entry: {
     readonly actor: string;
     readonly action: string;

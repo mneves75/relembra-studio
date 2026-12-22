@@ -49,9 +49,13 @@ async function setLang(choice, persist = true) {
   for (const b of langBtns) {
     b.setAttribute("aria-pressed", b.dataset.langChoice === lang ? "true" : "false");
   }
-  if (lang === "en" || applyEnMod) {
-    applyEnMod ??= (await import("/manual-en.js")).applyManualLang;
-    applyEnMod(lang);
+  try {
+    if (lang === "en" || applyEnMod) {
+      applyEnMod ??= (await import("/manual-en.js")).applyManualLang;
+      applyEnMod(lang);
+    }
+  } finally {
+    delete document.documentElement.dataset.translating;
   }
 }
 for (const b of langBtns) {
