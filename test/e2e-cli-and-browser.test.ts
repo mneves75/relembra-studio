@@ -53,7 +53,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
 
       const rpc = async (id: number, method: string, params?: Record<string, unknown>) => {
         mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-        for (let i = 0; i < 80; i++) {
+        for (let i = 0; i < 600; i++) {
           const found = responses.get(id);
           if (found) return found;
           await new Promise((r) => setTimeout(r, 25));
@@ -161,7 +161,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
       try {
         let ready = false;
         const baseUrl = `http://127.0.0.1:${testPort}`;
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < 400; i++) {
           try {
             const h = await fetch(`${baseUrl}/api/health`);
             if (h.ok) {

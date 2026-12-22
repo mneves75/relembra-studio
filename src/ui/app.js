@@ -19,10 +19,10 @@ import {
   skeleton,
 } from "./dom.js";
 import { startLiveStream } from "./live-stream.js";
+import { connectPreferences } from "./preferences.js";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
 import { loadSnapshot } from "./snapshot.js";
 
-const STORAGE_THEME_KEY = "studio-theme";
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
 let sessionEpoch = 0;
@@ -157,70 +157,7 @@ function roleOf(me) {
 
 const ROLE_LABEL = { owner: "Dono do Studio", member: "Membro da empresa", agent: "Agente MCP" };
 
-// ---------------------------------------------------------------- Theme
-const themeButtons = [...document.querySelectorAll("[data-theme-choice]")];
-const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
-
-function readStoredTheme() {
-  try {
-    return localStorage.getItem(STORAGE_THEME_KEY) || "system";
-  } catch {
-    return "system";
-  }
-}
-
-function applyTheme(choice) {
-  const valid = choice === "light" || choice === "dark" ? choice : "system";
-  try {
-    if (valid === "system") localStorage.removeItem(STORAGE_THEME_KEY);
-    else localStorage.setItem(STORAGE_THEME_KEY, valid);
-  } catch {
-    // Theme still applies for this page view.
-  }
-  colorSchemeMeta?.setAttribute("content", valid === "system" ? "light dark" : valid);
-  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
-    m.content =
-      valid === "dark" || (valid === "system" && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
-  }
-  for (const btn of themeButtons) {
-    btn.setAttribute("aria-pressed", btn.dataset.themeChoice === valid ? "true" : "false");
-  }
-}
-
-applyTheme(readStoredTheme());
-for (const btn of themeButtons) {
-  btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice || "system"));
-}
-window.addEventListener("storage", (ev) => {
-  if (ev.key === STORAGE_THEME_KEY) applyTheme(ev.newValue || "system");
-  else if (ev.key === "studio-lang") setLang(ev.newValue || "pt-BR", false);
-});
-
-const langBtns = [...document.querySelectorAll("[data-lang-choice]")];
-let applyEnMod = null;
-async function setLang(choice, persist = true) {
-  const lang = choice === "en" ? "en" : "pt-BR";
-  if (persist) {
-    try {
-      localStorage.setItem("studio-lang", lang);
-    } catch {}
-  }
-  for (const b of langBtns) {
-    b.setAttribute("aria-pressed", b.dataset.langChoice === lang ? "true" : "false");
-  }
-  try {
-    if (lang === "en" || applyEnMod) {
-      applyEnMod ??= (await import("/i18n-en.js")).applyConsoleLang;
-      applyEnMod(lang);
-    }
-  } finally {
-    delete document.documentElement.dataset.translating;
-  }
-}
-for (const b of langBtns) {
-  b.addEventListener("click", () => setLang(b.dataset.langChoice || "pt-BR"));
-}
-if (document.documentElement.lang === "en") setLang("en", false);
+connectPreferences(async () => (await import("/i18n-en.js")).applyConsoleLang);
 
 // ---------------------------------------------------------------- Navigation
 const sidebar = document.getElementById("sidebar");

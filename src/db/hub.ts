@@ -270,6 +270,33 @@ function parseProofJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+export function toIngestJob(r: Record<string, unknown>): IngestJob {
+  return {
+    taskId: r["task_id"] as string,
+    scope: r["scope"] as string,
+    principalId: r["principal_id"] as string,
+    opId: r["op_id"] as string,
+    artifactId: (r["artifact_id"] as string | null) ?? null,
+    captureEventId: (r["capture_event_id"] as string | null) ?? null,
+    submittedUrl: (r["submitted_url"] as string | null) ?? null,
+    modality: r["modality"] as IngestJob["modality"],
+    state: r["state"] as IngestJob["state"],
+    progressPct: r["progress_pct"] as number,
+    stage: (r["stage"] as string | null) ?? null,
+    retriable: r["retriable"] === 1,
+    attempts: r["attempts"] as number,
+    maxAttempts: r["max_attempts"] as number,
+    extractorUsed: (r["extractor_used"] as string | null) ?? null,
+    ssrfPolicyOk: r["ssrf_policy_ok"] === 1,
+    errorCode: (r["error_code"] as string | null) ?? null,
+    errorDetail: (r["error_detail"] as string | null) ?? null,
+    resultJson: (r["result_json"] as string | null) ?? null,
+    createdAt: r["created_at"] as number,
+    updatedAt: r["updated_at"] as number,
+    expiresAt: r["expires_at"] as number,
+  };
+}
+
 export class StudioHub {
   readonly db: StudioDatabase["db"];
   readonly relembra: Relembra<StudioPrincipal>;
@@ -1293,30 +1320,7 @@ export class StudioHub {
       .filter((r) =>
         canPrincipalViewJob(principal, r["scope"] as string, r["principal_id"] as string),
       )
-      .map((r) => ({
-        taskId: r["task_id"] as string,
-        scope: r["scope"] as string,
-        principalId: r["principal_id"] as string,
-        opId: r["op_id"] as string,
-        artifactId: (r["artifact_id"] as string | null) ?? null,
-        captureEventId: (r["capture_event_id"] as string | null) ?? null,
-        submittedUrl: (r["submitted_url"] as string | null) ?? null,
-        modality: r["modality"] as IngestJob["modality"],
-        state: r["state"] as IngestJob["state"],
-        progressPct: r["progress_pct"] as number,
-        stage: (r["stage"] as string | null) ?? null,
-        retriable: r["retriable"] === 1,
-        attempts: r["attempts"] as number,
-        maxAttempts: r["max_attempts"] as number,
-        extractorUsed: (r["extractor_used"] as string | null) ?? null,
-        ssrfPolicyOk: r["ssrf_policy_ok"] === 1,
-        errorCode: (r["error_code"] as string | null) ?? null,
-        errorDetail: (r["error_detail"] as string | null) ?? null,
-        resultJson: (r["result_json"] as string | null) ?? null,
-        createdAt: r["created_at"] as number,
-        updatedAt: r["updated_at"] as number,
-        expiresAt: r["expires_at"] as number,
-      }));
+      .map(toIngestJob);
   }
 
   async search(principal: StudioPrincipal, input: SearchQueryInput): Promise<SearchResult> {

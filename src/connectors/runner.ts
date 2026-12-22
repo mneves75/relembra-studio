@@ -4,7 +4,7 @@ import { sep } from "node:path";
 import { OpConflictError, ScopeDeniedError } from "relembra";
 import { sha256Hex } from "../db/chunker.js";
 import { cachedStmt } from "../db/database.js";
-import type { StudioHub } from "../db/hub.js";
+import { type StudioHub, toIngestJob } from "../db/hub.js";
 import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
@@ -165,7 +165,7 @@ export class IngestJobRunner {
     if (!canPrincipalViewJob(principal, scope, authorId)) {
       return undefined;
     }
-    return this.mapJob(row);
+    return toIngestJob(row);
   }
 
   cancelJob(principal: StudioPrincipal, taskId: string): IngestJob {
@@ -319,7 +319,7 @@ export class IngestJobRunner {
     if (existingOpJob) {
       // Older jobs lack the input needed to establish that a retry is identical.
       if (existingOpJob["request_hash"] !== requestHash) throw new OpConflictError();
-      return { job: this.mapJob(existingOpJob), alreadyExisted: true };
+      return { job: toIngestJob(existingOpJob), alreadyExisted: true };
     }
 
     const scopePolicy = this.hub.getScopePolicy(principal, req.scope);
@@ -699,32 +699,5 @@ export class IngestJobRunner {
       "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
     ).run(state, pct, stage, Date.now(), taskId);
     return res.changes === 1;
-  }
-
-  private mapJob(r: Record<string, unknown>): IngestJob {
-    return {
-      taskId: r["task_id"] as string,
-      scope: r["scope"] as string,
-      principalId: r["principal_id"] as string,
-      opId: r["op_id"] as string,
-      artifactId: (r["artifact_id"] as string | null) ?? null,
-      captureEventId: (r["capture_event_id"] as string | null) ?? null,
-      submittedUrl: (r["submitted_url"] as string | null) ?? null,
-      modality: r["modality"] as IngestJob["modality"],
-      state: r["state"] as IngestJob["state"],
-      progressPct: r["progress_pct"] as number,
-      stage: (r["stage"] as string | null) ?? null,
-      retriable: r["retriable"] === 1,
-      attempts: r["attempts"] as number,
-      maxAttempts: r["max_attempts"] as number,
-      extractorUsed: (r["extractor_used"] as string | null) ?? null,
-      ssrfPolicyOk: r["ssrf_policy_ok"] === 1,
-      errorCode: (r["error_code"] as string | null) ?? null,
-      errorDetail: (r["error_detail"] as string | null) ?? null,
-      resultJson: (r["result_json"] as string | null) ?? null,
-      createdAt: r["created_at"] as number,
-      updatedAt: r["updated_at"] as number,
-      expiresAt: r["expires_at"] as number,
-    };
   }
 }

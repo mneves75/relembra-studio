@@ -1,32 +1,16 @@
-import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { promisify } from "node:util";
 import { chunkPdfPages, sha256Hex } from "../db/chunker.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import { buildMinimalSubprocessEnv } from "../security/policy.js";
-import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
+import { createCliRunner } from "./subprocess.js";
+import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
-const execFileAsync = promisify(execFile);
-
-const defaultCliRunner: CliRunner = async (cmd, args, options) => {
-  try {
-    const out = await execFileAsync(cmd, [...args], {
-      cwd: options?.cwd,
-      timeout: options?.timeoutMs ?? 60_000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: buildMinimalSubprocessEnv(options?.env),
-    });
-    return { code: 0, stdout: out.stdout, stderr: out.stderr };
-  } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-    return {
-      code: typeof e.code === "number" ? e.code : 1,
-      stdout: e.stdout ?? "",
-      stderr: e.stderr ?? e.message ?? "",
-    };
-  }
-};
+const defaultCliRunner = createCliRunner({
+  timeoutMs: 60_000,
+  maxBuffer: 16 * 1024 * 1024,
+  env: buildMinimalSubprocessEnv,
+});
 
 const MAX_PDF_SCAN_BYTES = 4 * 1024 * 1024;
 const MAX_PDF_BT_BLOCKS = 10_000;
