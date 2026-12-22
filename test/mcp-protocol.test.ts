@@ -146,26 +146,36 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         if (!firstHit) throw new Error("expected search hit");
 
         // Agent proposes candidate fact -> OK; Agent tries to approve -> DENIED; Owner approves -> wake shows it
-        const propResp = await dispatcher.dispatch(
-          {
-            jsonrpc: "2.0",
-            id: 5,
-            method: "tools/call",
-            params: {
-              name: "kb_promote_candidate",
-              arguments: {
-                action: "propose",
-                scope: "research/global",
-                itemId: firstHit.itemId,
-                spanId: firstHit.spanId,
-                proposedText: "SQLite FTS5 unicode61 keeps diacritic folding.",
+        const propose = async (id: number) => {
+          const resp = await dispatcher.dispatch(
+            {
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: {
+                name: "kb_promote_candidate",
+                arguments: {
+                  action: "propose",
+                  scope: "research/global",
+                  itemId: firstHit.itemId,
+                  spanId: firstHit.spanId,
+                  proposedText: "SQLite FTS5 unicode61 keeps diacritic folding.",
+                },
               },
             },
-          },
-          agent,
-        );
-        const factId = unwrapResult<{ structuredContent: { fact: { id: string } } }>(propResp)
-          .structuredContent.fact.id;
+            agent,
+          );
+          return unwrapResult<{ structuredContent: { fact: { id: string } } }>(resp)
+            .structuredContent.fact.id;
+        };
+        const factId = await propose(5);
+
+        // The same proposal again adds a second candidate, so clients must not repeat it by themselves
+        expect(await propose(50)).not.toBe(factId);
+        expect(
+          STUDIO_TOOL_MANIFEST.find((tool) => tool.name === "kb_promote_candidate")?.annotations
+            .idempotentHint,
+        ).toBe(false);
 
         const agentApprove = await dispatcher.dispatch(
           {
