@@ -2,14 +2,36 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-22
+
+The console starts from one document, keeps its live updates after a dropped connection, and does not move while it loads. Numbers and causes are in [docs/performance.md](docs/performance.md).
+
+### Breaking
+
+- The package entry no longer exports `createEncryptedSparsebundle`, `attachEncryptedSparsebundle`, `detachSparsebundle`, `runGitleaksDirScan`, `buildFfmpegKeyframeArgs` and `validateSpdxExpression`. Nothing in Studio called them. `createEncryptedSparsebundle` never passed the password it asked for.
+- The server serves only the built pages in `dist/ui`. `/app.js`, `/styles.css`, `/theme-init.js`, `/manual.css` and `/manual.js` no longer exist, because each page carries its own CSS and JS.
+
+### Added
+
+- `docs/formal/LiveStream.tla` models the stream between server and page. Its four controls each bring back one way of losing an update.
+- The build inlines each page's CSS and JS. The Content Security Policy allows those exact bytes by SHA-256 hash and still has no `unsafe-inline`.
+- Browser checks now cover reconnection, writes missed before the subscription, writes by another process, sign-in tokens off loopback, a token revoked during sign-in, and pages that arrive in pieces.
 
 ### Changed
 
-- The MCP instructions and tool descriptions now say what each tool returns, its default limits, and when to use the memory tools or the `kb_*` tools. `AGENTS.md` states the same rules without capitals for emphasis.
+- The first render needs 4 requests instead of 7 and 22% fewer bytes. Panel code loads after it. An area that nothing changed opens again without a request.
+- Pages reconnect to the live stream on their own and read only what they missed.
+- Every pressed control answers, with reduced motion too. Tabs and the manual index switch at once, and dialogs close faster than they open.
+- CI runs tests, console and guide as three jobs.
+- The MCP instructions and tool descriptions say what each tool returns, its default limits, and when to use the memory tools or the `kb_*` tools.
+- `bun run dev` builds before it starts.
 
 ### Fixed
 
+- The live stream never reconnected after a drop. A write between the first read and the subscription, by another process, or over MCP never reached an open page.
+- Submitting the capture form twice in a row stored the capture twice.
+- `main` could shift the top bar when Chrome painted a page that was still arriving. English readers saw the Portuguese page first.
+- Evidence cards ran up to 234 px off a phone screen. Counts of one read as plurals. The queue showed raw error class names.
 - `note`, `supersede` and `kb_doc` no longer claim to be idempotent. Their `opId` is optional, and without one a repeated `note` or `kb_doc` `put` writes again.
 
 ## [0.10.0] - 2026-12-20

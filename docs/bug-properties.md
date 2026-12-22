@@ -26,5 +26,23 @@ byte afterwards.
 | `MemberAccess` host/origin token boundary & directory grant isolation (`0.7.0`) | `MemberAccess enforces loopback vs public token rules and exact OrgDirectory grant isolation` | Relax `isTokenAllowedOnHost` regex in `src/ui/session-handoff.js` | yes |
 | `opId` conflict detection across all request fields (`0.6.0` / `0.7.0`) | `opId request-hash detects any altered capture field while replaying equivalent retries idempotently` | Omit `req.tags` from `requestHash` in `src/connectors/runner.ts` | yes |
 | `DocumentWorkflow` monotonic revisions, draft isolation & stale-base refusal (`0.8.0`) | `DocumentWorkflow: living doc revisions stay monotonic, drafts never surface in search, and stale publishes refuse unless forced` | Disable stale-base guard in `publishDocumentDraft` (`src/db/hub.ts`) | yes |
-| `SitePreferences` query > storage > browser precedence & sticky theme pin across OS flips (`0.9.0`) | `SitePreferences keeps query > storage > browser precedence and pins across OS flips` | Swap `storedLang` ahead of `queryLang` in `resolveInitialLang` (`src/site/logic.ts`) | yes |
+| `SitePreferences` query > storage > browser precedence & sticky theme pin across OS flips (`0.9.0`) | `SitePreferences keeps query > storage > browser precedence and pins across OS flips` | Read storage before the query in `site/assets/boot.js`; ignore storage, or take only the first language, in `src/ui/theme-init.js` | yes |
 | `SiteSimulator` SSRF/SPDX/draft isolation, agent scope boundaries & owner-only actions (`0.9.0`) | `SiteSimulator enforces SSRF, SPDX, draft isolation, scope boundaries, and owner-only actions` | Remove `if (rec.status === "draft") return false;` in `visibleSimRecords` (`src/site/logic.ts`) | yes |
+| Live updates lost after a drop, an error or a split frame (`0.11.0`) | `LiveStream: the page learns the last event number across drops, errors and split frames` | Skip the snapshot number in `src/ui/live-stream.ts` | yes |
+| A stream request that never gets an answer (`0.11.0`) | `LiveStream: a server that never answers is asked again, and close leaves no timer` | Remove the time limit from `open`; leave the retry timer on `close` | yes |
+
+## Browser regressions
+
+These need a real page, so `scripts/measure-ui.mjs` holds them. Each one failed with the defect
+planted back.
+
+| Bug (`0.11.0`) | Flow |
+| --- | --- |
+| A write before the subscription, during a drop, or by another process never reaches the page | `live` |
+| A read from before a restart hides newer data when the clock went back | `live` |
+| The overview shows old data after a capture in another area | `console` |
+| Two submits store two captures | `interaction` |
+| An action that waited for its code runs in the next session | `token` |
+| A token revoked during sign-in leaves a session open without updates | `token` |
+| An owner token leaves the browser off loopback, or a link signs a reader in | `token` |
+| A page that arrives in pieces moves | `partial pages` |
