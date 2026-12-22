@@ -4,6 +4,14 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP instructions and tool descriptions now say what each tool returns, its default limits, and when to use the memory tools or the `kb_*` tools. `AGENTS.md` states the same rules without capitals for emphasis.
+
+### Fixed
+
+- `note`, `supersede` and `kb_doc` no longer claim to be idempotent. Their `opId` is optional, and without one a repeated `note` or `kb_doc` `put` writes again.
+
 ## [0.10.0] - 2026-12-20
 
 ### Polish Passes (`break-ui` -> `fix-layout-shift` -> `mobile-native` -> `review-animations` -> `emil-design-eng`), `cccc` Simplification & Cross-Model Review Fixes
