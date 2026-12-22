@@ -168,7 +168,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_ingest",
     title: "Capture source into Relembra Studio",
     description:
-      "Ingests an article, link, PDF paper, video, GitHub repository, local doc, or agent note into the caller's authorized scope with mandatory anti-firehose why_saved rationale. Give the content as url, filePath, rawBytesBase64 or text. modality is inferred when omitted, and a GitHub repository url is always ingested as github_repo. docPath makes the capture a revision of a living document and cannot be combined with url. With async true the call returns a taskId to poll with kb_status.",
+      "Ingests an article, link, PDF paper, video, GitHub repository, local doc, or agent note into the caller's authorized scope with mandatory anti-firehose why_saved rationale. Give the content as url, filePath, rawBytesBase64 or text. modality is inferred when omitted (rawBytesBase64 alone is read as a PDF), and a GitHub repository url is always ingested as github_repo. docPath makes the capture a revision of a living document and cannot be combined with url. With async true the call returns a taskId to poll with kb_status.",
     inputSchema: {
       type: "object",
       properties: {
@@ -333,7 +333,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_compare",
     title: "Read or upsert comparison matrices",
     description:
-      "Compares ingested artifacts side-by-side against explicit criteria with span-backed or explicit-missing verdicts. action list takes an optional scope; get needs slug; upsert needs scope, slug and title, and takes criteria and cells.",
+      "Compares ingested artifacts side-by-side against explicit criteria with span-backed or explicit-missing verdicts. action list takes an optional scope; get needs slug; upsert needs scope, slug and title, and takes criteria and cells; it replaces the whole matrix, so any criterion or cell left out is deleted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -346,7 +346,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
           type: "array",
           items: { type: "object" },
           description:
-            "Each cell is an object with artifactId, criterionKey, valueText and verdictStatus (verified, inferred, missing, contradicted or stale), plus itemId and spanId when a span backs the cell",
+            "Each cell is an object with artifactId, criterionKey, valueText and verdictStatus (verified, inferred, missing, contradicted or stale), plus itemId and spanId when a span backs the cell; verified requires both",
         },
       },
       required: ["action"],
@@ -358,7 +358,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_dossier",
     title: "Read or compile grounded Layer-2 dossiers",
     description:
-      "Reads existing dossiers or compiles a new/updated dossier whose every claim cites >=1 immutable span. action list takes an optional scope; get needs id or slug; compile needs scope, slug, title, bodyMarkdown and at least one claim, and topicKind defaults to topic.",
+      "Reads existing dossiers or compiles a new/updated dossier whose every claim cites >=1 immutable span. action list takes an optional scope; get needs id or slug; compile needs scope, slug, title, bodyMarkdown and at least one claim, and topicKind defaults to topic; compiling an existing slug replaces its body and all its claims.",
     inputSchema: {
       type: "object",
       properties: {
@@ -403,7 +403,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_promote_candidate",
     title: "Propose or owner-approve promotion to Relembra Layer 3",
     description:
-      "Agents can propose span-cited candidate facts ('propose'); only human owners can approve promotion into curated Layer-3 relembra memory ('approve' or 'reject'). action list takes an optional scope; propose needs scope, itemId, spanId and proposedText, and takes subjectName and rationale; approve needs factId and takes editedText; reject needs factId.",
+      "Agents can propose span-cited candidate facts ('propose'); only human owners can approve promotion into curated Layer-3 relembra memory ('approve' or 'reject'). action list takes an optional scope; propose needs scope, itemId, spanId and proposedText, takes subjectName and rationale, and adds a new candidate on every call; approve needs factId and takes editedText; reject needs factId.",
     inputSchema: {
       type: "object",
       properties: {
@@ -420,7 +420,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
       required: ["action"],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "supersede",
@@ -444,7 +444,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_doc",
     title: "Manage living documents, revision history, diffs, drafts, and rollbacks",
     description:
-      "Provides GitHub-style document workflows inside Relembra Studio: list, put (new revision with optional expectedRevision), history, unified diff, propose_draft (invisible in search until owner publishes), list_drafts, publish_draft (owner-only), discard_draft, and rollback (owner-only forward revision). list takes optional scope, prefix and limit. put and propose_draft need scope, docPath, text and whySaved, and take expectedRevision. history, diff and rollback find the document by artifactId, or by docPath with an optional scope. diff compares up to the live revision unless toRevision or draftItemId is given. rollback also needs toRevision and whySaved. publish_draft and discard_draft need draftItemId.",
+      "Provides GitHub-style document workflows inside Relembra Studio: list, put (new revision with optional expectedRevision), history, unified diff, propose_draft (invisible in search until owner publishes), list_drafts, publish_draft (owner-only), discard_draft, and rollback (owner-only forward revision). list takes optional scope, prefix and limit. list_drafts takes optional scope and artifactId. put and propose_draft need scope, docPath, text and whySaved, and take expectedRevision. history, diff and rollback find the document by artifactId, or by docPath with an optional scope. diff compares up to the live revision unless toRevision or draftItemId is given. rollback also needs toRevision and whySaved. publish_draft and discard_draft need draftItemId.",
     inputSchema: {
       type: "object",
       properties: {

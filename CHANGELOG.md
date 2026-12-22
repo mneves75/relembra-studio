@@ -10,7 +10,8 @@ All notable changes to **Relembra Studio** are documented in this file.
 
 ### Fixed
 
-- `note`, `supersede` and `kb_doc` no longer claim to be idempotent. Their `opId` is optional, and without one a repeated `note` or `kb_doc` `put` writes again.
+- `note`, `supersede`, `kb_doc` and `kb_promote_candidate` no longer claim to be idempotent. In the first three `opId` is optional, and without one a repeated `note` or `kb_doc` `put` writes again. Every `propose` adds a new candidate.
+- `kb_compare` and `kb_dossier` now say that `upsert` and `compile` replace the whole matrix or dossier, so whatever the caller leaves out is deleted.
 
 ## [0.10.0] - 2026-12-20
 
