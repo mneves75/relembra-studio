@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 
 const CUTS = 12;
 const PAGES_AT_ONCE = 6;
-const PAINT_LIMIT_MS = 1500;
+const HELD_MS = 300;
 
 /** Evenly spaced element starts, plus every group in the top bar, where the parser once yielded. */
 function cutPoints(html) {
@@ -42,17 +42,23 @@ async function openPage(browser) {
   return page;
 }
 
+/** Where the first paint is allowed: at the element named by rel=expect, or anywhere without it. */
+function paintAllowedFrom(html) {
+  const id = /<link rel="expect" href="#([^"]+)"/.exec(html)?.[1];
+  return id ? html.indexOf(">", html.indexOf(` id="${id}"`)) : 0;
+}
+
 /** Send the first part, wait until it is on screen, send the rest, then read what moved. */
-async function loadInTwoParts(page, url, width, sendRest) {
+async function loadInTwoParts(page, { url, width, mayPaint }, sendRest) {
   await page.setViewportSize({ width, height: 900 });
   await page.goto(url, { waitUntil: "commit" });
-  const painted = await page
-    .waitForFunction(() => performance.getEntriesByName("first-contentful-paint").length, null, {
-      polling: 25,
-      timeout: PAINT_LIMIT_MS,
-    })
-    .then(() => true)
-    .catch(() => false);
+  const paints = () => performance.getEntriesByName("first-contentful-paint").length;
+  // A case that has not painted would pass without testing anything, so wait as long as it takes.
+  if (mayPaint) await page.waitForFunction(paints, null, { polling: 25 });
+  else {
+    await page.waitForTimeout(HELD_MS);
+    assert.equal(await page.evaluate(paints), 0, `${url} painted an unfinished top bar`);
+  }
   sendRest(url);
   await page.waitForLoadState("load");
   // The console has handled the refused session once the restoring mark is gone.
@@ -61,7 +67,7 @@ async function loadInTwoParts(page, url, width, sendRest) {
   await page.evaluate(
     () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
   );
-  return { painted, shifts: await page.evaluate(() => window.shifts) };
+  return page.evaluate(() => window.shifts);
 }
 
 export async function checkPartialPages(browser, { expectShifts = false } = {}) {
@@ -73,9 +79,9 @@ export async function checkPartialPages(browser, { expectShifts = false } = {}) 
     }),
   );
   const waiting = new Map();
-  const sendRest = (url) => waiting.get(new URL(url).search)();
+  const sendRest = (url) => waiting.get(url)();
   const server = createServer((req, res) => {
-    const { pathname, search, searchParams } = new URL(req.url, "http://localhost");
+    const { href, pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`);
     const html = pages.get(pathname.slice(1));
     if (!html) {
       res.writeHead(401, { "Content-Type": "application/json" }).end('{"error":"unauthorized"}');
@@ -84,7 +90,7 @@ export async function checkPartialPages(browser, { expectShifts = false } = {}) 
     const cut = Number(searchParams.get("cut"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.write(html.slice(0, cut));
-    waiting.set(search, () => res.end(html.slice(cut)));
+    waiting.set(href, () => res.end(html.slice(cut)));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -92,20 +98,23 @@ export async function checkPartialPages(browser, { expectShifts = false } = {}) 
     const cases = [...pages].flatMap(([name, html]) =>
       cutPoints(html)
         .slice(expectShifts ? -2 : 0)
-        .flatMap((cut) => [375, 1440].map((width) => ({ name, cut, width }))),
+        .flatMap((cut) =>
+          [375, 1440].map((width) => ({
+            url: `http://127.0.0.1:${server.address().port}/${name}?cut=${cut}&width=${width}`,
+            width,
+            mayPaint: cut > paintAllowedFrom(html),
+          })),
+        ),
     );
     const moved = [];
-    let paintedEarly = 0;
     let next = 0;
     await Promise.all(
       Array.from({ length: PAGES_AT_ONCE }, async () => {
         const page = await openPage(browser);
         while (next < cases.length) {
-          const { name, cut, width } = cases[next++];
-          const url = `http://127.0.0.1:${server.address().port}/${name}?cut=${cut}&case=${name}-${width}`;
-          const { painted, shifts } = await loadInTwoParts(page, url, width, sendRest);
-          if (painted) paintedEarly += 1;
-          if (shifts.length) moved.push({ name, cut, width, shifts });
+          const current = cases[next++];
+          const shifts = await loadInTwoParts(page, current, sendRest);
+          if (shifts.length) moved.push({ url: current.url, shifts });
         }
         await page.close();
       }),
@@ -113,17 +122,13 @@ export async function checkPartialPages(browser, { expectShifts = false } = {}) 
     console.log(
       JSON.stringify({
         partialPages: cases.length,
-        paintedEarly,
+        paintedEarly: cases.filter(({ mayPaint }) => mayPaint).length,
         moved: moved.length,
         expectShifts,
       }),
     );
-    if (expectShifts) {
-      assert(moved.length > 0, "the control did not move");
-      return;
-    }
-    assert(paintedEarly > 0, "nothing was on screen before the rest arrived");
-    assert.deepEqual(moved, []);
+    if (expectShifts) assert(moved.length > 0, "the control did not move");
+    else assert.deepEqual(moved, []);
   } finally {
     server.closeAllConnections();
     server.close();

@@ -404,10 +404,12 @@ for (const [formId, action] of [
   ["ingest-form", "submitCapture"],
   ["search-form", "submitSearch"],
 ]) {
-  document.getElementById(formId)?.addEventListener("submit", (ev) => {
+  const form = document.getElementById(formId);
+  form?.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const { submitter } = ev;
-    void runAction("Não foi possível enviar", async () => (await loadPanels())[action](submitter));
+    // Not every submit names its button, and the button carries the busy mark.
+    const button = form.querySelector("button[type=submit]");
+    void runAction("Não foi possível enviar", async () => (await loadPanels())[action](button));
   });
 }
 document.getElementById("btn-run-eval")?.addEventListener("click", (ev) => {
@@ -832,19 +834,25 @@ function showStreamState(state) {
 
 function scheduleRefresh(seq) {
   pendingSeq = Math.max(pendingSeq, seq);
-  if (refreshHeld) return;
-  clearTimeout(refreshTimer);
+  // Later events join the running wait. Restarting it would starve the page during a long import.
+  if (refreshHeld || refreshTimer) return;
   refreshTimer = setTimeout(() => {
+    refreshTimer = 0;
     void refreshVisible(true, pendingSeq);
     pendingSeq = 0;
   }, 250);
+}
+
+function cancelRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = 0;
 }
 
 /** The first render and a capture load the view themselves, so events wait. Returns the release. */
 function holdLiveRefresh() {
   const epoch = sessionEpoch;
   refreshHeld = true;
-  clearTimeout(refreshTimer);
+  cancelRefresh();
   return () => {
     if (!isSessionCurrent(epoch)) return;
     refreshHeld = false;
@@ -866,12 +874,7 @@ function openLiveStream(epoch) {
       if (state === "refused" && currentPrincipal && isSessionCurrent(epoch))
         endSession("Sessão encerrada: o token expirou ou foi revogado.");
     },
-    // An event published between a read and this subscription is never sent. Its number is here.
-    onSnapshot(seq, resumed) {
-      if (resumed) coveredThrough.clear();
-      scheduleRefresh(resumed ? Infinity : seq);
-    },
-    onEvent: scheduleRefresh,
+    onProgress: scheduleRefresh,
   });
 }
 
@@ -884,7 +887,7 @@ function clearProtectedViews() {
   refreshing.clear();
   currentPrincipal = null;
   bumpSessionEpoch();
-  clearTimeout(refreshTimer);
+  cancelRefresh();
   coveredThrough.clear();
   earlyOverview = null;
   pendingSeq = 0;

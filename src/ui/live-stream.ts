@@ -7,12 +7,8 @@ export type StreamState = "connecting" | "live" | "waiting" | "refused";
 export interface LiveStreamOptions {
   readonly open: (signal: AbortSignal) => Promise<Response>;
   readonly onState: (state: StreamState) => void;
-  /**
-   * The server had published events up to `seq` when it registered this stream. After a gap
-   * (`resumed`) the server may have restarted its count, so no earlier coverage is valid.
-   */
-  readonly onSnapshot: (seq: number, resumed: boolean) => void;
-  readonly onEvent: (seq: number) => void;
+  /** The server has published events up to `seq`, counting those sent before this stream opened. */
+  readonly onProgress: (seq: number) => void;
 }
 
 export interface LiveStream {
@@ -25,12 +21,6 @@ const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
 /** The server pings every 20 s. Two missed pings mean a dead socket the browser has not noticed. */
 const SILENCE_MS = 45_000;
-
-/** Event number of a frame. A frame without one must never look already covered. */
-function frameSeq(frame: string): number {
-  const id = /^id: (\d+)$/m.exec(frame)?.[1];
-  return id === undefined ? Number.POSITIVE_INFINITY : Number(id);
-}
 
 async function readFrames(
   body: ReadableStream<Uint8Array>,
@@ -62,19 +52,13 @@ export function startLiveStream(options: LiveStreamOptions): LiveStream {
   const lifetime = new AbortController();
   const { signal } = lifetime;
   let wake: () => void = () => {};
-  let resumed = false;
   let retryMs = FIRST_RETRY_MS;
 
   const onFrame = (frame: string): void => {
     if (signal.aborted) return;
-    const event = /^event: (\w+)$/m.exec(frame)?.[1];
-    if (event === "snapshot") {
-      retryMs = FIRST_RETRY_MS;
-      options.onSnapshot(frameSeq(frame), resumed);
-      resumed = true;
-    } else if (event) {
-      options.onEvent(frameSeq(frame));
-    }
+    retryMs = FIRST_RETRY_MS;
+    const seq = /^id: (\d+)$/m.exec(frame)?.[1];
+    if (seq) options.onProgress(Number(seq));
   };
 
   /** One connection, from request to end. Returns false when the server refused the credential. */

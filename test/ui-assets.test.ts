@@ -211,7 +211,7 @@ test("JSON responses >= 256 B negotiate br/gzip while preserving small /api/heal
 
       const overviewRes = await download(`${url}/api/overview`, "br, gzip", undefined, { token });
       expect(overviewRes.status).toBe(200);
-      expect(overviewRes.headers["x-event-seq"]).toBe("0");
+      expect(overviewRes.headers["x-event-seq"]).toMatch(/^\d+$/);
     } finally {
       await close();
     }
@@ -278,7 +278,7 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
 
       const snap0 = await download(`${url}/api/overview`, "identity", undefined, { token: tokenA });
       expect(snap0.status).toBe(200);
-      expect(snap0.headers["x-event-seq"]).toBe("0");
+      const seqAtStart = Number(snap0.headers["x-event-seq"]);
 
       const postA = await download(`${url}/api/ingest`, "identity", undefined, {
         method: "POST",
@@ -297,7 +297,7 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
       const snapA = await download(`${url}/api/inbox`, "identity", undefined, { token: tokenA });
       expect(snapA.status).toBe(200);
       const seqAfterA = Number(snapA.headers["x-event-seq"]);
-      expect(seqAfterA).toBeGreaterThanOrEqual(1);
+      expect(seqAfterA).toBeGreaterThan(seqAtStart);
       await readUntil((t) => t.includes(`id: ${seqAfterA}\nevent: upsert\ndata: null\n\n`));
 
       // Concurrent write from Session B advances SSE id past Session A's snapshot watermark.

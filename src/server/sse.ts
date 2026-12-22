@@ -33,7 +33,11 @@ export class SseBroker {
   private readonly clients = new Map<string, SseClient>();
   private readonly heartbeat: ReturnType<typeof setInterval>;
   private readonly beforePublish: (() => void) | undefined;
-  private seq = 0;
+  /**
+   * Starts at the clock so numbers keep growing across restarts. A page that reconnects can then
+   * compare them with what it already read. See LiveStream in docs/formal/README.md.
+   */
+  private seq = Date.now();
 
   currentSeq(): number {
     return this.seq;

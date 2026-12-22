@@ -27,8 +27,8 @@ import {
   visibleSimRecords,
 } from "../src/site/logic.js";
 import type { StudioPrincipal } from "../src/types.js";
+import { startLiveStream } from "../src/ui/live-stream.js";
 import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
-
 import { loadSnapshot } from "../src/ui/snapshot.js";
 
 function samples(seed: number) {
@@ -831,6 +831,83 @@ test("a panel covers exactly the events included by every successful read", asyn
       },
     ),
   ).rejects.toThrow("incomplete panel");
+});
+
+test("LiveStream: the page learns the last event number across drops, errors and split frames", async () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  for (let seed = 0; seed < 60; seed++) {
+    const next = samples(seed);
+    let seq = 1_000;
+    let learned = 0;
+    let opened = 0;
+    let refuse = false;
+    let wire: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const states: string[] = [];
+    const send = (frame: string) => {
+      const bytes = new TextEncoder().encode(frame);
+      const cut = next(bytes.length);
+      wire?.enqueue(bytes.slice(0, cut));
+      wire?.enqueue(bytes.slice(cut));
+    };
+    const stream = startLiveStream({
+      open: async () => {
+        opened += 1;
+        if (refuse) return new Response(null, { status: 401 });
+        if (next(4) === 0) return new Response(null, { status: 503 });
+        if (next(4) === 0) throw new TypeError("network");
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            wire = controller;
+          },
+        });
+        send(`id: ${seq}\nevent: snapshot\ndata: null\n\n`);
+        return new Response(body);
+      },
+      onState: (state) => void states.push(state),
+      onProgress(n) {
+        learned = Math.max(learned, n);
+      },
+    });
+    const drop = () => {
+      wire?.close();
+      wire = undefined;
+    };
+    const reconnect = async () => {
+      for (let i = 0; i < 200 && states.at(-1) !== "live"; i++) {
+        if (states.at(-1) === "waiting") stream.retryNow();
+        await tick();
+      }
+      expect({ seed, state: states.at(-1) }).toEqual({ seed, state: "live" });
+    };
+    await reconnect();
+    for (let step = 0; step < 12; step++) {
+      const action = next(4);
+      if (action === 0) drop();
+      else if (action === 1) send(": ping\n\n");
+      else {
+        seq += 1;
+        send(`id: ${seq}\nevent: upsert\ndata: null\n\n`);
+      }
+      if (next(2)) await tick();
+    }
+    await tick();
+    await reconnect();
+    await tick();
+    expect({ seed, learned }).toEqual({ seed, learned: seq });
+
+    // A refused credential ends the stream: no state after it and no further request.
+    refuse = true;
+    drop();
+    for (let i = 0; i < 50 && states.at(-1) !== "refused"; i++) {
+      stream.retryNow();
+      await tick();
+    }
+    expect(states.at(-1)).toBe("refused");
+    const requests = opened;
+    stream.retryNow();
+    await tick();
+    expect(opened).toBe(requests);
+  }
 });
 
 test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surface in search, and stale publishes refuse unless forced", () =>
