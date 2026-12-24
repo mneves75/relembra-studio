@@ -42,6 +42,10 @@ The console starts from one document, keeps its live updates after a dropped con
 - Revalidating a video compared its transcript with the web page and always called it out of date.
 - `import-dir` let a file replace another one when both names led to the same document path. It now stops before writing. Its dry run predicts the revision that the import creates.
 - A purge that could not clean every copy on disk was reported as done. The console and the command line now say it is incomplete, and the manual explains how to finish it.
+- The audit history called a purge complete even when it was not. It now says `partially purged`, and only changes to `purged`, together with the purge record, after the last cleanup is confirmed. A resumed purge or a replay after a backup restore that cannot finish the cleanup is recorded as `partial`.
+- A replay after a backup restore called itself complete when an encrypted copy could not be destroyed. It now counts these in `envelopesFailed`, and running it again finishes the work.
+- Text typed in the capture or search form and never sent stayed there after signing out. Every form is now emptied when a session ends.
+- A web server that kept sending a few bytes at a time could hold a capture open for ever, and with it the shutdown. A whole fetch, redirects included, now ends after 2 minutes.
 - A purge or an approval that failed after its first write left the open page with old data.
 - Text typed after sending a capture, while the page was still loading its code, was sent instead of what was submitted.
 - An older search could replace the results of a newer one, and results kept quoting a purged reference.

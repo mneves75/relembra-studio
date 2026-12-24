@@ -132,6 +132,28 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     }
   });
 
+  test("a server that never stops sending cannot hold a fetch open", async () => {
+    // Each byte resets the idle timeout, so only a limit on the whole fetch ends this.
+    const server = http.createServer((_req, res) => {
+      const drip = setInterval(() => res.write("."), 20);
+      res.on("close", () => clearInterval(drip));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      await expect(
+        resolveAndPinFetch(`http://127.0.0.1:${port}/`, {
+          allowedPorts: [port],
+          allowLoopback: true,
+          maxWallClockMs: 200,
+        }),
+      ).rejects.toThrow("pinned fetch exceeded 200ms");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   test("canonicalizeRef matches YouTube, arXiv, GitHub, IDNA, secret redaction & query order", () => {
     const ytA = canonicalizeRef("https://youtu.be/dQw4w9WgXcQ?t=42");
     const ytB = canonicalizeRef(

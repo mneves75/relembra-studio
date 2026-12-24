@@ -1040,6 +1040,9 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
           .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
           .get(failReceipt.ledgerId) as { status: string };
         expect(failLedger.status).toBe("partial");
+        const shreds = hRun.listAuditReads(owner).filter((row) => row.action === "shred");
+        expect(shreds.map((row) => row.detail)).toContain("partially purged note:wal-fail-parity");
+        expect(shreds.map((row) => row.detail)).not.toContain("purged note:wal-fail-parity");
         const cleanedFail = await hRun.resumePartialPurges(owner);
         expect(cleanedFail.remainingPartial).toBe(0);
         expect(cleanedFail.walCheck).toEqual([0, 0, 0]);

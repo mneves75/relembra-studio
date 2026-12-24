@@ -656,13 +656,24 @@ const tokenFlow = () =>
     assert.equal(await page.evaluate(() => location.hash), "", "the token stayed in the address");
 
     // This read and this action wait for their code. The next session must not run them.
+    const drafts = page.locator(
+      "#ingest-form :is([type=text], [type=url], textarea), #search-query",
+    );
+    const typed = () => drafts.evaluateAll((fields) => fields.map((field) => field.value).join(""));
+    await drafts.evaluateAll((fields) => {
+      for (const field of fields) field.value = "Unsent draft";
+    });
+    assert.notEqual(await typed(), "");
     await navigate("dossiers");
     await navigate("inbox");
+    // Only a valid note would reach the server if the next session ran it.
+    await page.evaluate(() => document.getElementById("ingest-form").reset());
     await studio.fillNote("Late note", "Written by the session that ends.");
     await page.click("#ingest-form button[type=submit]");
     await page.click("#btn-sign-out");
     await submit(token);
     await signedIn();
+    assert.equal(await typed(), "", "the next session saw an unsent draft");
     assert.equal(await page.getAttribute("#ingest-form button[type=submit]", "aria-busy"), null);
     panels.resolve();
     const reuse = page.waitForResponse("**/api/cemetery");
