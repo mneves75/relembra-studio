@@ -28,7 +28,7 @@ export function buildLocalNotePayload(input: {
       canonicalUrl: null,
       title: input.title,
       ...(input.authorOrChannel ? { authorOrChannel: input.authorOrChannel } : {}),
-      snapshotContent: Buffer.from(cleanText, "utf8"),
+      snapshotContent: cleanText,
       snapshotFormat: "markdown",
       declaredCleanRoomTier: "owner_authored",
       items: [

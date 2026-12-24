@@ -50,6 +50,9 @@ const SECRET_RULES: readonly { readonly kind: string; readonly pattern: RegExp }
   },
 ];
 
+/** Starts what stands in for a secret, so stored text shows whether its source held one. */
+export const REDACTED = "[REDACTED:";
+
 export function sanitizeDiagnosticMessage(raw: string, maxLen = 400): string {
   return scanAndRedactSecrets(redactUrlsInText(raw)).redactedText.slice(0, maxLen);
 }
@@ -65,7 +68,7 @@ export function scanAndRedactSecrets(text: string): SecretScanResult {
     redacted = redacted.replace(regex, () => {
       ruleHits += 1;
       findingsCount += 1;
-      return `[REDACTED:${rule.kind}]`;
+      return `${REDACTED}${rule.kind}]`;
     });
     if (ruleHits > 0) kinds.push(rule.kind);
   }

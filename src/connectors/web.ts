@@ -156,6 +156,9 @@ export async function fetchPage(
 
 /** Reads the page in the encoding it declares. Older pages in Portuguese are often not UTF-8. */
 function decodePage(body: Buffer, contentType: string): string {
+  const mark = body.subarray(0, 2).toString("hex");
+  if (mark === "fffe") return new TextDecoder("utf-16le").decode(body);
+  if (mark === "feff") return new TextDecoder("utf-16be" as "utf-16le").decode(body);
   const declared =
     /charset\s*=\s*["']?([\w:-]+)/i.exec(contentType) ??
     /<meta[^>]+charset\s*=\s*["']?([\w:-]+)/i.exec(body.subarray(0, 1024).toString("latin1"));
@@ -222,6 +225,11 @@ export async function extractWebArticle(input: {
     throw new Error(`HTTP ${res.status} fetching ${redactUrlForError(targetUrl)}`);
   }
 
+  // Secrets are found by their characters, which other bytes in between would hide.
+  if (html.includes("\0")) {
+    throw new Error(`${redactUrlForError(targetUrl)} did not answer with readable text`);
+  }
+
   const isHtml = contentType.includes("html") || /^\s*</.test(html);
   const meta = isHtml
     ? extractMetadataFromHtml(html)
@@ -244,7 +252,8 @@ export async function extractWebArticle(input: {
       httpStatus: res.status,
       httpEtag: res.headers["etag"] ?? null,
       httpLastModified: res.headers["last-modified"] ?? null,
-      snapshotContent: res.body,
+      // As decoded, so that redaction sees what a reader sees. The mark outranks the page's charset.
+      snapshotContent: isHtml ? `\ufeff${html}` : html,
       snapshotFormat: isHtml ? "singlefile_html" : "markdown",
       ...(canon.doiOrArxiv ? { doiOrArxiv: canon.doiOrArxiv } : {}),
       items: [

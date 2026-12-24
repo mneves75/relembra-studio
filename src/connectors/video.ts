@@ -1,8 +1,8 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chunkVideoTranscript, formatMmSs, sha256Hex, type VideoCueInput } from "../db/chunker.js";
-import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
+import { basename, join } from "node:path";
+import { chunkVideoTranscript, sha256Hex, type VideoCueInput } from "../db/chunker.js";
+import { canonicalizeRef } from "../security/canonicalize.js";
 import { buildMinimalSubprocessEnv } from "../security/policy.js";
 import { startSsrfPinningProxy } from "../security/ssrf.js";
 import { createCliRunner } from "./subprocess.js";
@@ -86,57 +86,70 @@ export function parseWebVtt(vttText: string): VideoCueInput[] {
   return cues;
 }
 
+/** The capture made from a WebVTT file, which is also the original worth keeping. */
+function fromCaptions(
+  vtt: string,
+  source: {
+    readonly title: string;
+    readonly canonicalKey: string;
+    readonly canonicalUrl: string | null;
+    readonly extractorUsed: string;
+  },
+): ConnectorExtractResult {
+  const { title, canonicalKey, canonicalUrl, extractorUsed } = source;
+  const cues = parseWebVtt(vtt);
+  const spans = chunkVideoTranscript({ title, cues });
+  if (spans.length === 0) throw new Error("the captions of this video hold no words");
+  return {
+    kind: "ok",
+    extractorUsed,
+    ssrfPolicyOk: true,
+    data: {
+      modality: "video",
+      canonicalKey,
+      canonicalUrl,
+      title,
+      durationMs: cues.at(-1)?.endMs,
+      snapshotContent: vtt,
+      snapshotFormat: "markdown",
+      items: [
+        {
+          itemKind: "video_transcript",
+          text: spans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
+          contextHeader: title,
+          spans,
+          parserVersion: extractorUsed,
+        },
+      ],
+    },
+  };
+}
+
 export async function extractVideoArtifact(input: {
   readonly rawUrl?: string | undefined;
   readonly localVttPath?: string | undefined;
   readonly titleOverride?: string | undefined;
   readonly runtime?: ConnectorRuntimeOptions | undefined;
 }): Promise<ConnectorExtractResult> {
+  const canon = input.rawUrl ? canonicalizeRef(input.rawUrl) : undefined;
   if (input.localVttPath) {
-    const vttText = readFileSync(input.localVttPath, "utf8");
-    const cues = parseWebVtt(vttText);
-    const title = input.titleOverride ?? input.localVttPath.split("/").pop() ?? "Video Transcript";
-    const spans = chunkVideoTranscript({ title, cues });
-    if (spans.length === 0) throw new Error("local VTT yielded zero cues");
-    const canon = input.rawUrl ? canonicalizeRef(input.rawUrl) : null;
-    const canonicalKey = canon?.canonicalKey ?? `video:vtt:${sha256Hex(vttText).slice(0, 20)}`;
-    const lastCue = cues[cues.length - 1];
-    return {
-      kind: "ok",
+    const vtt = readFileSync(input.localVttPath, "utf8");
+    return fromCaptions(vtt, {
+      title: input.titleOverride ?? basename(input.localVttPath),
+      canonicalKey: canon?.canonicalKey ?? `video:vtt:${sha256Hex(vtt).slice(0, 20)}`,
+      canonicalUrl: canon?.canonicalUrl ?? null,
       extractorUsed: "yt_dlp",
-      ssrfPolicyOk: true,
-      data: {
-        modality: "video",
-        canonicalKey,
-        canonicalUrl: canon?.canonicalUrl ?? null,
-        title,
-        ...(lastCue ? { durationMs: lastCue.endMs } : {}),
-        snapshotContent: Buffer.from(vttText, "utf8"),
-        snapshotFormat: "markdown",
-        items: [
-          {
-            itemKind: "video_transcript",
-            text: spans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
-            contextHeader: title,
-            spans,
-            parserVersion: "yt_dlp",
-          },
-        ],
-      },
-    };
+    });
   }
-
-  if (!input.rawUrl) {
+  if (!canon || !input.rawUrl) {
     throw new Error("video connector requires a url or a .vtt file");
   }
 
-  const canon = canonicalizeRef(input.rawUrl);
   const targetUrl = canon.canonicalUrl ?? input.rawUrl;
   if (targetUrl.startsWith("-")) {
     throw new Error("invalid video URL starting with '-'");
   }
-  const parsedUrl = new URL(targetUrl);
-  const hostname = parsedUrl.hostname.toLowerCase();
+  const hostname = new URL(targetUrl).hostname.toLowerCase();
   if (
     !ALLOWED_VIDEO_HOSTS.has(hostname) &&
     !(input.runtime?.allowLoopback && (hostname === "127.0.0.1" || hostname === "::1"))
@@ -164,117 +177,68 @@ export async function extractVideoArtifact(input: {
         no_proxy: "",
       }
     : undefined;
-  try {
-    const outTpl = join(workDir, "video.%(ext)s");
-    const dl = await cli(
+  const ytDlp = (output: string, options: readonly string[]) =>
+    cli(
       "yt-dlp",
       [
         "--no-playlist",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-format",
-        "vtt",
-        "--sub-langs",
-        "pt,pt-BR,en,en-US",
-        "--skip-download",
+        ...options,
         "--js-runtimes",
         "bun",
         ...(proxy ? ["--proxy", proxy.url] : []),
         "-o",
-        outTpl,
+        join(workDir, output),
         "--",
         targetUrl,
       ],
       { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS, env: proxyEnv },
     );
-
-    const files = readdirSync(workDir);
-    const vttFile = files.find((f) => f.endsWith(".vtt"));
-    let cues: VideoCueInput[] = [];
-    let extractorUsed = "yt_dlp";
-
-    if (vttFile) {
-      cues = parseWebVtt(readFileSync(join(workDir, vttFile), "utf8"));
-    } else {
-      // Fallback: download low-bitrate audio + run mlx_whisper large-v3-turbo locally
-      const audioRes = await cli(
-        "yt-dlp",
-        [
-          "--no-playlist",
-          "-x",
-          "--audio-format",
-          "wav",
-          "--js-runtimes",
-          "bun",
-          ...(proxy ? ["--proxy", proxy.url] : []),
-          "-o",
-          join(workDir, "audio.%(ext)s"),
-          "--",
-          targetUrl,
-        ],
-        { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS, env: proxyEnv },
-      );
-      if (audioRes.code !== 0) {
-        throw new Error(`yt-dlp failed (${dl.stderr || audioRes.stderr})`);
-      }
-      const wavFile = readdirSync(workDir).find((f) => f.endsWith(".wav"));
-      if (!wavFile) {
-        throw new Error("yt-dlp produced neither VTT captions nor audio track");
-      }
-      const asrRes = await cli(
-        "mlx_whisper",
-        [
-          join(workDir, wavFile),
-          "--model",
-          "mlx-community/whisper-large-v3-turbo",
-          "--output-format",
-          "vtt",
-          "--output-dir",
-          workDir,
-        ],
-        { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS },
-      );
-      if (asrRes.code !== 0) {
-        throw new Error(`mlx_whisper failed: ${asrRes.stderr}`);
-      }
-      const genVtt = readdirSync(workDir).find((f) => f.endsWith(".vtt"));
-      if (!genVtt) throw new Error("mlx_whisper did not produce a VTT file");
-      cues = parseWebVtt(readFileSync(join(workDir, genVtt), "utf8"));
-      extractorUsed = "mlx_whisper";
-    }
-
-    const title = input.titleOverride ?? canon.canonicalKey;
-    const spans = chunkVideoTranscript({ title, cues });
-    if (spans.length === 0) {
-      throw new Error(`video transcript empty for ${redactUrlForError(targetUrl)}`);
-    }
-    const lastCue = cues[cues.length - 1];
-    return {
-      kind: "ok",
+  const findFile = (extension: string) => {
+    const name = readdirSync(workDir).find((file) => file.endsWith(extension));
+    return name && join(workDir, name);
+  };
+  const capture = (file: string, extractorUsed: string) =>
+    fromCaptions(readFileSync(file, "utf8"), {
+      title: input.titleOverride ?? canon.canonicalKey,
+      canonicalKey: canon.canonicalKey,
+      canonicalUrl: targetUrl,
       extractorUsed,
-      ssrfPolicyOk: true,
-      data: {
-        modality: "video",
-        canonicalKey: canon.canonicalKey,
-        canonicalUrl: targetUrl,
-        title,
-        ...(lastCue ? { durationMs: lastCue.endMs } : {}),
-        snapshotContent: Buffer.from(
-          spans.map((s) => `${formatMmSs(s.timeStartMs ?? 0)} ${s.text}`).join("\n"),
-          "utf8",
-        ),
-        snapshotFormat: "markdown",
-        items: [
-          {
-            itemKind: "video_transcript",
-            text: spans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
-            contextHeader: title,
-            spans,
-            parserVersion: extractorUsed,
-          },
-        ],
-      },
-    };
+    });
+  try {
+    const captions = await ytDlp("video.%(ext)s", [
+      "--write-subs",
+      "--write-auto-subs",
+      "--sub-format",
+      "vtt",
+      "--sub-langs",
+      "pt,pt-BR,en,en-US",
+      "--skip-download",
+    ]);
+    const downloaded = findFile(".vtt");
+    if (downloaded) return capture(downloaded, "yt_dlp");
+
+    // Without captions, the sound is downloaded and transcribed on this machine.
+    const audio = await ytDlp("audio.%(ext)s", ["-x", "--audio-format", "wav"]);
+    if (audio.code !== 0) throw new Error(`yt-dlp failed (${captions.stderr || audio.stderr})`);
+    const sound = findFile(".wav");
+    if (!sound) throw new Error("yt-dlp produced neither VTT captions nor audio track");
+    const asr = await cli(
+      "mlx_whisper",
+      [
+        sound,
+        "--model",
+        "mlx-community/whisper-large-v3-turbo",
+        "--output-format",
+        "vtt",
+        "--output-dir",
+        workDir,
+      ],
+      { cwd: workDir, timeoutMs: VISION_OCR_TIMEOUT_MS },
+    );
+    if (asr.code !== 0) throw new Error(`mlx_whisper failed: ${asr.stderr}`);
+    const transcript = findFile(".vtt");
+    if (!transcript) throw new Error("mlx_whisper did not produce a VTT file");
+    return capture(transcript, "mlx_whisper");
   } finally {
     if (proxy) await proxy.close();
     // Always delete temporary video/audio files (clean-up guarantee)

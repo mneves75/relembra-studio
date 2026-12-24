@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import { dirname, join } from "node:path";
 import {
@@ -29,6 +29,7 @@ const MIT = "MIT License\nPermission is hereby granted, free of charge, MIT.";
 const GPL = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007";
 const AGPL = "GNU AFFERO GENERAL PUBLIC LICENSE Version 3.";
 const REPO = "https://github.com/acme/engine";
+const TOKEN = "ghp_0123456789abcdefghijklmnopqrstuvwxyz0123";
 const html = { "content-type": "text/html; charset=utf-8" };
 
 type Answer = { status: number; headers: Record<string, string>; body: Buffer };
@@ -229,6 +230,29 @@ describe("web pages", () => {
       expect(await look()).toMatchObject({ freshnessStatus: "stale", changed: true });
     }));
 
+  test("the saved original hides the same secrets as the text, whatever the encoding", () =>
+    withLibrary(async ({ hub }) => {
+      const owner = principal("m", [SCOPE]);
+      const capture = (opId: string, body: Buffer) =>
+        new IngestJobRunner({ hub }).submitAndWait(
+          owner,
+          {
+            scope: SCOPE,
+            opId,
+            url: `https://example.com/${opId}`,
+            whySaved: "Page whose bytes do not show the secret",
+          },
+          web(() => ({ status: 200, headers: { "content-type": "text/html" }, body })),
+        );
+      const page = `<meta charset="utf-16"><main>Ação ${TOKEN}</main>`;
+      const { artifact } = await capture("utf16", Buffer.from(`\ufeff${page}`, "utf16le"));
+      const saved = hub.readOriginal(owner, artifact?.id ?? "").bytes.toString("utf8");
+      expect(saved).toContain("Ação [REDACTED:github_token]");
+      await expect(capture("picture", Buffer.from("\x89PNG\0\x01", "latin1"))).rejects.toThrow(
+        "readable text",
+      );
+    }));
+
   test("GitHub pages go through the licence check, also behind a redirect or a wrong modality", () =>
     withLibrary(async ({ hub, studioDb }) => {
       await expect(extractWebArticle({ rawUrl: REPO })).rejects.toThrow(LicenseFirewallError);
@@ -317,6 +341,24 @@ describe("PDFs and videos", () => {
     await expect(extractPdfArtifact({ rawBytes: executable, runtime })).rejects.toThrow(RangeError);
     expect(runs).toBe(1);
   });
+
+  test("a PDF is kept as a file only when no secret was found in its text", () =>
+    withLibrary(async ({ dir, hub }) => {
+      const owner = principal("m", [SCOPE]);
+      const save = async (opId: string, text: string) => {
+        const filePath = join(dir, `${opId}.pdf`);
+        writeFileSync(filePath, `%PDF-1.7\n${opId}`);
+        const { artifact } = await new IngestJobRunner({ hub }).submitAndWait(
+          owner,
+          { scope: SCOPE, opId, filePath, text, whySaved: "Keep the paper beside its text" },
+          { allowedImportDirs: [dir] },
+        );
+        return hub.zoomArtifactOrSpan(owner, { artifactId: artifact?.id }).originalName;
+      };
+      expect(await save("clean", "Checkpoint design")).toBe("original.pdf");
+      expect(await save("leaky", `Deploy with ${TOKEN}`)).toBeNull();
+      expect(readdirSync(join(dir, "vault", "envelopes"))).toHaveLength(1);
+    }));
 
   test("captions keep their times, and the original stays available", () =>
     withLibrary(async ({ hub }) => {

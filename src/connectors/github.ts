@@ -695,7 +695,7 @@ export async function extractGitHubRepo(input: {
         repoArchived: false,
         licenseSpdx: resolvedLicense.licenseSpdx ?? "NOASSERTION",
         declaredCleanRoomTier: resolvedLicense.cleanRoomTier,
-        snapshotContent: Buffer.from(items.map((i) => i.text).join("\n\n---\n\n"), "utf8"),
+        snapshotContent: items.map((i) => i.text).join("\n\n---\n\n"),
         snapshotFormat: "markdown",
         items,
         metadata: {

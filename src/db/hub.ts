@@ -23,7 +23,7 @@ import {
   resolveSpdxAndTier,
   strictestCleanRoomMode,
 } from "../security/policy.js";
-import { sanitizeDiagnosticMessage, scanAndRedactSecrets } from "../security/secrets.js";
+import { REDACTED, sanitizeDiagnosticMessage, scanAndRedactSecrets } from "../security/secrets.js";
 import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js";
 import type {
   Artifact,
@@ -686,25 +686,6 @@ export class StudioHub {
       input.taskContext !== undefined ? scanTextField(input.taskContext) : undefined;
     const safeTags = input.tags !== undefined ? input.tags.map((t) => scanTextField(t)) : undefined;
 
-    let safeSnapshotBuf: Buffer | undefined;
-    if (input.snapshotContent !== undefined) {
-      const isTextSnapshot =
-        typeof input.snapshotContent === "string" ||
-        input.snapshotFormat === undefined ||
-        input.snapshotFormat === "singlefile_html" ||
-        input.snapshotFormat === "markdown" ||
-        input.snapshotFormat === "json";
-      if (isTextSnapshot) {
-        const asText =
-          typeof input.snapshotContent === "string"
-            ? input.snapshotContent
-            : input.snapshotContent.toString("utf8");
-        safeSnapshotBuf = Buffer.from(scanTextField(asText), "utf8");
-      } else {
-        safeSnapshotBuf = input.snapshotContent;
-      }
-    }
-
     const isDocKey = input.canonicalKey.startsWith("doc:");
     const cleanedItems = input.items.map((item) => {
       const cleanItemText = scanTextField(item.text);
@@ -728,6 +709,14 @@ export class StudioHub {
         spans: cleanedSpans,
       };
     });
+
+    let safeSnapshotBuf: Buffer | undefined;
+    if (input.snapshotContent !== undefined && input.snapshotFormat !== "pdf") {
+      safeSnapshotBuf = Buffer.from(scanTextField(input.snapshotContent.toString()), "utf8");
+    } else if (secretsBlocked === 0 && typeof input.snapshotContent === "object") {
+      // Nothing can be redacted inside a PDF, so one whose text shows a secret is not kept.
+      safeSnapshotBuf = input.snapshotContent;
+    }
 
     const ttlDays =
       input.modality === "github_repo"
@@ -1792,12 +1781,21 @@ export class StudioHub {
   private findOriginal(principal: StudioPrincipal, artifact: Artifact) {
     if (!(artifact.modality in ORIGINAL_EXTENSION)) return null;
     const item = this.db
-      .prepare("SELECT kind, clean_room_tier, envelope_id FROM item WHERE id = ?")
-      .get(artifact.currentItemId) as
-      | { kind: ItemKind; clean_room_tier: CleanRoomTier; envelope_id: string | null }
+      .prepare(
+        "SELECT kind, clean_room_tier, envelope_id, instr(text, ?) AS redacted FROM item WHERE id = ?",
+      )
+      .get(REDACTED, artifact.currentItemId) as
+      | {
+          kind: ItemKind;
+          clean_room_tier: CleanRoomTier;
+          envelope_id: string | null;
+          redacted: number;
+        }
       | undefined;
     if (
       !item?.envelope_id ||
+      // Releases before 0.12 kept such files too.
+      (artifact.snapshotFormat === "pdf" && item.redacted) ||
       !this.isArtifactTextCleanRoomVisible(principal, artifact, item.kind, item.clean_room_tier)
     ) {
       return null;
