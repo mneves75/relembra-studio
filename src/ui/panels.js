@@ -72,21 +72,6 @@ function pct(v) {
   return typeof v === "number" ? `${(v * 100).toFixed(1)}%` : "-";
 }
 
-const METRIC_FORMAT = {
-  bm25Accuracy: pct,
-  grepAccuracy: pct,
-  citationPrecision: pct,
-  abstentionF1: (v) => v.toFixed(3),
-};
-
-function renderEvalMetrics(report) {
-  for (const node of document.querySelectorAll("[data-metric]")) {
-    const { metric } = node.dataset;
-    const value = report?.[metric];
-    node.textContent = value === undefined ? "–" : (METRIC_FORMAT[metric] ?? String)(value);
-  }
-}
-
 function validateUrlBeforeSubmit(rawUrl) {
   if (!rawUrl) return null;
   let parsed;
@@ -126,7 +111,7 @@ function openZoom(query) {
       ? `spanId=${encodeURIComponent(query.spanId)}`
       : `artifactId=${encodeURIComponent(query.artifactId)}`;
     const [zoom, inspector] = await Promise.all([
-      app.apiFetch(`/api/zoom?${target}&requestTicket=1`),
+      app.apiFetch(`/api/zoom?${target}`),
       import("/doc-inspector.js"),
     ]);
     if (!app.isSessionCurrent(epoch)) return;
@@ -507,37 +492,10 @@ async function loadGovernance(read) {
     );
 }
 
-async function loadEvalAndCemetery(read) {
+async function loadReuse(read) {
   const epoch = app.epoch();
-  const [evRes, cemRes] = await Promise.all([
-    app.isOwner() ? read("/api/eval/runs") : Promise.resolve({ runs: [] }),
-    read("/api/cemetery"),
-  ]);
+  const cemRes = await read("/api/cemetery");
   if (!app.isSessionCurrent(epoch)) return;
-  const runs = evRes.runs || [];
-  renderEvalMetrics(runs[0]?.metrics ?? null);
-
-  const rRows = runs.map((r) => {
-    const m = r.metrics || {};
-    const tr = document.createElement("tr");
-    tr.append(
-      td("Execução", r.id.slice(0, 12), "cell-mono"),
-      td("Hub BM25", pct(m.bm25Accuracy)),
-      td("Baseline grep", pct(m.grepAccuracy)),
-      td("Precisão de citação", pct(m.citationPrecision)),
-      td("Abstenção F1", m.abstentionF1 !== undefined ? Number(m.abstentionF1).toFixed(3) : "-"),
-      td("McNemar p", m.mcnemarPValue !== undefined ? String(m.mcnemarPValue) : "-"),
-    );
-    return tr;
-  });
-  document
-    .getElementById("eval-runs-tbody")
-    ?.replaceChildren(
-      ...(rRows.length
-        ? rRows
-        : [emptyRow(6, "Nenhuma execução ainda. Use “Executar avaliação”.")]),
-    );
-
   const cRows = (cemRes.stats || []).map((c) => {
     const tr = document.createElement("tr");
     tr.append(
@@ -681,24 +639,6 @@ async function submitSearch({ scope, mode, freshness, ...values }) {
   }
 }
 
-async function runEvaluation() {
-  const epoch = app.epoch();
-  app.announceStatus("Executando a suíte de 40 perguntas em 13 categorias…");
-  try {
-    const out = await app.apiFetch("/api/eval/run", { method: "POST", body: JSON.stringify({}) });
-    if (!app.isSessionCurrent(epoch)) return;
-    renderEvalMetrics(out.report);
-    await app.refreshVisible();
-    if (!app.isSessionCurrent(epoch)) return;
-    app.announceStatus(
-      `Avaliação concluída: Hub ${pct(out.report.bm25Accuracy)} contra grep ${pct(out.report.grepAccuracy)} (p=${out.report.mcnemarPValue}).`,
-    );
-  } catch (err) {
-    if (!app.isSessionCurrent(epoch)) return;
-    app.announceStatus(`A avaliação falhou: ${err.message}`, "error");
-  }
-}
-
 /** Drop everything the previous session could see. */
 function reset() {
   zoomBody.replaceChildren();
@@ -708,7 +648,6 @@ function reset() {
   zoomDialog.close();
   purgeDialog.close();
   clearSearch();
-  renderEvalMetrics(null);
 }
 
 export function connectPanels(context) {
@@ -721,11 +660,10 @@ export function connectPanels(context) {
     loadFacts,
     loadWake,
     loadGovernance,
-    loadEvalAndCemetery,
+    loadReuse,
     openZoom,
     submitCapture,
     submitSearch,
-    runEvaluation,
     reset,
   };
 }

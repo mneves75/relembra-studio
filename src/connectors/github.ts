@@ -1,25 +1,17 @@
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ScopeDeniedError } from "relembra";
-import {
-  chunkRepoSymbols,
-  chunkStructuredMarkdown,
-  type RepoSymbolInput,
-  sha256Hex,
-} from "../db/chunker.js";
-import type { StudioHub, SubItemInput } from "../db/hub.js";
+import { chunkRepoSymbols, chunkStructuredMarkdown, type RepoSymbolInput } from "../db/chunker.js";
+import type { SubItemInput } from "../db/hub.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import {
   buildMinimalSubprocessEnv,
   CLEAN_ROOM_TIER_RANK,
-  isCleanRoomVisible,
-  LicenseFirewallError,
   MAX_SPDX_EXPRESSION_LENGTH,
   resolveSpdxAndTier,
 } from "../security/policy.js";
-import { resolveAndPin, resolveAndPinFetch, startSsrfPinningProxy } from "../security/ssrf.js";
-import type { CleanRoomMode, CleanRoomTier, StudioPrincipal } from "../types.js";
+import { startSsrfPinningProxy } from "../security/ssrf.js";
+import type { CleanRoomTier } from "../types.js";
 import { createCliRunner } from "./subprocess.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -336,6 +328,37 @@ export function extractInlineSpdxIdentifiers(content: string): string[] {
   return out;
 }
 
+/** Git answers only through the pinning proxy, unless a caller brings its own runner. */
+async function openGit(runtime: ConnectorRuntimeOptions | undefined) {
+  if (runtime?.cliRunner) {
+    return { cli: runtime.cliRunner, proxy: null, gitEnv: buildIsolatedGitEnv() };
+  }
+  const proxy = await startSsrfPinningProxy({
+    allowLoopback: runtime?.allowLoopback,
+    allowedPorts: runtime?.allowedPorts,
+  });
+  const gitEnv = buildIsolatedGitEnv(buildGitProxyEnv(proxy.url));
+  return { cli: defaultGitRunner, proxy, gitEnv };
+}
+
+/** The commit the default branch of a repository points at, or `null` when it does not answer. */
+export async function readRemoteHead(
+  canonicalUrl: string,
+  runtime?: ConnectorRuntimeOptions | undefined,
+): Promise<string | null> {
+  const { cli, proxy, gitEnv } = await openGit(runtime);
+  try {
+    const res = await cli(
+      "git",
+      buildGitSubcommandArgs(["ls-remote", "--", `${canonicalUrl}.git`, "HEAD"], proxy?.url),
+      { timeoutMs: 20_000, env: gitEnv },
+    );
+    return res.code === 0 ? (res.stdout.trim().split(/\s+/)[0] ?? "") || null : null;
+  } finally {
+    await proxy?.close();
+  }
+}
+
 type LicenseFileResult =
   | { readonly status: "ok"; readonly spdx: string }
   | { readonly status: "missing_root" | "unrecognized" };
@@ -388,80 +411,17 @@ export function detectSpdxLicenseFromFiles(
 
 export async function extractGitHubRepo(input: {
   readonly rawUrl: string;
-  readonly cleanRoomMode?: CleanRoomMode | undefined;
   readonly titleOverride?: string | undefined;
   readonly runtime?: ConnectorRuntimeOptions | undefined;
 }): Promise<ConnectorExtractResult> {
-  const isLocalFile =
-    input.runtime?.allowLocalRepoForTests === true &&
-    (input.rawUrl.startsWith("file://") || input.rawUrl.startsWith("/"));
-
-  let canonicalKey: string;
-  let canonicalUrl: string | null;
-  let repoFullName: string;
-  let cloneTarget: string;
-
-  if (isLocalFile) {
-    const repoPath = input.rawUrl.startsWith("file://")
-      ? new URL(input.rawUrl).pathname
-      : input.rawUrl;
-    const baseName = repoPath
-      .replace(/\.git$/, "")
-      .split("/")
-      .filter(Boolean)
-      .slice(-2)
-      .join("/");
-    repoFullName = baseName || "local/repo";
-    canonicalKey = `gh:${repoFullName.toLowerCase()}`;
-    canonicalUrl = `https://github.com/${repoFullName.toLowerCase()}`;
-    cloneTarget = input.rawUrl.startsWith("file://") ? input.rawUrl : `file://${repoPath}`;
-  } else {
-    const canon = canonicalizeRef(input.rawUrl);
-    if (canon.modality !== "github_repo" || !canon.repoFullName || !canon.canonicalUrl) {
-      throw new Error(`github connector expects a GitHub repo URL (got ${input.rawUrl})`);
-    }
-    await resolveAndPin(canon.canonicalUrl, {
-      allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
-      allowedPorts: input.runtime?.allowedPortsForTests,
-    });
-    repoFullName = canon.repoFullName;
-    canonicalKey = canon.canonicalKey;
-    canonicalUrl = canon.canonicalUrl;
-    cloneTarget = `${canon.canonicalUrl}.git`;
-  }
-
-  // Pre-clone SPDX firewall when caller/metadata declares an unapproved license under strict_mit
-  if (input.runtime?.expectedLicenseSpdx !== undefined) {
-    const preCheck = resolveSpdxAndTier(
-      input.runtime.expectedLicenseSpdx,
-      input.runtime.declaredCleanRoomTier,
-    );
-    if (
-      input.cleanRoomMode === "strict_mit" &&
-      !isCleanRoomVisible("strict_mit", preCheck.cleanRoomTier, "github_ast_map", true)
-    ) {
-      throw new LicenseFirewallError(
-        `pre-clone clean-room firewall blocked ${repoFullName} (${preCheck.licenseSpdx ?? preCheck.cleanRoomTier}) under strict_mit`,
-      );
-    }
-  }
-
-  if (cloneTarget.startsWith("-")) {
-    throw new Error("invalid git remote URL starting with '-'");
+  const { modality, repoFullName, canonicalKey, canonicalUrl } = canonicalizeRef(input.rawUrl);
+  if (modality !== "github_repo" || !repoFullName || !canonicalUrl) {
+    throw new Error(`github connector expects a GitHub repo URL (got ${input.rawUrl})`);
   }
 
   const tmpParent = mkdtempSync(join(tmpdir(), "rst-gh-"));
   const cloneDir = join(tmpParent, "repo");
-  const cli = input.runtime?.cliRunner ?? defaultGitRunner;
-  const proxy =
-    !isLocalFile && !input.runtime?.cliRunner
-      ? await startSsrfPinningProxy({
-          allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
-          allowedPorts: input.runtime?.allowedPortsForTests,
-        })
-      : null;
-  const proxyEnv = proxy ? buildGitProxyEnv(proxy.url) : undefined;
-  const gitEnv = buildIsolatedGitEnv(proxyEnv);
+  const { cli, proxy, gitEnv } = await openGit(input.runtime);
   try {
     const cloneRes = await cli(
       "git",
@@ -474,7 +434,7 @@ export async function extractGitHubRepo(input: {
           "--no-recurse-submodules",
           "--no-checkout",
           "--",
-          cloneTarget,
+          `${canonicalUrl}.git`,
           cloneDir,
         ],
         proxy?.url,
@@ -615,11 +575,9 @@ export async function extractGitHubRepo(input: {
       }
     }
 
-    const detectedSpdx = input.runtime?.expectedLicenseSpdx ?? combinedSpdx ?? "NOASSERTION";
     const resolvedLicense = resolveSpdxAndTier(
-      detectedSpdx === "NOASSERTION" ? null : detectedSpdx,
-      input.runtime?.declaredCleanRoomTier ??
-        (detectedSpdx === "NOASSERTION" ? fallbackTier : undefined),
+      combinedSpdx,
+      combinedSpdx === null ? fallbackTier : undefined,
     );
 
     const items: SubItemInput[] = [];
@@ -735,7 +693,7 @@ export async function extractGitHubRepo(input: {
         repoDefaultBranch: defaultBranch,
         repoCommitSha: commitSha,
         repoArchived: false,
-        licenseSpdx: resolvedLicense.licenseSpdx ?? detectedSpdx,
+        licenseSpdx: resolvedLicense.licenseSpdx ?? "NOASSERTION",
         declaredCleanRoomTier: resolvedLicense.cleanRoomTier,
         snapshotContent: Buffer.from(items.map((i) => i.text).join("\n\n---\n\n"), "utf8"),
         snapshotFormat: "markdown",
@@ -744,7 +702,7 @@ export async function extractGitHubRepo(input: {
           filesScanned: files.length,
           symbolsExtracted: symbols.length,
           releasesFound: realReleases.length,
-          cloneTarget: isLocalFile ? "[local-test-repo]" : cloneTarget,
+          cloneTarget: `${canonicalUrl}.git`,
         },
       },
     };
@@ -752,136 +710,4 @@ export async function extractGitHubRepo(input: {
     if (proxy) await proxy.close();
     rmSync(tmpParent, { recursive: true, force: true });
   }
-}
-
-export async function checkArtifactFreshness(
-  hub: StudioHub,
-  principal: StudioPrincipal,
-  artifactId: string,
-  runtime?: ConnectorRuntimeOptions | undefined,
-): Promise<{
-  readonly artifactId: string;
-  readonly freshnessStatus: string;
-  readonly changed: boolean;
-  readonly newCommitSha?: string | undefined;
-}> {
-  const zoom = hub.zoomArtifactOrSpan(principal, { artifactId });
-  const art = zoom.artifact;
-  if (!principal.writable.includes(art.scope)) {
-    throw new ScopeDeniedError("write");
-  }
-  const policy = hub.getScopePolicy(principal, art.scope);
-  if ((art.scope.startsWith("client/") || !policy.allowExternalFetch) && art.canonicalUrl) {
-    throw new Error(`external refresh is disabled for scope "${art.scope}"`);
-  }
-  const db = hub.db;
-  const now = Date.now();
-
-  if (art.modality === "github_repo") {
-    const lsRemoteUrl =
-      runtime?.allowLocalRepoForTests &&
-      art.metadata &&
-      typeof art.metadata["localRepoPath"] === "string"
-        ? (art.metadata["localRepoPath"] as string)
-        : art.canonicalUrl
-          ? `${art.canonicalUrl}.git`
-          : null;
-    if (!lsRemoteUrl) {
-      throw new Error(`artifact ${artifactId} lacks remote URL for git ls-remote`);
-    }
-    if (lsRemoteUrl.startsWith("-")) {
-      throw new Error("invalid git remote URL starting with '-'");
-    }
-    const isLocalPath = lsRemoteUrl.startsWith("file://") || lsRemoteUrl.startsWith("/");
-    if (!isLocalPath) {
-      await resolveAndPin(lsRemoteUrl, {
-        allowLoopbackForTests: runtime?.allowLoopbackForTests,
-        allowedPorts: runtime?.allowedPortsForTests,
-      });
-    }
-    const cli = runtime?.cliRunner ?? defaultGitRunner;
-    const proxy =
-      !isLocalPath && !runtime?.cliRunner
-        ? await startSsrfPinningProxy({
-            allowLoopbackForTests: runtime?.allowLoopbackForTests,
-            allowedPorts: runtime?.allowedPortsForTests,
-          })
-        : null;
-    const lsProxyEnv = proxy ? buildGitProxyEnv(proxy.url) : undefined;
-    const lsGitEnv = buildIsolatedGitEnv(lsProxyEnv);
-    const res = await cli(
-      "git",
-      buildGitSubcommandArgs(["ls-remote", "--", lsRemoteUrl, "HEAD"], proxy?.url),
-      { timeoutMs: 20_000, env: lsGitEnv },
-    ).finally(() => (proxy ? proxy.close() : Promise.resolve()));
-    if (res.code !== 0) {
-      db.prepare(
-        "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",
-      ).run(now, art.id);
-      return { artifactId: art.id, freshnessStatus: "unreachable", changed: false };
-    }
-    const headSha = res.stdout.trim().split(/\s+/)[0] ?? "";
-    const changed = Boolean(headSha && art.repoCommitSha && headSha !== art.repoCommitSha);
-    const nextStatus = changed ? "stale" : "fresh";
-    db.prepare("UPDATE artifact SET last_checked_at = ?, freshness_status = ? WHERE id = ?").run(
-      now,
-      nextStatus,
-      art.id,
-    );
-    return {
-      artifactId: art.id,
-      freshnessStatus: nextStatus,
-      changed,
-      ...(headSha ? { newCommitSha: headSha } : {}),
-    };
-  }
-
-  if (art.canonicalUrl) {
-    const reqHeaders: Record<string, string> = {};
-    if (art.httpEtag) reqHeaders["If-None-Match"] = art.httpEtag;
-    if (art.httpLastModified) reqHeaders["If-Modified-Since"] = art.httpLastModified;
-    try {
-      const res = await resolveAndPinFetch(art.canonicalUrl, {
-        allowLoopbackForTests: runtime?.allowLoopbackForTests,
-        allowedPorts: runtime?.allowedPortsForTests,
-        customFetcher: runtime?.customFetcher,
-        headers: reqHeaders,
-      });
-      if (res.status === 304) {
-        db.prepare(
-          "UPDATE artifact SET last_checked_at = ?, freshness_status = 'fresh' WHERE id = ?",
-        ).run(now, art.id);
-        return { artifactId: art.id, freshnessStatus: "fresh", changed: false };
-      }
-      if (res.status === 404 || res.status === 410) {
-        db.prepare(
-          "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = 'unreachable' WHERE id = ?",
-        ).run(now, res.status, art.id);
-        return { artifactId: art.id, freshnessStatus: "unreachable", changed: true };
-      }
-      if (art.modality === "video") {
-        // The snapshot is the transcript, so the page behind the link says only that it is there.
-        const freshnessStatus = res.status < 400 ? "fresh" : "unreachable";
-        db.prepare(
-          "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = ? WHERE id = ?",
-        ).run(now, res.status, freshnessStatus, art.id);
-        return { artifactId: art.id, freshnessStatus, changed: false };
-      }
-      const nextSha = sha256Hex(res.body);
-      const changed = art.snapshotSha256 !== null ? nextSha !== art.snapshotSha256 : true;
-      const nextStatus = changed ? "stale" : "fresh";
-      db.prepare(
-        "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = ? WHERE id = ?",
-      ).run(now, res.status, nextStatus, art.id);
-      return { artifactId: art.id, freshnessStatus: nextStatus, changed };
-    } catch {
-      db.prepare(
-        "UPDATE artifact SET last_checked_at = ?, freshness_status = 'unreachable' WHERE id = ?",
-      ).run(now, art.id);
-      return { artifactId: art.id, freshnessStatus: "unreachable", changed: false };
-    }
-  }
-
-  db.prepare("UPDATE artifact SET last_checked_at = ? WHERE id = ?").run(now, art.id);
-  return { artifactId: art.id, freshnessStatus: art.freshnessStatus, changed: false };
 }

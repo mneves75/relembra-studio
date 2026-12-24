@@ -280,7 +280,7 @@ const consoleFlow = (width) =>
     await page.keyboard.press("Escape");
     await page.locator("#zoom-dialog").waitFor({ state: "hidden" });
     await settle();
-    for (const name of ["search", "dossiers", "promotion", "governance", "eval", "inbox"]) {
+    for (const name of ["search", "dossiers", "promotion", "governance", "reuse", "inbox"]) {
       await navigate(name);
       if (name === "search") {
         await page.fill("#search-query", "Jacaranda");
@@ -395,11 +395,9 @@ const interactionFlow = (width) =>
     await page.locator("#purge-dialog").waitFor({ state: "hidden" });
     await assertStill("purge-dialog-pattern");
 
-    await navigate("eval");
-    await click("#btn-run-eval");
-    await page.locator("#eval-runs-tbody td.cell-mono").first().waitFor();
-    await page.waitForTimeout(300);
-    await assertStill("run-eval");
+    await navigate("reuse");
+    await page.locator("#cemetery-tbody td.cell-strong").first().waitFor();
+    await assertStill("reuse");
 
     await navigate("governance");
     // The label names the next policy, so it must follow each change there and back.
@@ -630,7 +628,7 @@ const englishFlow = (width) =>
       "dossiers",
       "promotion",
       "governance",
-      "eval",
+      "reuse",
     ]) {
       await studio.navigate(name);
       await studio.settle();
@@ -659,16 +657,18 @@ const tokenFlow = () =>
 
     // This read and this action wait for their code. The next session must not run them.
     await navigate("dossiers");
-    await page.evaluate(() => document.getElementById("btn-run-eval").click());
+    await navigate("inbox");
+    await studio.fillNote("Late note", "Written by the session that ends.");
+    await page.click("#ingest-form button[type=submit]");
     await page.click("#btn-sign-out");
     await submit(token);
     await signedIn();
-    assert.equal(await page.getAttribute("#btn-run-eval", "aria-busy"), null);
+    assert.equal(await page.getAttribute("#ingest-form button[type=submit]", "aria-busy"), null);
     panels.resolve();
-    const runs = page.waitForResponse("**/api/eval/runs*");
-    await navigate("eval");
-    await runs;
-    for (const old of ["/api/eval/run", "/api/dossiers"])
+    const reuse = page.waitForResponse("**/api/cemetery");
+    await navigate("reuse");
+    await reuse;
+    for (const old of ["/api/ingest", "/api/dossiers"])
       assert(!requests.some(([, path]) => path === old), `the next session sent ${old}`);
 
     const publicUrl = "https://studio.example.test";
@@ -764,7 +764,7 @@ const lateFlow = () =>
     // Searches change these counts without an event, so every visit asks.
     for (const visit of [1, 2]) {
       const counts = page.waitForResponse("**/api/cemetery");
-      await navigate("eval");
+      await navigate("reuse");
       await (await counts).finished();
       await navigate("search");
       assert.equal(requests.filter(([, path]) => path === "/api/cemetery").length, visit);

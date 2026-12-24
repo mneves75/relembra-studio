@@ -40,8 +40,8 @@ function rawHttpGet(
   });
 }
 
-describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets", () => {
-  test("blocks foreign Host/Origin (403 CVE-2025-66414), enforces CSPRNG Bearer auth (401), streams SSE snapshot/upsert & serves one-shot ticket once", async () => {
+describe("HTTP server", () => {
+  test("foreign hosts and missing tokens are refused, changes stream live and originals download", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-http-"));
     try {
       const studioDb = openStudioDatabase({
@@ -131,18 +131,19 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
 
           await readUntil("event: snapshot");
 
-          // Ingest artifact with binary attachment directly via /api/ingest or hub + check SSE upsert
           const ing = hub.ingestExtractedArtifact(owner, {
             opId: "op-http-att-1",
             scope: "research/global",
             modality: "video",
             canonicalKey: "yt:httpTicketTest",
             rawSubmittedRef: "https://youtu.be/httpTicketTest",
-            whySaved: "Test SSE live update and one-shot attachment ticket download",
+            whySaved: "Test SSE live update and the download of an original",
             title: "Ticket Video",
+            snapshotContent: "WEBVTT original",
+            snapshotFormat: "markdown",
             items: [
               {
-                itemKind: "video_keyframe",
+                itemKind: "video_transcript",
                 text: "Keyframe diagram token proof",
                 spans: [
                   {
@@ -158,19 +159,6 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
                     pageNumber: null,
                     filePath: null,
                     symbolName: null,
-                    keyframeAttachmentId: "att_http_1",
-                  },
-                ],
-                attachments: [
-                  {
-                    id: "att_http_1",
-                    sha256: "deadbeef",
-                    mime: "image/png",
-                    bytes: 15,
-                    filename: "slide-proof.png",
-                    kind: "image",
-                    extractor: "macos_vision",
-                    rawData: Buffer.from("PNG_TICKET_DATA"),
                   },
                 ],
               },
@@ -188,29 +176,17 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           await readUntil("event: upsert");
           ac.abort();
 
-          // 5. Zoom with requestTicket=1 -> download once (200) -> second download returns 404!
-          const zoomResp = await fetch(
-            `${srv.url}/api/zoom?artifactId=${encodeURIComponent(ing.artifact.id)}&requestTicket=1`,
-            { headers: { Authorization: `Bearer ${token}` } },
+          // 5. The original comes back as a file that nothing may cache or render.
+          const original = await fetch(`${srv.url}/api/artifacts/${ing.artifact.id}/original`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          expect(original.status).toBe(200);
+          expect(original.headers.get("cache-control")).toBe("no-store");
+          expect(original.headers.get("content-type")).toBe("application/octet-stream");
+          expect(original.headers.get("content-disposition")).toBe(
+            'attachment; filename="original.vtt"',
           );
-          expect(zoomResp.status).toBe(200);
-          const zoomJson = (await zoomResp.json()) as {
-            tickets: { ticketId: string }[];
-          };
-          const ticketId = zoomJson.tickets[0]?.ticketId;
-          if (!ticketId) throw new Error("expected ticketId");
-
-          const firstDownload = await fetch(`${srv.url}/tickets/${ticketId}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          expect(firstDownload.status).toBe(200);
-          expect(firstDownload.headers.get("cache-control")).toBe("no-store");
-          expect(await firstDownload.text()).toBe("PNG_TICKET_DATA");
-
-          const replayDownload = await fetch(`${srv.url}/tickets/${ticketId}`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          expect(replayDownload.status).toBe(404);
+          expect(await original.text()).toBe("WEBVTT original");
 
           // 6. Wrong-port and portless Host header MUST be rejected with 403.
           const wrongPortHost = await rawHttpGet(srv.port, "/api/health", {
@@ -249,18 +225,6 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
             provenance: { agent: "pi", harness: "http", model: "gemini", host: "m5" },
           };
           tokenStore.register(agentToken, agentPrincipal);
-
-          const agentEvalGet = await fetch(`${srv.url}/api/eval/runs`, {
-            headers: { Authorization: `Bearer ${agentToken}` },
-          });
-          expect(agentEvalGet.status).toBe(403);
-
-          const agentEvalRun = await fetch(`${srv.url}/api/eval/run`, {
-            method: "POST",
-            headers: { Authorization: `Bearer ${agentToken}`, "Content-Type": "application/json" },
-            body: "{}",
-          });
-          expect(agentEvalRun.status).toBe(403);
 
           const zoomInfo = hub.zoomArtifactOrSpan(owner, { artifactId: ing.artifact.id });
           const sp = zoomInfo.spans[0];

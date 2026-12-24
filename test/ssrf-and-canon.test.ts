@@ -123,7 +123,7 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     try {
       const res = await resolveAndPinFetch(`http://127.0.0.1:${addr.port}/redir`, {
         allowedPorts: [addr.port],
-        allowLoopbackForTests: true,
+        allowLoopback: true,
       });
       expect(res.status).toBe(200);
       expect(res.body.toString("utf8")).toBe("pinned-ok");
@@ -321,7 +321,7 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     const floodAddr = floodServer.address();
     if (!floodAddr || typeof floodAddr === "string") throw new Error("expected tcp port");
     const proxy = await startSsrfPinningProxy({
-      allowLoopbackForTests: true,
+      allowLoopback: true,
       allowedPorts: [floodAddr.port],
       maxTunnelBytes: 128,
     });
@@ -371,7 +371,7 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     if (!trickleAddr || typeof trickleAddr === "string") throw new Error("expected tcp port");
 
     const proxy = await startSsrfPinningProxy({
-      allowLoopbackForTests: true,
+      allowLoopback: true,
       allowedPorts: [trickleAddr.port],
       tunnelTimeoutMs: 5_000,
       tunnelMaxWallClockMs: 180,

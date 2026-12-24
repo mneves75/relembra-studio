@@ -7,16 +7,13 @@ import { cachedStmt } from "../db/database.js";
 import { type StudioHub, toIngestJob } from "../db/hub.js";
 import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
-import {
-  canPrincipalViewJob,
-  LicenseFirewallError,
-  strictestCleanRoomMode,
-} from "../security/policy.js";
+import { canPrincipalViewJob, LicenseFirewallError } from "../security/policy.js";
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { Artifact, IngestJob, JobState, Modality, StudioPrincipal } from "../types.js";
-import { checkArtifactFreshness, extractGitHubRepo } from "./github.js";
+import { checkArtifactFreshness } from "./freshness.js";
+import { extractGitHubRepo } from "./github.js";
 import { buildLocalNotePayload } from "./note.js";
-import { extractPdfArtifact, isValidPdfHeader } from "./pdf.js";
+import { extractPdfArtifact, isValidPdfHeader, MAX_PDF_BYTES } from "./pdf.js";
 import type {
   ConnectorExtractResult,
   ConnectorRuntimeOptions,
@@ -86,9 +83,7 @@ function inferModality(req: IngestRequest): Modality {
   if (req.filePath) {
     return req.filePath.toLowerCase().endsWith(".pdf") ? "pdf_paper" : "local_doc";
   }
-  if (req.rawBytesBase64) return "pdf_paper";
-  if (req.url && (req.url.startsWith("file://") || req.url.startsWith("/"))) return "github_repo";
-  return "agent_note";
+  return req.rawBytesBase64 ? "pdf_paper" : "agent_note";
 }
 
 export class IngestJobRunner {
@@ -407,7 +402,6 @@ export class IngestJobRunner {
       }
 
       const modality = inferModality(req);
-      const scopePolicy = this.hub.getScopePolicy(principal, req.scope);
       const runtime = { ...this.defaultRuntime, ...runtimeOverride };
       const controller = new AbortController();
       this.activeControllers.set(taskId, controller);
@@ -421,21 +415,17 @@ export class IngestJobRunner {
         }
         this.announceJob(req.scope, taskId, principal.id);
 
-        const effectiveCleanRoom = strictestCleanRoomMode([
-          principal.cleanRoomMode,
-          scopePolicy.cleanRoomMode,
-        ]);
-
         const effectiveFilePath =
           typeof req.filePath === "string" && req.filePath.trim() !== ""
             ? assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs)
-            : runtime.filePath
-              ? assertAllowedImportPath(runtime.filePath, runtime.allowedImportDirs)
-              : undefined;
+            : undefined;
         if (effectiveFilePath && (modality === "local_doc" || modality === "pdf_paper")) {
-          const st = statSync(effectiveFilePath);
-          if (st.size === 0 || st.size > MAX_UPLOAD_BYTES) {
-            throw new RangeError("imported file must be non-empty and within 4 MiB limit");
+          const { size } = statSync(effectiveFilePath);
+          const limit = modality === "pdf_paper" ? MAX_PDF_BYTES : MAX_UPLOAD_BYTES;
+          if (size === 0 || size > limit) {
+            throw new RangeError(
+              `imported file must be non-empty and within ${limit / 1024 / 1024} MiB limit`,
+            );
           }
         }
         const uploadedBytes =
@@ -471,12 +461,12 @@ export class IngestJobRunner {
             text: docText,
             authorOrChannel: req.authorOrChannel,
             canonicalKey: normalizedDocPath ? docCanonicalKey(normalizedDocPath) : undefined,
-            licenseSpdx: runtime.expectedLicenseSpdx,
           });
         } else if (modality === "pdf_paper") {
           extracted = await extractPdfArtifact({
             filePath: effectiveFilePath,
-            rawBytes: uploadedBytes ?? runtime.pdfBytes,
+            rawBytes: uploadedBytes,
+            text: req.text,
             titleOverride: req.title,
             sourceUrl: req.url,
             runtime,
@@ -492,7 +482,6 @@ export class IngestJobRunner {
           if (!req.url) throw new Error("github_repo ingestion requires url");
           extracted = await extractGitHubRepo({
             rawUrl: req.url,
-            cleanRoomMode: effectiveCleanRoom,
             titleOverride: req.title,
             runtime,
           });
@@ -556,21 +545,12 @@ export class IngestJobRunner {
         }
 
         const rawRef = req.url ?? req.filePath ?? `note:${req.opId}`;
-        const extraMeta =
-          runtime.allowLocalRepoForTests &&
-          modality === "github_repo" &&
-          req.url &&
-          (req.url.startsWith("file://") || req.url.startsWith("/"))
-            ? { ...(extracted.data.metadata ?? {}), localRepoPath: req.url }
-            : extracted.data.metadata;
-
         const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
         if (!committer) throw new ScopeDeniedError("write");
         const { artifact } = this.hub.ingestExtractedArtifact(
           committer,
           {
             ...extracted.data,
-            ...(extraMeta ? { metadata: extraMeta } : {}),
             opId: req.opId,
             scope: req.scope,
             whySaved: req.whySaved,

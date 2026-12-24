@@ -211,7 +211,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
     }
   });
 
-  test("Layer 2 dossier auto-stale triggers, Layer 3 human bridge, one-shot tickets, and 0-byte 4-state purge", async () => {
+  test("Layer 2 dossier auto-stale triggers, Layer 3 human bridge, the saved original, and 0-byte 4-state purge", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-purge-"));
     const dbPath = join(dir, "store", "studio.db");
     const vaultDir = join(dir, "vault");
@@ -243,7 +243,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
           snapshotFormat: "markdown",
           items: [
             {
-              itemKind: "video_keyframe",
+              itemKind: "video_transcript",
               text: `Slide #01 explains ${CANARY} zeroization protocol`,
               spans: [
                 {
@@ -259,19 +259,6 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
                   pageNumber: null,
                   filePath: null,
                   symbolName: null,
-                  keyframeAttachmentId: "att_slide_1",
-                },
-              ],
-              attachments: [
-                {
-                  id: "att_slide_1",
-                  sha256: "abc123sha",
-                  mime: "image/png",
-                  bytes: 12,
-                  filename: "slide-1.png",
-                  kind: "image",
-                  extractor: "macos_vision",
-                  rawData: Buffer.from(`PNG:${CANARY}`),
                 },
               ],
             },
@@ -280,20 +267,10 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
           ssrfPolicyOk: true,
         });
 
-        const zoom = hub.zoomArtifactOrSpan(agent, {
-          artifactId: ingested.artifact.id,
-          requestTicket: true,
-        });
+        const zoom = hub.zoomArtifactOrSpan(agent, { artifactId: ingested.artifact.id });
         expect(zoom.spans.length).toBe(1);
-        expect(zoom.tickets.length).toBe(1);
-
-        // One-shot attachment ticket works once then returns undefined.
-        const firstTicket = zoom.tickets[0];
-        if (!firstTicket) throw new Error("expected ticket");
-        const tktId = firstTicket.ticketId;
-        const firstRead = hub.consumeAttachmentTicket(agent, tktId);
-        expect(firstRead?.bytes.toString("utf8")).toBe(`PNG:${CANARY}`);
-        expect(hub.consumeAttachmentTicket(agent, tktId)).toBeUndefined();
+        const original = hub.readOriginal(agent, ingested.artifact.id);
+        expect(original.bytes.toString("utf8")).toBe(`Snapshot copy containing ${CANARY}`);
 
         const firstSpan = zoom.spans[0];
         if (!firstSpan) throw new Error("expected first span");

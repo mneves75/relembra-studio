@@ -334,7 +334,6 @@ export class OrgDirectory {
   private readonly touchTokenStmt: StatementSync;
   private readonly accessStmt: StatementSync;
   private readonly generationStmt: StatementSync;
-  private readonly hasTickets: boolean;
 
   constructor(db: DatabaseSync, options: OrgDirectoryOptions = {}) {
     this.db = db;
@@ -388,14 +387,6 @@ export class OrgDirectory {
        WHERE tm.member_id = ?`,
     );
     this.generationStmt = db.prepare("SELECT value FROM org_state WHERE key = 'generation'");
-    this.hasTickets =
-      (
-        db
-          .prepare(
-            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'attachment_ticket'",
-          )
-          .get() as { n: number }
-      ).n === 1;
   }
 
   private tx<T>(fn: () => T): T {
@@ -592,7 +583,7 @@ export class OrgDirectory {
     return rows.map(mapMember);
   }
 
-  /** Offboarding: the next request fails, every credential dies, pending tickets are voided. */
+  /** Offboarding: the next request fails, every credential dies. */
   disableMember(ref: string): OrgMember {
     return this.tx(() => {
       const member = this.requireMember(ref);
@@ -637,11 +628,6 @@ export class OrgDirectory {
       this.db,
       "UPDATE org_token SET revoked_at = ? WHERE member_id = ? AND revoked_at IS NULL",
     ).run(now, memberId);
-    if (this.hasTickets) {
-      cachedStmt(this.db, "DELETE FROM attachment_ticket WHERE principal_id = ?").run(
-        `${ORG_MEMBER_PRINCIPAL_PREFIX}${memberId}`,
-      );
-    }
   }
 
   // -------------------------------------------------------------------- teams

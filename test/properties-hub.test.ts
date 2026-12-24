@@ -566,8 +566,8 @@ test("IngestJobRunner preserves monotonic cancellation and slot release under mi
         maxConcurrentJobs: 2,
         maxConcurrentJobsPerPrincipal: 2,
         defaultRuntime: {
-          allowLoopbackForTests: true,
-          allowedPortsForTests: [addr.port],
+          allowLoopback: true,
+          allowedPorts: [addr.port],
         },
       });
       for (let i = 0; i < 6; i++) {
@@ -606,8 +606,8 @@ test("IngestJobRunner preserves monotonic cancellation and slot release under mi
           return p;
         },
         defaultRuntime: {
-          allowLoopbackForTests: true,
-          allowedPortsForTests: [addr.port],
+          allowLoopback: true,
+          allowedPorts: [addr.port],
         },
       });
       gate = Promise.resolve();

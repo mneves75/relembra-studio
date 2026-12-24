@@ -28,7 +28,6 @@ import { openEnvelope, sealEnvelope, shredEnvelope } from "../security/vault.js"
 import type {
   Artifact,
   ArtifactRevisionEntry,
-  AttachmentTicketRecord,
   AuditReadEntry,
   BackupErasureReplayResult,
   CaptureEvent,
@@ -73,6 +72,13 @@ const TRUST_RANK: Readonly<Record<Trust, number>> = { untrusted: 0, agent: 1, ow
 const K1 = 1.2;
 const B = 0.75;
 const RRF_K = 60;
+/** Kinds of source whose original is worth keeping beside its text. */
+const ORIGINAL_EXTENSION = {
+  web_article: "html",
+  link: "html",
+  pdf_paper: "pdf",
+  video: "vtt",
+} as const;
 const MAX_OPEN_DRAFTS_PER_ARTIFACT = 20;
 const MAX_OPEN_DRAFTS_PER_SCOPE = 100;
 
@@ -95,25 +101,12 @@ export interface UnresolvedLinkInput {
   readonly canonicalTargetKey?: string | undefined;
 }
 
-export interface AttachmentWriteInput {
-  readonly id?: string | undefined;
-  readonly sha256: string;
-  readonly mime: string;
-  readonly bytes: number;
-  readonly filename: string;
-  readonly kind: "image" | "audio" | "video" | "pdf" | "document" | "other";
-  readonly textExtracted?: string | undefined;
-  readonly extractor: string;
-  readonly rawData?: Buffer | undefined;
-}
-
 export interface SubItemInput {
   readonly itemKind: ItemKind;
   readonly text: string;
   readonly contextHeader?: string | undefined;
   readonly parserVersion?: string | undefined;
   readonly spans: readonly BuiltSpan[];
-  readonly attachments?: readonly AttachmentWriteInput[] | undefined;
 }
 
 export interface StoredCapture {
@@ -677,7 +670,7 @@ export class StudioHub {
         ? "agent"
         : "untrusted";
 
-    // Pre-ingest secret scanning over textual metadata, snapshot, and item text/spans/attachments
+    // Pre-ingest secret scanning over textual metadata, snapshot, and item text/spans
     let secretsBlocked = 0;
     const scanTextField = (val: string): string => {
       const res = scanAndRedactSecrets(val);
@@ -727,19 +720,12 @@ export class StudioHub {
           textHash: sha256Hex(cleanSpanText),
         };
       });
-      const cleanedAtts = item.attachments?.map((att) => ({
-        ...att,
-        ...(att.textExtracted !== undefined
-          ? { textExtracted: scanTextField(att.textExtracted) }
-          : {}),
-      }));
       return {
         ...item,
         itemKind: isDocKey ? ("project_doc" as ItemKind) : item.itemKind,
         text: cleanItemText,
         contextHeader: cleanItemHeader,
         spans: cleanedSpans,
-        attachments: cleanedAtts,
       };
     });
 
@@ -1003,55 +989,6 @@ export class StudioHub {
               effectiveTrust,
             );
 
-          const attMap = new Map<string, string>();
-          for (const att of subItem.attachments ?? []) {
-            const attId = `att_${randomUUID()}`;
-            let attEnvId: string | null = null;
-            if (att.rawData) {
-              attEnvId = `env_${randomUUID().replace(/-/g, "")}`;
-              const sealed = sealEnvelope(this.studioDb.vaultDir, attEnvId, att.rawData);
-              createdEnvIds.push(attEnvId);
-              this.db
-                .prepare(
-                  `INSERT INTO vault_envelope(
-                   id, scope, source, account_id, key_id, cipher, vault_path,
-                   ciphertext_sha256, plaintext_bytes, raw_archive_retained, created_at
-                 ) VALUES (?, ?, ?, ?, ?, 'aes-256-gcm', ?, ?, ?, 1, ?)`,
-                )
-                .run(
-                  attEnvId,
-                  input.scope,
-                  att.kind,
-                  this.studioDb.defaultAccountId,
-                  sealed.keyId,
-                  sealed.vaultPath,
-                  sealed.ciphertextSha256,
-                  sealed.plaintextBytes,
-                  now,
-                );
-            }
-            this.db
-              .prepare(
-                `INSERT INTO attachment(
-                 id, item_id, envelope_id, sha256, mime, bytes, filename, kind, text_extracted, extractor
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              )
-              .run(
-                attId,
-                itemId,
-                attEnvId,
-                att.sha256,
-                att.mime,
-                att.bytes,
-                att.filename,
-                att.kind,
-                att.textExtracted ?? null,
-                att.extractor,
-              );
-            if (att.id) attMap.set(att.id, attId);
-            attMap.set(attId, attId);
-          }
-
           const spansToInsert =
             subItem.spans.length > 0
               ? subItem.spans
@@ -1064,8 +1001,8 @@ export class StudioHub {
             `INSERT INTO span(
              id, scope, item_id, ordinal, start_offset, end_offset, text, context_header,
              text_hash, section_path, time_start_ms, time_end_ms, page_number,
-             file_path, symbol_name, keyframe_attachment_id, parser_version
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             file_path, symbol_name, parser_version
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           );
 
           for (let idx = 0; idx < spansToInsert.length; idx++) {
@@ -1087,7 +1024,6 @@ export class StudioHub {
               sp.pageNumber,
               sp.filePath,
               sp.symbolName,
-              sp.keyframeAttachmentId ? (attMap.get(sp.keyframeAttachmentId) ?? null) : null,
               subItem.parserVersion ?? input.extractorUsed,
             );
             totalSpans += 1;
@@ -1436,7 +1372,6 @@ export class StudioHub {
            s.time_end_ms,
            s.file_path,
            s.symbol_name,
-           s.keyframe_attachment_id,
            s.text,
            s.context_header
          FROM span s
@@ -1621,7 +1556,6 @@ export class StudioHub {
           timeEndMs: (d.row["time_end_ms"] as number | null) ?? null,
           filePath: (d.row["file_path"] as string | null) ?? null,
           symbolName: (d.row["symbol_name"] as string | null) ?? null,
-          keyframeAttachmentId: (d.row["keyframe_attachment_id"] as string | null) ?? null,
           citation: buildSpanCitation({
             modality: d.row["modality"] as Modality,
             canonicalKey: d.row["canonical_key"] as string,
@@ -1751,13 +1685,13 @@ export class StudioHub {
     input: {
       readonly artifactId?: string | undefined;
       readonly spanId?: string | undefined;
-      readonly requestTicket?: boolean | undefined;
     },
   ): {
     readonly artifact: Artifact;
     readonly captureEvents: readonly CaptureEvent[];
     readonly spans: readonly SpanHit[];
-    readonly tickets: readonly AttachmentTicketRecord[];
+    /** File name of the saved original, or `null` when only its text was kept. */
+    readonly originalName: string | null;
   } {
     let artifactId = input.artifactId;
     if (artifactId === undefined && input.spanId !== undefined) {
@@ -1801,14 +1735,11 @@ export class StudioHub {
       .all(artifact.id) as Record<string, unknown>[];
 
     const visibleSpans: SpanHit[] = [];
-    const attachmentIds = new Set<string>();
     for (const r of spanRows) {
       const kind = r["item_kind"] as ItemKind;
       const effectiveTier =
         (r["item_clean_room_tier"] as CleanRoomTier | null | undefined) ?? "unknown";
       if (!isCleanRoomVisible(effectiveMode, effectiveTier, kind, isRepoLike)) continue;
-      const attId = (r["keyframe_attachment_id"] as string | null) ?? null;
-      if (attId) attachmentIds.add(attId);
       visibleSpans.push({
         spanId: r["id"] as string,
         itemId: r["item_id"] as string,
@@ -1833,7 +1764,6 @@ export class StudioHub {
         timeEndMs: (r["time_end_ms"] as number | null) ?? null,
         filePath: (r["file_path"] as string | null) ?? null,
         symbolName: (r["symbol_name"] as string | null) ?? null,
-        keyframeAttachmentId: attId,
         citation: buildSpanCitation({
           modality: artifact.modality,
           canonicalKey: artifact.canonicalKey,
@@ -1850,90 +1780,46 @@ export class StudioHub {
       });
     }
 
-    const tickets: AttachmentTicketRecord[] = [];
-    if (input.requestTicket) {
-      const now = this.clock.now();
-      for (const attId of attachmentIds) {
-        const ticketId = `tkt_${randomBytes(32).toString("base64url")}`;
-        const expiresAt = now + 120_000;
-        this.db
-          .prepare(
-            `INSERT INTO attachment_ticket(ticket_id, scope, principal_id, attachment_id, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(ticketId, artifact.scope, principal.id, attId, now, expiresAt);
-        tickets.push({
-          ticketId,
-          scope: artifact.scope,
-          principalId: principal.id,
-          attachmentId: attId,
-          createdAt: now,
-          expiresAt,
-          consumedAt: null,
-        });
-      }
-    }
-
     return {
       artifact,
       captureEvents: capRows.map((c) => this.mapCaptureEvent(c)),
       spans: visibleSpans,
-      tickets,
+      originalName: this.findOriginal(principal, artifact)?.name ?? null,
     };
   }
 
-  /**
-   * One-shot redemption. The ticket's scope must still be readable by the redeeming principal, so
-   * access revoked after the ticket was issued voids the download too.
-   */
-  consumeAttachmentTicket(
+  /** The sealed original of a page, PDF or transcript, for whoever may read its text. */
+  private findOriginal(principal: StudioPrincipal, artifact: Artifact) {
+    if (!(artifact.modality in ORIGINAL_EXTENSION)) return null;
+    const item = this.db
+      .prepare("SELECT kind, clean_room_tier, envelope_id FROM item WHERE id = ?")
+      .get(artifact.currentItemId) as
+      | { kind: ItemKind; clean_room_tier: CleanRoomTier; envelope_id: string | null }
+      | undefined;
+    if (
+      !item?.envelope_id ||
+      !this.isArtifactTextCleanRoomVisible(principal, artifact, item.kind, item.clean_room_tier)
+    ) {
+      return null;
+    }
+    const extension =
+      artifact.snapshotFormat === "markdown" && artifact.modality !== "video"
+        ? "md"
+        : ORIGINAL_EXTENSION[artifact.modality as keyof typeof ORIGINAL_EXTENSION];
+    return { envelopeId: item.envelope_id, name: `original.${extension}` };
+  }
+
+  readOriginal(
     principal: StudioPrincipal,
-    ticketId: string,
-  ): { readonly mime: string; readonly filename: string; readonly bytes: Buffer } | undefined {
-    const readable = [...new Set(principal.readable)];
-    if (readable.length === 0) return undefined;
-    const now = this.clock.now();
-    return this.runImmediate(() => {
-      const updated = this.db
-        .prepare(
-          `UPDATE attachment_ticket
-           SET consumed_at = ?
-           WHERE ticket_id = ?
-             AND principal_id = ?
-             AND consumed_at IS NULL
-             AND expires_at > ?
-             AND scope IN (${readable.map(() => "?").join(", ")})
-           RETURNING attachment_id, scope`,
-        )
-        .get(now, ticketId, principal.id, now, ...readable) as
-        | { attachment_id: string; scope: string }
-        | undefined;
-      if (!updated) return undefined;
-
-      const att = this.db
-        .prepare(
-          `SELECT a.* FROM attachment a
-           JOIN item i ON i.id = a.item_id
-           LEFT JOIN artifact art ON art.id = i.artifact_id
-           WHERE a.id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
-             AND (art.id IS NULL OR art.deleted_at IS NULL)`,
-        )
-        .get(updated.attachment_id) as Record<string, unknown> | undefined;
-      if (!att) return undefined;
-
-      let data: Buffer;
-      const envId = att["envelope_id"] as string | null;
-      if (envId) {
-        data = openEnvelope(this.studioDb.vaultDir, envId);
-      } else {
-        data = Buffer.from((att["text_extracted"] as string | null) ?? "", "utf8");
-      }
-      return {
-        mime: (att["mime"] as string | null) ?? "application/octet-stream",
-        filename: (att["filename"] as string | null) ?? `${updated.attachment_id}.bin`,
-        bytes: data,
-      };
-    });
+    artifactId: string,
+  ): { readonly name: string; readonly bytes: Buffer } {
+    const artifact = this.resolveReadableArtifact(principal, { artifactId });
+    const original = this.findOriginal(principal, artifact);
+    if (!original) throw new MemoryNotFoundError();
+    return {
+      name: original.name,
+      bytes: openEnvelope(this.studioDb.vaultDir, original.envelopeId),
+    };
   }
 
   compileDossier(
@@ -2690,16 +2576,6 @@ export class StudioHub {
               )
               .get(...items) as { cnt: number }
           ).cnt;
-    const attachments =
-      items.length === 0
-        ? 0
-        : (
-            this.db
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM attachment WHERE item_id IN (${items.map(() => "?").join(", ")})`,
-              )
-              .get(...items) as { cnt: number }
-          ).cnt;
     const envIds = new Set<string>();
     if (art.snapshotEnvelopeId) envIds.add(art.snapshotEnvelopeId);
     if (items.length > 0) {
@@ -2709,12 +2585,6 @@ export class StudioHub {
         )
         .all(...items) as { envelope_id: string }[];
       for (const e of itemEnvs) envIds.add(e.envelope_id);
-      const attEnvs = this.db
-        .prepare(
-          `SELECT envelope_id FROM attachment WHERE item_id IN (${items.map(() => "?").join(", ")}) AND envelope_id IS NOT NULL`,
-        )
-        .all(...items) as { envelope_id: string }[];
-      for (const e of attEnvs) envIds.add(e.envelope_id);
     }
 
     const affectedDossiers =
@@ -2769,7 +2639,6 @@ export class StudioHub {
       confirmToken,
       itemsCount: items.length,
       spansCount: spans,
-      attachmentsCount: attachments,
       envelopesCount: envIds.size,
       affectedDossiers,
       affectedMatrices,
@@ -2826,13 +2695,6 @@ export class StudioHub {
     let affectedDossierIds: string[] = [];
     if (itemIds.length > 0) {
       const ph = itemIds.map(() => "?").join(", ");
-      const attRows = this.db
-        .prepare(
-          `SELECT envelope_id FROM attachment WHERE item_id IN (${ph}) AND envelope_id IS NOT NULL`,
-        )
-        .all(...itemIds) as { envelope_id: string }[];
-      for (const a of attRows) envelopeIds.push(a.envelope_id);
-
       const bridgeRows = this.db
         .prepare(
           `SELECT DISTINCT b.relembra_memory_id, b.promoted_by, o.op_id
@@ -4197,8 +4059,8 @@ export class StudioHub {
       `INSERT INTO span(
          id, scope, item_id, ordinal, start_offset, end_offset, text, context_header,
          text_hash, section_path, time_start_ms, time_end_ms, page_number,
-         file_path, symbol_name, keyframe_attachment_id, parser_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         file_path, symbol_name, parser_version
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (let idx = 0; idx < spans.length; idx++) {
       const sp = spans[idx] as BuiltSpan;
@@ -4218,7 +4080,6 @@ export class StudioHub {
         sp.pageNumber,
         sp.filePath,
         sp.symbolName,
-        null,
         input.parserVersion,
       );
     }

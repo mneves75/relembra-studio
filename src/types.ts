@@ -171,7 +171,6 @@ export interface SpanHit {
   readonly timeEndMs: number | null;
   readonly filePath: string | null;
   readonly symbolName: string | null;
-  readonly keyframeAttachmentId: string | null;
   readonly citation: string;
   readonly text: string;
   readonly score: number;
@@ -260,7 +259,6 @@ export interface PurgePlan {
   readonly confirmToken: string;
   readonly itemsCount: number;
   readonly spansCount: number;
-  readonly attachmentsCount: number;
   readonly envelopesCount: number;
   readonly affectedDossiers: readonly string[];
   readonly affectedMatrices: readonly string[];
@@ -337,16 +335,6 @@ export interface BackupErasureReplayResult {
   readonly walCheck: readonly [number, number, number];
 }
 
-export interface AttachmentTicketRecord {
-  readonly ticketId: string;
-  readonly scope: string;
-  readonly principalId: string;
-  readonly attachmentId: string;
-  readonly createdAt: number;
-  readonly expiresAt: number;
-  readonly consumedAt: number | null;
-}
-
 export interface Embedder {
   readonly modelId: string;
   readonly dimensions: number;
@@ -360,25 +348,6 @@ export class SemanticUnavailableError extends Error {
   constructor(reason = "no local Embedder is configured for semantic search") {
     super(reason);
   }
-}
-
-export interface EvalRunReport {
-  readonly runId: string;
-  readonly corpusHash: string;
-  readonly judgeConfigHash: string;
-  readonly totalQuestions: number;
-  readonly bm25Correct: number;
-  readonly grepCorrect: number;
-  readonly bm25Accuracy: number;
-  readonly grepAccuracy: number;
-  readonly citationPrecision: number;
-  readonly abstentionF1: number;
-  readonly camelInjectionsExecuted: number;
-  readonly cleanRoomLeaks: number;
-  readonly mcnemarPValue: number;
-  readonly categories: Readonly<
-    Record<string, { readonly total: number; readonly passed: number }>
-  >;
 }
 
 export interface LivingDocumentSummary {

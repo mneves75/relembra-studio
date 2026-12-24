@@ -1,6 +1,6 @@
 import type { IngestExtractedArtifactInput } from "../db/hub.js";
 import type { PinnedFetchOptions } from "../security/ssrf.js";
-import type { CleanRoomTier, Modality } from "../types.js";
+import type { Modality } from "../types.js";
 
 export type ConnectorExtractedPayload = Omit<
   IngestExtractedArtifactInput,
@@ -30,7 +30,7 @@ export type ConnectorExtractResult =
     }
   | {
       readonly kind: "input_required";
-      readonly reason: "human_capture_required";
+      readonly reason: "human_capture_required" | "text_required";
       readonly detail: string;
       readonly canonicalKey: string;
       readonly canonicalUrl?: string | undefined;
@@ -53,34 +53,15 @@ export type CliRunner = (
   },
 ) => Promise<CliExecResult>;
 
-export interface VideoFixtureInput {
-  readonly canonicalKey?: string | undefined;
-  readonly title: string;
-  readonly authorOrChannel?: string | undefined;
-  readonly durationMs?: number | undefined;
-  readonly vttText?: string | undefined;
-  readonly keyframes?: readonly {
-    readonly slideIndex: number;
-    readonly timestampMs: number;
-    readonly ocrText: string;
-    readonly imageBytes?: Buffer | undefined;
-    readonly mime?: string | undefined;
-  }[];
-  readonly extractorUsed?: string | undefined;
-}
-
+/** How connectors reach the world outside. Tests replace the last three. */
 export interface ConnectorRuntimeOptions {
-  readonly allowLoopbackForTests?: boolean | undefined;
-  readonly allowedPortsForTests?: readonly number[] | undefined;
-  readonly customFetcher?: PinnedFetchOptions["customFetcher"] | undefined;
-  readonly allowLocalRepoForTests?: boolean | undefined;
+  /** Lets a capture reach a page on this machine (`ingest --allow-loopback`). */
+  readonly allowLoopback?: boolean | undefined;
+  readonly allowedPorts?: readonly number[] | undefined;
   readonly allowedImportDirs?: readonly string[] | undefined;
+  readonly resolver?: PinnedFetchOptions["resolver"] | undefined;
+  readonly customFetcher?: PinnedFetchOptions["customFetcher"] | undefined;
   readonly cliRunner?: CliRunner | undefined;
-  readonly videoFixture?: VideoFixtureInput | undefined;
-  readonly pdfBytes?: Buffer | undefined;
-  readonly filePath?: string | undefined;
-  readonly expectedLicenseSpdx?: string | undefined;
-  readonly declaredCleanRoomTier?: CleanRoomTier | undefined;
 }
 
 export interface IngestRequest {

@@ -11,7 +11,6 @@ export * from "./db/hub.js";
 export * from "./docs/diff.js";
 export * from "./docs/path.js";
 export * from "./docs/sync.js";
-export * from "./eval/suite.js";
 export * from "./mcp/dispatcher.js";
 export * from "./mcp/manifest.js";
 export * from "./mcp/stdio.js";

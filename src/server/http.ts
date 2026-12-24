@@ -17,7 +17,6 @@ import {
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
-import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
@@ -28,7 +27,7 @@ import {
   validateHostAndOrigin,
 } from "../security/policy.js";
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
-import type { EvalRunReport, StudioPrincipal } from "../types.js";
+import type { StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import { createAssetSender, encodingFor } from "./assets.js";
 import { SseBroker } from "./sse.js";
@@ -129,10 +128,6 @@ function trimmedString(body: Record<string, unknown>, key: string): string | und
   if (typeof val !== "string") return undefined;
   const trimmed = val.trim();
   return trimmed || undefined;
-}
-
-function requireOwner(principal: StudioPrincipal): void {
-  if (!isStudioOwner(principal)) throw new ScopeDeniedError("own");
 }
 
 function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
@@ -302,18 +297,6 @@ export interface StudioHttpServerOptions {
   readonly host?: string | undefined;
   readonly port?: number | undefined;
   readonly connectorRuntime?: ConnectorRuntimeOptions | undefined;
-  readonly evalHandlers?:
-    | {
-        readonly runEvalSuite: (
-          hub: StudioHub,
-          principal: StudioPrincipal,
-        ) => Promise<EvalRunReport>;
-        readonly listEvalRuns: (
-          hub: StudioHub,
-          limit?: number,
-        ) => readonly Record<string, unknown>[];
-      }
-    | undefined;
   /** Company mode: per-person bearer tokens are resolved against this member directory. */
   readonly orgDirectory?: OrgDirectory | undefined;
   /** How often open member streams are re-checked against the directory, in milliseconds. */
@@ -649,24 +632,6 @@ export async function startStudioHttpServer(
         return;
       }
 
-      if (method === "GET" && pathname.startsWith("/tickets/")) {
-        const ticketId = decodePathSegment(pathname.slice("/tickets/".length));
-        const att = options.hub.consumeAttachmentTicket(principal, ticketId);
-        if (!att) {
-          replyJson(404, { error: "ticket_missing_or_consumed" });
-          return;
-        }
-        applySecurityHeaders(res);
-        res.writeHead(200, {
-          "Content-Type": att.mime,
-          "Cache-Control": "no-store",
-          "Content-Disposition": `attachment; filename="${att.filename.replace(/["\r\n]/g, "_")}"`,
-          "Content-Length": att.bytes.length,
-        });
-        res.end(att.bytes);
-        return;
-      }
-
       if (method === "GET" && pathname === "/api/me") {
         // A member sees their own display name so the console can greet them; nothing else leaks.
         const member = principal.id.startsWith(ORG_MEMBER_PRINCIPAL_PREFIX)
@@ -740,6 +705,24 @@ export async function startStudioHttpServer(
             limit: Number.isFinite(limit) ? limit : 100,
           }),
         }));
+        return;
+      }
+
+      if (
+        method === "GET" &&
+        pathname.startsWith("/api/artifacts/") &&
+        pathname.endsWith("/original")
+      ) {
+        const artifactId = segmentBetween(pathname, "/api/artifacts/", "/original");
+        const original = options.hub.readOriginal(principal, artifactId);
+        applySecurityHeaders(res);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Cache-Control": "no-store",
+          "Content-Disposition": `attachment; filename="${original.name}"`,
+          "Content-Length": original.bytes.length,
+        });
+        res.end(original.bytes);
         return;
       }
 
@@ -1048,13 +1031,9 @@ export async function startStudioHttpServer(
       if (method === "GET" && pathname === "/api/zoom") {
         const artifactId = urlObj.searchParams.get("artifactId") ?? undefined;
         const spanId = urlObj.searchParams.get("spanId") ?? undefined;
-        const requestTicket =
-          urlObj.searchParams.get("requestTicket") === "1" ||
-          urlObj.searchParams.get("requestTicket") === "true";
         const zoom = options.hub.zoomArtifactOrSpan(principal, {
           artifactId,
           spanId,
-          requestTicket,
         });
         replyJson(200, zoom);
         return;
@@ -1228,22 +1207,6 @@ export async function startStudioHttpServer(
           stats: options.hub.getCemeteryStats(principal),
           purgeTrail: options.hub.getDerivedPurgeTrail(principal),
         });
-        return;
-      }
-
-      if (method === "GET" && pathname === "/api/eval/runs") {
-        requireOwner(principal);
-        const lister = options.evalHandlers?.listEvalRuns ?? listEvalRuns;
-        replySnapshotJson(() => ({ runs: lister(options.hub) }));
-        return;
-      }
-
-      if (method === "POST" && pathname === "/api/eval/run") {
-        requireOwner(principal);
-        const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
-        const report = await runnerFn(options.hub, principal);
-        sse.announce();
-        replyJson(200, { report });
         return;
       }
 

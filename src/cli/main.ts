@@ -10,7 +10,6 @@ import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
 import { assertValidWhySaved, StudioHub } from "../db/hub.js";
 import { normalizeDocPath } from "../docs/path.js";
 import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../docs/sync.js";
-import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
 import { OrgDirectory } from "../org/directory.js";
@@ -145,7 +144,6 @@ Comandos:
   brief <topic> [--scope s] [--budget 9500]    Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
-  eval [--json]                                Executa suíte de 40 perguntas × 13 categorias
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
 
@@ -344,7 +342,7 @@ async function main(): Promise<void> {
         const runner = new IngestJobRunner({
           hub,
           defaultRuntime: {
-            ...(hasFlag("allow-loopback") ? { allowLoopbackForTests: true } : {}),
+            ...(hasFlag("allow-loopback") ? { allowLoopback: true } : {}),
             ...(allowedImportDirs ? { allowedImportDirs } : {}),
           },
         });
@@ -664,13 +662,6 @@ async function main(): Promise<void> {
         return;
       }
 
-      case "eval": {
-        const { hub, owner } = openStore();
-        const report = await runStudioEvalSuite(hub, owner);
-        console.log(JSON.stringify(report, null, 2));
-        return;
-      }
-
       case "mcp": {
         const { hub, owner } = openStore();
         const runner = new IngestJobRunner({ hub });
@@ -738,10 +729,6 @@ async function main(): Promise<void> {
           tokenStore,
           host: "127.0.0.1",
           port: Number.isFinite(port) ? port : 4318,
-          evalHandlers: {
-            runEvalSuite: runStudioEvalSuite,
-            listEvalRuns,
-          },
           orgDirectory: new OrgDirectory(studioDb.db, { actor: `cli:${owner.id}` }),
           publicOrigin,
           publicUi,

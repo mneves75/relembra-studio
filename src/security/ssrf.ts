@@ -24,8 +24,8 @@ export interface ResolveOptions {
   readonly resolver?:
     | ((host: string) => Promise<readonly string[]> | readonly string[])
     | undefined;
-  /** Test-only harness flag to allow exact 127.0.0.1 / ::1 + ephemeral ports against local HTTP fixtures. */
-  readonly allowLoopbackForTests?: boolean | undefined;
+  /** Allows exactly 127.0.0.1 and ::1. Off unless a person asks for it. */
+  readonly allowLoopback?: boolean | undefined;
 }
 
 export interface PinnedFetchOptions extends ResolveOptions {
@@ -213,7 +213,7 @@ export function normalizeIdnaHost(rawHost: string): string {
 
 export function checkIpAllowed(
   rawIp: string,
-  options?: { readonly allowLoopbackForTests?: boolean | undefined },
+  options?: { readonly allowLoopback?: boolean | undefined },
 ): { readonly ip: string; readonly family: 4 | 6 } {
   const cleaned = rawIp.trim().replace(/^\[|\]$/g, "");
   if (cleaned.includes("%")) {
@@ -234,7 +234,7 @@ export function checkIpAllowed(
       return { ip: res.ip, family: 4 };
     }
 
-    if (options?.allowLoopbackForTests === true && v6 === 1n) {
+    if (options?.allowLoopback === true && v6 === 1n) {
       return { ip: "::1", family: 6 };
     }
 
@@ -251,7 +251,7 @@ export function checkIpAllowed(
 
   const v4 = parseIPv4Number(cleaned);
   if (v4 === undefined) throw new SsrfBlockedError(`invalid IPv4 literal: ${rawIp}`);
-  if (options?.allowLoopbackForTests === true && v4 === 0x7f00_0001) {
+  if (options?.allowLoopback === true && v4 === 0x7f00_0001) {
     return { ip: "127.0.0.1", family: 4 };
   }
   for (const cidr of FORBIDDEN_IPV4_CIDRS) {

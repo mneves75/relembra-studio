@@ -172,18 +172,20 @@ async function waitFor(p: () => boolean, label: string, ms = 30_000) {
   throw new Error(`timeout: ${label}`);
 }
 
-function attachmentArtifact(hub: StudioHub, owner: StudioPrincipal) {
+function videoWithOriginal(hub: StudioHub, owner: StudioPrincipal) {
   return hub.ingestExtractedArtifact(owner, {
-    opId: "rev-att",
+    opId: "rev-original",
     scope: POA,
     modality: "video",
-    canonicalKey: "yt:reviewTicket",
-    rawSubmittedRef: "https://youtu.be/reviewTicket",
-    whySaved: "Anexo para revisão de tíquetes",
+    canonicalKey: "yt:reviewOriginal",
+    rawSubmittedRef: "https://youtu.be/reviewOriginal",
+    whySaved: "Legenda para revisar o original",
     title: "Treino",
+    snapshotContent: "ORIGINAL_REVIEW!",
+    snapshotFormat: "markdown",
     items: [
       {
-        itemKind: "video_keyframe",
+        itemKind: "video_transcript",
         text: "Slide de treino da unidade",
         spans: [
           {
@@ -199,19 +201,6 @@ function attachmentArtifact(hub: StudioHub, owner: StudioPrincipal) {
             pageNumber: null,
             filePath: null,
             symbolName: null,
-            keyframeAttachmentId: "att_rev_1",
-          },
-        ],
-        attachments: [
-          {
-            id: "att_rev_1",
-            sha256: "beef",
-            mime: "image/png",
-            bytes: 11,
-            filename: "slide.png",
-            kind: "image",
-            extractor: "macos_vision",
-            rawData: Buffer.from("PNG_REVIEW!"),
           },
         ],
       },
@@ -312,35 +301,19 @@ describe("company mode requirements (written by an independent review)", () => {
   );
 
   test(
-    "R6 an attachment ticket issued under a grant is not redeemable after that grant is gone",
+    "R6 the saved original of a source is served only while the grant lasts",
     async () => {
       await withFx(async ({ hub, owner, org, srv }) => {
-        const art = attachmentArtifact(hub, owner);
+        const art = videoWithOriginal(hub, owner);
         const ana = org.addMember({ email: "ana@review.test", displayName: "Ana" });
         org.grant({ member: ana.id, scope: POA, access: "read" });
         const tok = org.issueToken(ana.id).token;
-        const zoom = await api(
-          srv,
-          tok,
-          "GET",
-          `/api/zoom?artifactId=${encodeURIComponent(art.artifact.id)}&requestTicket=1`,
-        );
-        expect(zoom.status).toBe(200);
-        const ticketId = (zoom.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
-        if (!ticketId) throw new Error("ticket");
+        const path = `/api/artifacts/${encodeURIComponent(art.artifact.id)}/original`;
+        expect((await api(srv, tok, "GET", path)).text).toBe("ORIGINAL_REVIEW!");
         expect(org.revokeGrant({ member: ana.id, scope: POA })).toBe(true);
-        // Access to POA is gone on the next call ...
-        const zoom2 = await api(
-          srv,
-          tok,
-          "GET",
-          `/api/zoom?artifactId=${encodeURIComponent(art.artifact.id)}`,
-        );
-        expect(zoom2.status).not.toBe(200);
-        // ... so the bytes of a POA attachment must not be served either.
-        const redeem = await api(srv, tok, "GET", `/tickets/${ticketId}`);
-        expect(redeem.text).not.toContain("PNG_REVIEW!");
-        expect(redeem.status).not.toBe(200);
+        const refused = await api(srv, tok, "GET", path);
+        expect(refused.status).toBe(404);
+        expect(refused.text).not.toContain("ORIGINAL_REVIEW!");
       });
     },
     T,

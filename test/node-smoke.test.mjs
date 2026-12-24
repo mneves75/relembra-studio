@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { openStudioDatabase, runStudioEvalSuite, StudioHub } from "../dist/index.js";
+import { openStudioDatabase, StudioHub } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = join(root, "dist", "cli", "main.js");
@@ -137,10 +137,8 @@ test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanl
         actorKind: "human",
         provenance: { agent: "node", harness: "smoke", model: "local", host: "m5" },
       };
-      const evalReport = await runStudioEvalSuite(hub, owner);
-      assert.equal(evalReport.totalQuestions, 40);
-      assert.ok(evalReport.bm25Accuracy > evalReport.grepAccuracy);
-      assert.equal(evalReport.camelInjectionsExecuted, 0);
+      const found = await hub.search(owner, { query: "sqlite module" });
+      assert.equal(found.hits[0].title, "Node Smoke Note");
     } finally {
       await studioDb.close();
     }

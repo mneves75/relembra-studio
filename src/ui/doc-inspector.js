@@ -368,36 +368,31 @@ export function renderZoomContent(zoomBody, zoomDialog, zoom, ctx) {
     nodes.push(card);
   }
 
-  if (zoom.tickets && zoom.tickets.length > 0) {
-    const ticket = zoom.tickets[0];
+  if (zoom.originalName) {
     const dlRow = el("div", "actions-row");
     dlRow.append(
-      makeButton("Baixar anexo (uso único)", "btn-secondary", async () => {
+      makeButton("Baixar original", "btn-secondary", async () => {
         try {
-          const resp = await fetch(`/tickets/${encodeURIComponent(ticket.ticketId)}`, {
-            headers: { Authorization: `Bearer ${getToken()}` },
-            signal: getSignal(),
-          });
+          const resp = await fetch(
+            `/api/artifacts/${encodeURIComponent(zoom.artifact.id)}/original`,
+            { headers: { Authorization: `Bearer ${getToken()}` }, signal: getSignal() },
+          );
           if (!isSessionCurrent(sessionEpoch)) return;
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const blob = await resp.blob();
           if (!isSessionCurrent(sessionEpoch)) return;
-          const cd = resp.headers.get("Content-Disposition") || "";
-          const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
-          const filename = match?.[1] || `anexo-${ticket.ticketId.slice(0, 12)}.bin`;
           const objectUrl = URL.createObjectURL(blob);
           const link = document.createElement("a");
           link.href = objectUrl;
-          link.download = filename;
-          link.rel = "noopener";
+          link.download = zoom.originalName;
           document.body.append(link);
           link.click();
           link.remove();
           setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
-          announceStatus(`Anexo baixado (${blob.size} bytes). O link de uso único foi invalidado.`);
+          announceStatus("Original baixado.");
         } catch (err) {
           if (!isSessionCurrent(sessionEpoch)) return;
-          announceStatus(`Não foi possível baixar o anexo: ${err.message}`, "error");
+          announceStatus(`Não foi possível baixar o original: ${err.message}`, "error");
         }
       }),
     );

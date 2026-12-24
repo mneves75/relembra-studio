@@ -1,17 +1,10 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  chunkVideoKeyframes,
-  chunkVideoTranscript,
-  formatMmSs,
-  sha256Hex,
-  type VideoCueInput,
-} from "../db/chunker.js";
-import type { SubItemInput } from "../db/hub.js";
+import { chunkVideoTranscript, formatMmSs, sha256Hex, type VideoCueInput } from "../db/chunker.js";
 import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
 import { buildMinimalSubprocessEnv } from "../security/policy.js";
-import { resolveAndPin, startSsrfPinningProxy } from "../security/ssrf.js";
+import { startSsrfPinningProxy } from "../security/ssrf.js";
 import { createCliRunner } from "./subprocess.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -99,89 +92,6 @@ export async function extractVideoArtifact(input: {
   readonly titleOverride?: string | undefined;
   readonly runtime?: ConnectorRuntimeOptions | undefined;
 }): Promise<ConnectorExtractResult> {
-  if (input.runtime?.videoFixture) {
-    const fx = input.runtime.videoFixture;
-    const canon = input.rawUrl ? canonicalizeRef(input.rawUrl) : null;
-    const canonicalKey =
-      fx.canonicalKey ?? canon?.canonicalKey ?? `video:${sha256Hex(fx.title).slice(0, 16)}`;
-    const cues = fx.vttText ? parseWebVtt(fx.vttText) : [];
-    const transcriptSpans = chunkVideoTranscript({ title: fx.title, cues });
-    const items: SubItemInput[] = [];
-
-    if (transcriptSpans.length > 0) {
-      items.push({
-        itemKind: "video_transcript",
-        text: transcriptSpans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
-        contextHeader: fx.title,
-        spans: transcriptSpans,
-        parserVersion: fx.extractorUsed ?? "yt_dlp",
-      });
-    }
-
-    if (fx.keyframes && fx.keyframes.length > 0) {
-      const kfAttachments = fx.keyframes.map((kf) => {
-        const bytes = kf.imageBytes ?? Buffer.from(`KEYFRAME_${kf.slideIndex}_${kf.timestampMs}`);
-        const attId = `att_kf_${kf.slideIndex}_${sha256Hex(bytes).slice(0, 8)}`;
-        return {
-          kf,
-          attId,
-          attachment: {
-            id: attId,
-            sha256: sha256Hex(bytes),
-            mime: kf.mime ?? "image/png",
-            bytes: bytes.length,
-            filename: `slide-${kf.slideIndex}.png`,
-            kind: "image" as const,
-            textExtracted: kf.ocrText,
-            extractor: "macos_vision",
-            rawData: bytes,
-          },
-        };
-      });
-
-      const kfSpans = chunkVideoKeyframes({
-        title: fx.title,
-        keyframes: kfAttachments.map((x) => ({
-          slideIndex: x.kf.slideIndex,
-          timestampMs: x.kf.timestampMs,
-          ocrText: x.kf.ocrText,
-          attachmentId: x.attId,
-        })),
-      });
-
-      items.push({
-        itemKind: "video_keyframe",
-        text: kfSpans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
-        contextHeader: `${fx.title} (Keyframes)`,
-        spans: kfSpans,
-        attachments: kfAttachments.map((x) => x.attachment),
-        parserVersion: "macos_vision",
-      });
-    }
-
-    if (items.length === 0) {
-      throw new Error("video fixture produced no transcript cues or keyframes");
-    }
-
-    return {
-      kind: "ok",
-      extractorUsed: fx.extractorUsed ?? "yt_dlp",
-      ssrfPolicyOk: true,
-      data: {
-        modality: "video",
-        canonicalKey,
-        canonicalUrl: canon?.canonicalUrl ?? null,
-        title: input.titleOverride ?? fx.title,
-        ...(fx.authorOrChannel ? { authorOrChannel: fx.authorOrChannel } : {}),
-        ...(fx.durationMs !== undefined ? { durationMs: fx.durationMs } : {}),
-        snapshotContent: Buffer.from(fx.vttText ?? items[0]?.text ?? "", "utf8"),
-        snapshotFormat: "markdown",
-        items,
-        metadata: { cuesCount: cues.length, keyframesCount: fx.keyframes?.length ?? 0 },
-      },
-    };
-  }
-
   if (input.localVttPath) {
     const vttText = readFileSync(input.localVttPath, "utf8");
     const cues = parseWebVtt(vttText);
@@ -217,7 +127,7 @@ export async function extractVideoArtifact(input: {
   }
 
   if (!input.rawUrl) {
-    throw new Error("video connector requires rawUrl, localVttPath, or runtime.videoFixture");
+    throw new Error("video connector requires a url or a .vtt file");
   }
 
   const canon = canonicalizeRef(input.rawUrl);
@@ -229,23 +139,18 @@ export async function extractVideoArtifact(input: {
   const hostname = parsedUrl.hostname.toLowerCase();
   if (
     !ALLOWED_VIDEO_HOSTS.has(hostname) &&
-    !(input.runtime?.allowLoopbackForTests && (hostname === "127.0.0.1" || hostname === "::1"))
+    !(input.runtime?.allowLoopback && (hostname === "127.0.0.1" || hostname === "::1"))
   ) {
     throw new Error(`video connector only allows verified video hosts (got ${hostname})`);
   }
-
-  await resolveAndPin(targetUrl, {
-    allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
-    allowedPorts: input.runtime?.allowedPortsForTests,
-  });
 
   const workDir = mkdtempSync(join(tmpdir(), "rst-vid-"));
   const cli = input.runtime?.cliRunner ?? defaultCliRunner;
   const proxy = input.runtime?.cliRunner
     ? null
     : await startSsrfPinningProxy({
-        allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
-        allowedPorts: input.runtime?.allowedPortsForTests,
+        allowLoopback: input.runtime?.allowLoopback,
+        allowedPorts: input.runtime?.allowedPorts,
       });
   const proxyEnv = proxy
     ? {

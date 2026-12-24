@@ -1371,37 +1371,6 @@ input[type="search"]::-webkit-search-cancel-button {
   text-align: center;
 }
 
-/* ------------------------------------------------------------ Metrics */
-.metrics-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
-  gap: 10px;
-}
-
-.metrics-strip:empty {
-  display: none;
-}
-
-.metric-box {
-  display: grid;
-  gap: 6px;
-  padding: 14px 16px;
-  border-radius: var(--r-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-card);
-}
-
-.metric-label {
-  font-size: 0.8125rem;
-  color: var(--ink-soft);
-}
-
-.metric-value {
-  font-size: 1.375rem;
-  font-weight: 400;
-  letter-spacing: -0.02em;
-}
-
 .code-box {
   max-height: 460px;
   margin: 0;

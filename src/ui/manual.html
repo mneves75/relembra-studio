@@ -52,7 +52,7 @@
           <a href="#memoria">Memória curada</a>
           <p class="nav-label">Controlar</p>
           <a href="#governanca">Governança</a>
-          <a href="#avaliacao">Avaliação e reuso</a>
+          <a href="#reuso">Reuso</a>
           <a href="#apagar">Apagar de forma verificável</a>
           <a href="#papeis">Papéis e permissões</a>
           <p class="nav-label">Integrar e administrar</p>
@@ -223,7 +223,7 @@
             <h3 id="barra-lateral">Barra lateral</h3>
             <p>
               Lista as áreas, agrupadas em <strong>Acervo</strong> (Captura, Pesquisa, Dossiês e matrizes),
-              <strong>Curadoria</strong> (Memória curada) e <strong>Controle</strong> (Governança, Avaliação e reuso). Um número
+              <strong>Curadoria</strong> (Memória curada) e <strong>Controle</strong> (Governança e Reuso). Um número
               vermelho ao lado de Captura conta as tarefas em andamento; ao lado de Memória curada, os fatos que esperam a decisão
               do dono. No rodapé ficam o link para este manual e o cartão da sessão, com seu nome, papel e o botão
               <strong>Sair</strong>. No celular, a barra vira um cabeçalho e as áreas abrem pelo botão de menu.
@@ -396,14 +396,8 @@
             </p>
           </section>
 
-          <section id="avaliacao" class="doc-section">
-            <h2>Avaliação e reuso</h2>
-            <p>
-              <strong>Suíte de avaliação</strong> (só o dono): <strong>Executar avaliação</strong> roda 40 perguntas em 13
-              categorias contra o acervo e compara o Hub com uma busca simples por texto (grep). O resultado mostra acerto do
-              Hub, acerto do grep, precisão de citação, F1 de abstenção, injeções executadas, vazamentos clean-room e o p-valor
-              do teste de McNemar. Injeções e vazamentos devem ficar em zero.
-            </p>
+          <section id="reuso" class="doc-section">
+            <h2>Reuso</h2>
             <p>
               <strong>Reuso do acervo</strong>: por escopo e tipo, quantos artefatos existem, quantos já apareceram em alguma
               resposta e a taxa de reuso. Taxas baixas apontam material que ninguém usa.
@@ -443,7 +437,7 @@
                   <tr><td data-label="Ação">Pesquisar, abrir trechos, ler dossiês e matrizes</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Sim</td><td data-label="Membro com leitura">Sim</td></tr>
                   <tr><td data-label="Ação">Capturar, revalidar, propor fato</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Sim</td><td data-label="Membro com leitura">Não</td></tr>
                   <tr><td data-label="Ação">Aprovar ou rejeitar fatos</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
-                  <tr><td data-label="Ação">Mudar políticas, apagar, rodar a avaliação</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
+                  <tr><td data-label="Ação">Mudar políticas, apagar</td><td data-label="Dono">Sim</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
                   <tr><td data-label="Ação">Ver a auditoria</td><td data-label="Dono">Toda</td><td data-label="Membro com escrita">Só as próprias leituras</td><td data-label="Membro com leitura">Só as próprias leituras</td></tr>
                   <tr><td data-label="Ação">Administrar pessoas, times e tokens</td><td data-label="Dono">Pela CLI</td><td data-label="Membro com escrita">Não</td><td data-label="Membro com leitura">Não</td></tr>
                 </tbody>
@@ -636,7 +630,6 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
                   <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--scope s | --git-scope] [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
                   <tr><td data-label="Comando"><code>refresh &lt;artifactId&gt;</code></td><td data-label="Para quê">Revalida um artefato na origem.</td></tr>
                   <tr><td data-label="Comando"><code>purge &lt;artifactId&gt; [--confirm CÓDIGO]</code></td><td data-label="Para quê">Planeja ou executa o apagamento verificável.</td></tr>
-                  <tr><td data-label="Comando"><code>eval [--json]</code></td><td data-label="Para quê">Roda a suíte de avaliação.</td></tr>
                   <tr><td data-label="Comando"><code>doctor</code></td><td data-label="Para quê">Confere a integridade do banco. Se falhar, termina com código 1.</td></tr>
                   <tr><td data-label="Comando"><code>mcp-config [--port 4318]</code></td><td data-label="Para quê">Imprime a configuração para clientes MCP.</td></tr>
                   <tr><td data-label="Comando"><code>org …</code></td><td data-label="Para quê">Pessoas, times, concessões e tokens do Modo Empresa.</td></tr>

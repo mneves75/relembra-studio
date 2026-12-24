@@ -369,13 +369,6 @@ function onSubmit(formId, action, send) {
 onSubmit("ingest-form", "submitCapture", whileBusy);
 // A new search replaces the one still running.
 onSubmit("search-form", "submitSearch", (_button, search) => search());
-document
-  .getElementById("btn-run-eval")
-  ?.addEventListener("click", (ev) =>
-    whileBusy(ev.currentTarget, () =>
-      runPanelAction("A avaliação falhou", (panel) => panel.runEvaluation()),
-    ),
-  );
 
 // ---------------------------------------------------------------- Visão geral
 function greeting() {
@@ -671,7 +664,7 @@ const panelLoaders = {
   "panel-dossiers": [lazyLoader("loadDossiersAndMatrices")],
   "panel-promotion": [loadFacts, lazyLoader("loadWake")],
   "panel-governance": [lazyLoader("loadGovernance")],
-  "panel-eval": [lazyLoader("loadEvalAndCemetery")],
+  "panel-reuse": [lazyLoader("loadReuse")],
 };
 
 // A write during a read needs a trailing snapshot. More events can share that snapshot.
@@ -884,7 +877,6 @@ function clearProtectedViews() {
     "facts-list",
     "policies-tbody",
     "audit-tbody",
-    "eval-runs-tbody",
     "cemetery-tbody",
     "overview-recent",
     "overview-scopes",

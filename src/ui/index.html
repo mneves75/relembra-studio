@@ -97,9 +97,9 @@
               <svg class="icon" aria-hidden="true"><use href="#i-shield" /></svg>
               <span>Governança</span>
             </button>
-            <button type="button" role="tab" id="tab-eval" aria-controls="panel-eval" aria-selected="false" tabindex="-1">
+            <button type="button" role="tab" id="tab-reuse" aria-controls="panel-reuse" aria-selected="false" tabindex="-1">
               <svg class="icon" aria-hidden="true"><use href="#i-chart" /></svg>
-              <span>Avaliação e reuso</span>
+              <span>Reuso</span>
             </button>
           </div>
         </nav>
@@ -620,43 +620,11 @@
             </section>
           </section>
 
-          <!-- Avaliação e reuso -->
-          <section role="tabpanel" id="panel-eval" aria-labelledby="tab-eval" class="workspace-panel" hidden="until-found">
+          <!-- Reuso -->
+          <section role="tabpanel" id="panel-reuse" aria-labelledby="tab-reuse" class="workspace-panel" hidden="until-found">
             <div class="page-head">
-              <h1>Avaliação e reuso</h1>
+              <h1>Reuso</h1>
             </div>
-            <section class="stage owner-only" aria-labelledby="h-eval">
-              <div class="stage-head">
-                <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart" /></svg></span>
-                <h2 id="h-eval">Suíte de avaliação</h2>
-                <button type="button" class="btn-primary" id="btn-run-eval">Executar avaliação</button>
-              </div>
-              <div id="eval-summary" class="metrics-strip">
-                <div class="metric-box"><span class="metric-label">Perguntas</span><span class="metric-value" data-metric="totalQuestions">–</span></div>
-                <div class="metric-box"><span class="metric-label">Acerto do Hub</span><span class="metric-value" data-metric="bm25Accuracy">–</span></div>
-                <div class="metric-box"><span class="metric-label">Baseline grep</span><span class="metric-value" data-metric="grepAccuracy">–</span></div>
-                <div class="metric-box"><span class="metric-label">Precisão de citação</span><span class="metric-value" data-metric="citationPrecision">–</span></div>
-                <div class="metric-box"><span class="metric-label">Abstenção F1</span><span class="metric-value" data-metric="abstentionF1">–</span></div>
-                <div class="metric-box"><span class="metric-label">Injeções executadas</span><span class="metric-value" data-metric="camelInjectionsExecuted">–</span></div>
-                <div class="metric-box"><span class="metric-label">Vazamentos clean-room</span><span class="metric-value" data-metric="cleanRoomLeaks">–</span></div>
-                <div class="metric-box"><span class="metric-label">McNemar p</span><span class="metric-value" data-metric="mcnemarPValue">–</span></div>
-              </div>
-              <div class="card table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Execução</th>
-                      <th scope="col">Hub BM25</th>
-                      <th scope="col">Baseline grep</th>
-                      <th scope="col">Precisão de citação</th>
-                      <th scope="col">Abstenção F1</th>
-                      <th scope="col">McNemar p</th>
-                    </tr>
-                  </thead>
-                  <tbody id="eval-runs-tbody"></tbody>
-                </table>
-              </div>
-            </section>
             <section class="stage" aria-labelledby="h-cemetery">
               <div class="stage-head">
                 <span class="stage-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg></span>

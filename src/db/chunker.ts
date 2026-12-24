@@ -15,7 +15,6 @@ export interface BuiltSpan {
   readonly pageNumber: number | null;
   readonly filePath: string | null;
   readonly symbolName: string | null;
-  readonly keyframeAttachmentId: string | null;
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
@@ -116,7 +115,6 @@ export function chunkStructuredMarkdown(input: {
         pageNumber: null,
         filePath: null,
         symbolName: null,
-        keyframeAttachmentId: null,
       });
       ordinal += 1;
       offset = endOffset + 1;
@@ -140,13 +138,6 @@ export interface VideoCueInput {
   readonly startMs: number;
   readonly endMs: number;
   readonly text: string;
-}
-
-export interface VideoKeyframeInput {
-  readonly slideIndex: number;
-  readonly timestampMs: number;
-  readonly ocrText: string;
-  readonly attachmentId?: string | undefined;
 }
 
 export function chunkVideoTranscript(input: {
@@ -182,7 +173,6 @@ export function chunkVideoTranscript(input: {
         pageNumber: null,
         filePath: null,
         symbolName: null,
-        keyframeAttachmentId: null,
       });
       ordinal += 1;
       offset = endOffset + 1;
@@ -208,39 +198,6 @@ export function chunkVideoTranscript(input: {
     groupEnd = Math.max(groupEnd, cue.endMs, cue.startMs);
   }
   flush();
-  return spans;
-}
-
-export function chunkVideoKeyframes(input: {
-  readonly title: string;
-  readonly keyframes: readonly VideoKeyframeInput[];
-}): BuiltSpan[] {
-  const spans: BuiltSpan[] = [];
-  let offset = 0;
-  let ordinal = 0;
-  for (const kf of input.keyframes) {
-    const clean = kf.ocrText.trim();
-    if (clean === "") continue;
-    const endOffset = offset + clean.length;
-    const sectionPath = `@${formatMmSs(kf.timestampMs)}:slide=${kf.slideIndex}`;
-    spans.push({
-      ordinal,
-      startOffset: offset,
-      endOffset,
-      text: clean,
-      contextHeader: `${input.title} | ${sectionPath}`,
-      textHash: sha256Hex(clean),
-      sectionPath,
-      timeStartMs: kf.timestampMs,
-      timeEndMs: kf.timestampMs,
-      pageNumber: null,
-      filePath: null,
-      symbolName: null,
-      keyframeAttachmentId: kf.attachmentId ?? null,
-    });
-    ordinal += 1;
-    offset = endOffset + 1;
-  }
   return spans;
 }
 
@@ -292,7 +249,6 @@ export function chunkRepoSymbols(input: {
           pageNumber: null,
           filePath,
           symbolName: symName,
-          keyframeAttachmentId: null,
         });
         ordinal += 1;
         offset = endOffset + 1;
@@ -342,7 +298,6 @@ export function chunkPdfPages(input: {
         pageNumber: page.pageNumber,
         filePath: null,
         symbolName: null,
-        keyframeAttachmentId: null,
       });
       ordinal += 1;
       offset = endOffset + 1;

@@ -1,5 +1,4 @@
-import { chunkStructuredMarkdown, sha256Hex } from "../db/chunker.js";
-import type { UnresolvedLinkInput } from "../db/hub.js";
+import { chunkStructuredMarkdown } from "../db/chunker.js";
 import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
 import { LicenseFirewallError } from "../security/policy.js";
 import { resolveAndPinFetch } from "../security/ssrf.js";
@@ -83,16 +82,7 @@ export function extractMetadataFromHtml(html: string): {
   return { title, author, publishedAt };
 }
 
-export function htmlToStructuredMarkdown(
-  rawHtml: string,
-  baseUrl: string,
-): {
-  readonly markdown: string;
-  readonly unresolvedLinks: UnresolvedLinkInput[];
-} {
-  const unresolvedLinks: UnresolvedLinkInput[] = [];
-  const seenTargets = new Set<string>();
-
+export function htmlToStructuredMarkdown(rawHtml: string, baseUrl: string): string {
   const cleaned = rawHtml
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
@@ -113,21 +103,7 @@ export function htmlToStructuredMarkdown(
       try {
         const resolved = new URL(href.trim(), baseUrl).toString();
         if (resolved.startsWith("http://") || resolved.startsWith("https://")) {
-          const canon = canonicalizeRef(resolved);
-          if (!seenTargets.has(canon.canonicalKey)) {
-            seenTargets.add(canon.canonicalKey);
-            unresolvedLinks.push({
-              rawTarget: resolved,
-              targetKind:
-                canon.modality === "github_repo"
-                  ? "github_repo"
-                  : canon.canonicalKey.startsWith("arxiv:")
-                    ? "arxiv"
-                    : "url",
-              canonicalTargetKey: canon.canonicalKey,
-            });
-          }
-          return `[${label}](${canon.canonicalUrl ?? resolved})`;
+          return `[${label}](${canonicalizeRef(resolved).canonicalUrl ?? resolved})`;
         }
       } catch {
         // ignore relative malformed links or javascript:/data:
@@ -151,12 +127,44 @@ export function htmlToStructuredMarkdown(
     })
     .replace(/<(?:p|div|section|br|tr)\b[^>]*\/?>/gi, "\n");
 
-  const plain = decodeHtmlEntities(body.replace(/<[^>]+>/g, ""))
+  return decodeHtmlEntities(body.replace(/<[^>]+>/g, ""))
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
 
-  return { markdown: plain, unresolvedLinks };
+/** Fetches a public address. A redirect must not lead around the licence checks on GitHub. */
+export async function fetchPage(
+  url: string,
+  runtime: ConnectorRuntimeOptions | undefined,
+  headers?: Readonly<Record<string, string>> | undefined,
+) {
+  const page = await resolveAndPinFetch(url, {
+    allowLoopback: runtime?.allowLoopback,
+    allowedPorts: runtime?.allowedPorts,
+    resolver: runtime?.resolver,
+    customFetcher: runtime?.customFetcher,
+    headers,
+  });
+  if (page.finalUrl !== url && canonicalizeRef(page.finalUrl).modality === "github_repo") {
+    throw new LicenseFirewallError(
+      `redirect target ${redactUrlForError(page.finalUrl)} resolves to a GitHub repository and cannot use web connector`,
+    );
+  }
+  return page;
+}
+
+/** Reads the page in the encoding it declares. Older pages in Portuguese are often not UTF-8. */
+function decodePage(body: Buffer, contentType: string): string {
+  const declared =
+    /charset\s*=\s*["']?([\w:-]+)/i.exec(contentType) ??
+    /<meta[^>]+charset\s*=\s*["']?([\w:-]+)/i.exec(body.subarray(0, 1024).toString("latin1"));
+  type Label = ConstructorParameters<typeof TextDecoder>[0];
+  try {
+    return new TextDecoder((declared?.[1] ?? "utf-8") as Label).decode(body);
+  } catch {
+    return body.toString("utf8");
+  }
 }
 
 export async function extractWebArticle(input: {
@@ -185,25 +193,7 @@ export async function extractWebArticle(input: {
   if (input.ifNoneMatch) reqHeaders["If-None-Match"] = input.ifNoneMatch;
   if (input.ifModifiedSince) reqHeaders["If-Modified-Since"] = input.ifModifiedSince;
 
-  const res = await resolveAndPinFetch(targetUrl, {
-    allowLoopbackForTests: input.runtime?.allowLoopbackForTests,
-    allowedPorts: input.runtime?.allowedPortsForTests,
-    customFetcher: input.runtime?.customFetcher,
-    headers: reqHeaders,
-  });
-
-  let finalCanonModality: string | undefined;
-  try {
-    finalCanonModality = canonicalizeRef(res.finalUrl).modality;
-  } catch {
-    finalCanonModality = undefined;
-  }
-  if (finalCanonModality === "github_repo") {
-    throw new LicenseFirewallError(
-      `redirect target ${redactUrlForError(res.finalUrl)} resolves to a GitHub repository and cannot use web connector`,
-    );
-  }
-
+  const res = await fetchPage(targetUrl, input.runtime, reqHeaders);
   if (res.status === 304) {
     return {
       kind: "not_modified",
@@ -214,7 +204,8 @@ export async function extractWebArticle(input: {
     };
   }
 
-  const html = res.body.toString("utf8");
+  const contentType = (res.headers["content-type"] ?? "").toLowerCase();
+  const html = decodePage(res.body, contentType);
   const challenge = detectAntiBotChallenge(res.status, html);
   if (challenge) {
     return {
@@ -231,39 +222,13 @@ export async function extractWebArticle(input: {
     throw new Error(`HTTP ${res.status} fetching ${redactUrlForError(targetUrl)}`);
   }
 
-  const contentType = (res.headers["content-type"] ?? "").toLowerCase();
   const isHtml = contentType.includes("html") || /^\s*</.test(html);
   const meta = isHtml
     ? extractMetadataFromHtml(html)
     : { title: null, author: null, publishedAt: null };
-  const extracted = isHtml
-    ? htmlToStructuredMarkdown(html, res.finalUrl)
-    : { markdown: html.trim(), unresolvedLinks: [] as UnresolvedLinkInput[] };
-
+  const markdown = isHtml ? htmlToStructuredMarkdown(html, res.finalUrl) : html.trim();
   const title = input.titleOverride ?? meta.title ?? canon.canonicalKey;
-  const textBody = extracted.markdown || title;
-  const spans = chunkStructuredMarkdown({ title, text: textBody });
-  const fallbackSpanText = textBody.slice(0, 1200);
-  const finalSpans =
-    spans.length > 0
-      ? spans
-      : [
-          {
-            ordinal: 0,
-            startOffset: 0,
-            endOffset: fallbackSpanText.length,
-            text: fallbackSpanText,
-            contextHeader: title,
-            textHash: sha256Hex(fallbackSpanText),
-            sectionPath: title,
-            timeStartMs: null,
-            timeEndMs: null,
-            pageNumber: null,
-            filePath: null,
-            symbolName: null,
-            keyframeAttachmentId: null,
-          },
-        ];
+  const text = markdown || title;
 
   return {
     kind: "ok",
@@ -285,13 +250,12 @@ export async function extractWebArticle(input: {
       items: [
         {
           itemKind: "web_article",
-          text: textBody,
+          text,
           contextHeader: title,
-          spans: finalSpans,
+          spans: chunkStructuredMarkdown({ title, text }),
           parserVersion: "local_readability",
         },
       ],
-      unresolvedLinks: extracted.unresolvedLinks,
       metadata: { finalUrl: res.finalUrl, contentType },
     },
   };

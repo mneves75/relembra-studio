@@ -314,20 +314,19 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
   },
   {
     name: "kb_zoom",
-    title: "Inspect immutable spans & one-shot attachment tickets",
+    title: "Read a source by its immutable spans",
     description:
-      "Returns detailed artifact metadata, clean-room filtered spans, and optional 120s one-shot attachment download tickets. Pass artifactId or spanId; with neither, the call answers not found. Set requestTicket to true to get the tickets.",
+      "Returns the source's metadata and its clean-room filtered spans. Pass artifactId or spanId; with neither, the call answers not found.",
     inputSchema: {
       type: "object",
       properties: {
         artifactId: { type: "string" },
         spanId: { type: "string" },
-        requestTicket: { type: "boolean" },
       },
       required: [],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "kb_compare",

@@ -809,7 +809,6 @@ export class StudioMcpDispatcher {
         const zoom = this.hub.zoomArtifactOrSpan(principal, {
           artifactId: asOptionalString(args["artifactId"]),
           spanId: asOptionalString(args["spanId"]),
-          requestTicket: args["requestTicket"] === true,
         });
         const rendered = await this.hub.renderEvidence(principal, zoom.spans, 24_000);
         return {
@@ -817,11 +816,6 @@ export class StudioMcpDispatcher {
           content: [{ type: "text", text: rendered.text }],
           structuredContent: {
             artifact: zoom.artifact,
-            tickets: zoom.tickets.map((t) => ({
-              ticketId: t.ticketId,
-              downloadPath: `/tickets/${t.ticketId}`,
-              expiresAt: t.expiresAt,
-            })),
             spanIds: zoom.spans.map((s) => s.spanId),
           },
         };

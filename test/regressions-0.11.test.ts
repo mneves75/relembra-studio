@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OpConflictError } from "relembra";
-import { extractPdfArtifact } from "../src/connectors/pdf.js";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
@@ -193,46 +192,18 @@ test("import refuses two files with one document path, and a dry run predicts th
     expect(hub.listLivingDocuments(owner)[0]?.currentRevision).toBe(2);
   }));
 
-test("PDF citations keep the page of the document", async () => {
-  const pages = async (input: Parameters<typeof extractPdfArtifact>[0]) => {
-    const out = await extractPdfArtifact(input);
-    if (out.kind !== "ok") throw new Error("expected text");
-    return (out.data.items[0]?.spans ?? []).map(({ pageNumber, text }) => [pageNumber, text]);
-  };
-  const stream = (...lines: string[]) =>
-    `stream\n${lines.map((line) => `BT (${line}) Tj ET`).join("\n")}\nendstream\n`;
-  const pdf = (body: string) => Buffer.from(`%PDF-1.4\n${body}%%EOF`, "latin1");
-  // One page can hold many text blocks.
-  expect(
-    await pages({ rawBytes: pdf(stream("Title", "Body") + stream("Next") + stream("")) }),
-  ).toEqual([
-    [1, "Title Body"],
-    [2, "Next"],
-  ]);
-
-  const dir = mkdtempSync(join(tmpdir(), "studio-pdf-"));
-  try {
-    const filePath = join(dir, "scan.pdf");
-    writeFileSync(filePath, pdf(""));
-    // The first page is blank.
-    const cliRunner = async () => ({ code: 0, stdout: "\fSecond page\f", stderr: "" });
-    expect(await pages({ filePath, runtime: { cliRunner } })).toEqual([[2, "Second page"]]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("revalidating a video never compares its transcript with the web page", () =>
   withStudio(async ({ runner }) => {
     const { artifact } = await runner.submitAndWait(
       owner,
       { scope, opId: "video", modality: "video", url: "https://youtu.be/dQw4w9WgXcQ", whySaved },
       {
-        videoFixture: {
-          title: "Talk",
-          durationMs: 9_000,
-          vttText: "WEBVTT\n\n00:00:01.000 --> 00:00:09.000\nSpoken text.\n",
-          keyframes: [],
+        cliRunner: async (_cmd, _args, options) => {
+          writeFileSync(
+            join(options?.cwd ?? "", "talk.vtt"),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:09.000\nSpoken text.\n",
+          );
+          return { code: 0, stdout: "", stderr: "" };
         },
       },
     );

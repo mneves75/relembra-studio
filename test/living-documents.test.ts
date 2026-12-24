@@ -765,7 +765,6 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
                 pageNumber: null,
                 filePath: null,
                 symbolName: null,
-                keyframeAttachmentId: null,
               },
             ],
           },
@@ -1395,7 +1394,6 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
                 pageNumber: null,
                 filePath: null,
                 symbolName: null,
-                keyframeAttachmentId: null,
               },
             ],
           },
@@ -1441,7 +1439,9 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         const hdr = { Authorization: `Bearer ${tok}` };
         const badRev = await fetch(`${srv.url}/api/artifacts/%E0%A4%A/revisions`, { headers: hdr });
         expect(badRev.status).toBe(400);
-        const badTicket = await fetch(`${srv.url}/tickets/%ZZ`, { headers: hdr });
+        const badTicket = await fetch(`${srv.url}/api/artifacts/%ZZ/original`, {
+          headers: hdr,
+        });
         expect(badTicket.status).toBe(400);
       } finally {
         await srv.close();

@@ -410,8 +410,6 @@ describe("Relembra Studio company mode: member directory, per-person access and 
               artifactId,
               confirmToken: "0".repeat(16),
             }),
-            await api(srv, token, "GET", "/api/eval/runs"),
-            await api(srv, token, "POST", "/api/eval/run", {}),
             await api(srv, token, "GET", "/api/relembra/wake?scope=global"),
             await api(srv, token, "POST", "/api/relembra/find", {
               query: asQuery(CANARY_OWNER),
@@ -664,95 +662,18 @@ describe("Relembra Studio company mode: member directory, per-person access and 
   );
 
   test(
-    "offboarding denies the next call, ends live streams, voids tickets, and revocations apply across processes",
+    "offboarding denies the next call, ends live streams, and revocations apply across processes",
     async () => {
       await withCompany(async (fx) => {
-        const { srv, hub, owner, org, db, dbPath, vaultDir } = fx;
+        const { srv, org, dbPath, vaultDir } = fx;
         const c = seedCompany(fx);
 
-        // Attachment ticket issued to Ana before she is offboarded.
-        const withAttachment = hub.ingestExtractedArtifact(owner, {
-          opId: "seed-poa-attachment",
-          scope: SCOPE_POA,
-          modality: "video",
-          canonicalKey: "yt:orgTicketTest",
-          rawSubmittedRef: "https://youtu.be/orgTicketTest",
-          whySaved: "Anexo para provar que tíquetes morrem no desligamento",
-          title: "Treinamento POA",
-          items: [
-            {
-              itemKind: "video_keyframe",
-              text: "Slide de treinamento da unidade",
-              spans: [
-                {
-                  ordinal: 0,
-                  startOffset: 0,
-                  endOffset: 31,
-                  text: "Slide de treinamento da unidade",
-                  contextHeader: "Treinamento POA | @00:10:slide=1",
-                  textHash: "orgkfhash",
-                  sectionPath: "@00:10:slide=1",
-                  timeStartMs: 10_000,
-                  timeEndMs: 12_000,
-                  pageNumber: null,
-                  filePath: null,
-                  symbolName: null,
-                  keyframeAttachmentId: "att_org_1",
-                },
-              ],
-              attachments: [
-                {
-                  id: "att_org_1",
-                  sha256: "deadbeef",
-                  mime: "image/png",
-                  bytes: 14,
-                  filename: "slide.png",
-                  kind: "image",
-                  extractor: "macos_vision",
-                  rawData: Buffer.from("PNG_ORG_TICKET"),
-                },
-              ],
-            },
-          ],
-          extractorUsed: "yt_dlp",
-          ssrfPolicyOk: true,
-        });
-        const zoom = await api(
-          srv,
-          c.anaToken,
-          "GET",
-          `/api/zoom?artifactId=${encodeURIComponent(withAttachment.artifact.id)}&requestTicket=1`,
-        );
-        expect(zoom.status).toBe(200);
-        const ticketId = (zoom.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
-        if (!ticketId) throw new Error("expected ticketId");
-
-        // A ticket dies with the grant behind it, even when its holder still reads other scopes.
         org.grant({ member: c.carla.id, scope: SCOPE_POA, access: "read" });
         org.grant({ member: c.carla.id, scope: SCOPE_ALL, access: "read" });
-        const carlaTicket = async (): Promise<string> => {
-          const out = await api(
-            srv,
-            c.carlaToken,
-            "GET",
-            `/api/zoom?artifactId=${encodeURIComponent(withAttachment.artifact.id)}&requestTicket=1`,
-          );
-          const id = (out.json as { tickets: { ticketId: string }[] }).tickets[0]?.ticketId;
-          if (!id) throw new Error("expected a ticket for Carla");
-          return id;
-        };
-        const usedWhileGranted = await carlaTicket();
-        const heldAcrossRevocation = await carlaTicket();
-        expect((await api(srv, c.carlaToken, "GET", `/tickets/${usedWhileGranted}`)).status).toBe(
-          200,
-        );
         expect(org.revokeGrant({ member: c.carla.id, scope: SCOPE_POA })).toBe(true);
         expect((await api(srv, c.carlaToken, "GET", "/api/me")).json).toMatchObject({
           readable: [SCOPE_ALL],
         });
-        expect(
-          (await api(srv, c.carlaToken, "GET", `/tickets/${heldAcrossRevocation}`)).status,
-        ).toBe(404);
 
         const anaStream = await openSse(srv, c.anaToken);
         await waitFor(() => anaStream.state.text.includes("event: snapshot"), "Ana snapshot");
@@ -761,14 +682,6 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         const disabled = org.disableMember("ana@empresa.test");
         expect(disabled.status).toBe("disabled");
         expect((await api(srv, c.anaToken, "GET", "/api/me")).status).toBe(401);
-        expect((await api(srv, c.anaToken, "GET", `/tickets/${ticketId}`)).status).toBe(401);
-        expect(
-          (
-            db.db
-              .prepare("SELECT count(*) AS n FROM attachment_ticket WHERE principal_id = ?")
-              .get(`member:${c.ana.id}`) as { n: number }
-          ).n,
-        ).toBe(0);
         await waitFor(() => anaStream.state.ended, "Ana stream closed after offboarding");
         const anaMcp = await api(srv, c.anaToken, "POST", "/mcp", {
           jsonrpc: "2.0",
@@ -1048,8 +961,8 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         },
         {
           connectorRuntime: {
-            allowLoopbackForTests: true,
-            allowedPortsForTests: [4444],
+            allowLoopback: true,
+            allowedPorts: [4444],
             customFetcher: async (target) => {
               await new Promise<void>((go) => parked.push(go));
               return {

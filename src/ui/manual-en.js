@@ -15,7 +15,7 @@ const TEXT = new Map([
   ["Memória curada", "Curated memory"],
   ["Controlar", "Control"],
   ["Governança", "Governance"],
-  ["Avaliação e reuso", "Evaluation & reuse"],
+  ["Reuso", "Reuse"],
   ["Apagar de forma verificável", "Verifiable purge"],
   ["Papéis e permissões", "Roles & permissions"],
   ["Integrar e administrar", "Integrate & manage"],
