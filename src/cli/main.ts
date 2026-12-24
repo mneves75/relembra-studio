@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -21,6 +21,7 @@ import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import { parseArgs } from "./args.js";
+import { readErasures } from "./erasures.js";
 import { ORG_HELP, runOrgCommand } from "./org.js";
 
 function resolvePaths({ flag, hasFlag }: ReturnType<typeof parseArgs>): {
@@ -146,6 +147,9 @@ Comandos:
   brief <topic> [--scope s] [--budget 9500]    Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
+  erasures export --out <arquivo>             Salva o histórico de apagamentos em arquivo novo
+  erasures replay --file <arquivo> --confirm REPLAY
+                                              Reaplica apagamentos em um backup restaurado
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
 
@@ -633,6 +637,39 @@ async function main(): Promise<void> {
         return;
       }
 
+      case "erasures": {
+        const out = flag("out");
+        const file = flag("file");
+        const exporting = argv[1] === "export" && out?.trim() && !file;
+        const replaying =
+          argv[1] === "replay" && file?.trim() && !out && flag("confirm") === "REPLAY";
+        if (argv.length !== 2 || manualScope !== undefined || !(exporting || replaying)) {
+          throw new Error(
+            "erasures requires export --out <file> or replay --file <file> --confirm REPLAY",
+          );
+        }
+        if (!existsSync(dbPath)) throw new Error("Banco de origem ou backup restaurado ausente.");
+        const rows = replaying && file ? readErasures(file) : undefined;
+        const { hub, owner, studioDb } = openStore();
+        // A scope may have lost its last source in the very purge we need to export.
+        const ledger = studioDb.db.prepare("SELECT DISTINCT scope FROM deletion_ledger").all();
+        const operator = buildOwnerPrincipal([
+          ...new Set([...owner.owned, ...ledger.map((row) => String(row["scope"]))]),
+        ]);
+        if (rows) {
+          const result = await hub.replayErasures(operator, rows);
+          console.log(JSON.stringify(result));
+          if (result.remainingPartial || result.walCheck.some((n) => n !== 0)) process.exitCode = 1;
+        } else if (out) {
+          const tombstones = hub.exportErasureTombstones(operator);
+          writeFileSync(out, JSON.stringify({ version: 1, tombstones }), {
+            flag: "wx",
+            mode: 0o600,
+          });
+          console.log(JSON.stringify({ count: tombstones.length }));
+        }
+        return;
+      }
       case "purge": {
         const artifactId = argv[1];
         if (!artifactId?.trim())

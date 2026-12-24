@@ -221,23 +221,19 @@ async function loadInbox(read) {
 function renderSearchHits(res) {
   const container = document.getElementById("search-results-list");
   if (!container) return;
-  if (res.abstained) {
+  if (res.abstained || !res.hits.length) {
     setCount("search-count", 0);
     container.replaceChildren(
       emptyState(
         "Sem evidência suficiente para responder",
-        `Motivo: ${res.abstainReason || "nenhum trecho passou do limite de confiança"}. Política clean-room: ${res.effectiveCleanRoomMode}.`,
+        res.abstainReason === "no_candidates"
+          ? "Nenhum trecho disponível com esses filtros. Confira o escopo e o frescor."
+          : "Tente outras palavras ou revise os filtros de escopo e frescor.",
       ),
     );
     return;
   }
   setCount("search-count", res.hits.length);
-  if (res.hits.length === 0) {
-    container.replaceChildren(
-      emptyState("Nenhum trecho encontrado", "Tente outras palavras ou o modo híbrido."),
-    );
-    return;
-  }
 
   const cards = res.hits.map((h) => {
     const card = el("article", "evidence-card");
@@ -591,7 +587,7 @@ function clearSearch() {
   for (const id of ["search-count", "memory-count"]) setCount(id, 0);
 }
 
-async function submitSearch({ scope, mode, freshness, ...values }) {
+async function submitSearch({ scope, freshness, ...values }) {
   const query = values.query.trim();
   if (!query) {
     setFieldError("search-query", "err-search-query", "Digite o que procura.");
@@ -612,7 +608,6 @@ async function submitSearch({ scope, mode, freshness, ...values }) {
         body: JSON.stringify({
           query,
           ...(scope ? { scopes: [scope] } : {}),
-          mode,
           freshness,
         }),
       }),

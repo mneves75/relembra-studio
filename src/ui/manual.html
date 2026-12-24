@@ -311,17 +311,15 @@
           <section id="pesquisar" class="doc-section">
             <h2>Pesquisar</h2>
             <p>
-              Escreva a consulta em linguagem natural e escolha <strong>Pesquisar</strong>. A busca roda ao mesmo tempo no acervo
-              e na memória curada, sempre limitada aos escopos que você lê.
+              Digite nomes, códigos ou palavras do texto e escolha <strong>Pesquisar</strong>. O Studio pesquisa no acervo
+              e na memória curada, sempre nos escopos que você pode ler. No acervo, ele classifica os trechos por
+              relevância usando BM25.
             </p>
             <div class="table-wrap doc-table">
               <table class="data-table">
                 <thead><tr><th scope="col">Opção</th><th scope="col">Efeito</th></tr></thead>
                 <tbody>
                   <tr><td data-label="Opção">Escopo</td><td data-label="Efeito">Todos os escopos que você lê, ou só um.</td></tr>
-                  <tr><td data-label="Opção">Modo lexical (BM25)</td><td data-label="Efeito">Casa as palavras da consulta. Melhor para nomes, códigos e termos exatos.</td></tr>
-                  <tr><td data-label="Opção">Modo híbrido (RRF)</td><td data-label="Efeito">Combina o lexical com a busca por significado.</td></tr>
-                  <tr><td data-label="Opção">Modo semântico</td><td data-label="Efeito">Procura por significado, mesmo com outras palavras.</td></tr>
                   <tr><td data-label="Opção">Frescor</td><td data-label="Efeito">“Só atualizados” descarta trechos de artefatos desatualizados.</td></tr>
                 </tbody>
               </table>
@@ -333,8 +331,7 @@
               posição do trecho. <strong>Abrir trecho</strong> mostra o contexto completo.
             </p>
             <p>
-              Quando nada passa do limite de confiança, o Studio <strong>se abstém</strong> em vez de inventar: aparece “Sem
-              evidência suficiente para responder” com o motivo. Tente outras palavras, o modo híbrido ou outro escopo.
+              Se aparecer “Sem evidência suficiente para responder”, tente outras palavras ou revise os filtros de escopo e frescor.
             </p>
             <h3 id="propor-fato">Propor um fato</h3>
             <p>

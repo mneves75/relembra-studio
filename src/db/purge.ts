@@ -224,7 +224,7 @@ export function purgeOperations(store: Store) {
     try {
       const erased: { readonly purge: Purge; readonly targets: Target[] }[] = [];
       for (const started of purges) {
-        const purge = hide(principal, started);
+        const purge = started.proof.auditId ? started : hide(principal, started);
         erased.push({ purge, targets: await erase(principal, purge) });
       }
       const copies = oldLibraryCopies(dbPath).map(
@@ -287,10 +287,17 @@ export function purgeOperations(store: Store) {
       });
     const { results } =
       purges.length > 0 ? await carryOut(principal, purges, record) : { results: [] };
+    // An orphan may have no source purge. Count it after any retry made by carryOut.
+    const orphans = sql.get<{ n: number }>(
+      `SELECT count(*) AS n FROM deletion_ledger WHERE scope ${IN}
+       AND reason = 'pending_fact_promotion' AND status <> 'done'
+       AND proof_json ->> '$.orphanMemoryId' IS NOT NULL`,
+      list(principal.owned),
+    );
     return {
       resumed: results.length,
       completed: results.filter(({ isDone }) => isDone).length,
-      remainingPartial: openPurges(principal).length,
+      remainingPartial: openPurges(principal).length + (orphans?.n ?? 0),
       walCheck: truncateWal(),
     };
   };
@@ -354,7 +361,8 @@ export function purgeOperations(store: Store) {
           status: "running",
           proof_json: JSON.stringify(proof),
         });
-        return { id, scope, proof };
+        // Consume the plan before another connection can resolve the same source.
+        return hide(principal, { id, scope, proof });
       });
       const { results, wal } = await carryOut(principal, [purge]);
       return {

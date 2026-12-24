@@ -57,9 +57,7 @@ const webArticle = (url, title) => ({
   rawSubmittedRef: url,
   whySaved: "Initial collection",
   title,
-  extractorUsed: "fixture",
-  ssrfPolicyOk: true,
-  items: [{ itemKind: "web_article", text: `Synthetic text of ${title}`, spans: [] }],
+  items: [{ itemKind: "web_article", text: `Synthetic text of ${title}` }],
 });
 
 function seed(hub, count) {
@@ -364,6 +362,7 @@ const interactionFlow = (width) =>
     assert.equal(captures, 1, "a second submit sent a second capture");
 
     await navigate("search");
+    assert.equal(await page.locator('#search-form [name="mode"]').count(), 0);
     await page.fill("#search-query", "");
     await click("#search-form button[type=submit]");
     await page.locator("#err-search-query").waitFor();
@@ -497,10 +496,18 @@ const liveFlow = (width) =>
 
     await checkTrailingRefresh(studio);
 
-    // The connection drops, and the page must notice, reconnect and catch up on its own.
+    // Hold the next subscription so a fast retry cannot hide the offline state or receive the note.
+    const reconnect = Promise.withResolvers();
+    await page.route("**/api/events?*", (route) => reconnect.promise.then(() => route.continue()), {
+      times: 1,
+    });
     for (const socket of sockets) socket.destroy();
-    await page.locator('#sse-indicator[data-state="offline"]').waitFor({ state: "attached" });
-    await studio.writeNote("While disconnected");
+    try {
+      await page.locator('#sse-indicator[data-state="offline"]').waitFor({ state: "attached" });
+      await studio.writeNote("While disconnected");
+    } finally {
+      reconnect.resolve();
+    }
     await page.locator('#sse-indicator[data-state="online"]').waitFor({ state: "attached" });
     await count(2);
     await assertStill("reconnect");
@@ -768,7 +775,9 @@ const lateFlow = () =>
     await search("Second line");
     await results.getByText("Second line").first().waitFor();
     answered.resolve();
-    await (await older).finished();
+    const firstSearch = await older;
+    await firstSearch.finished();
+    assert.equal("mode" in firstSearch.request().postDataJSON(), false);
     await page.waitForTimeout(300);
     assert.equal(await results.getByText("Archive").count(), 0, "an older search replaced a newer");
 

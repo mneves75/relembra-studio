@@ -128,6 +128,9 @@ test("a purge leaves no byte of a source, of what was made from it, or of its or
 
       expect((await hub.relembra.wake(agent, {})).memoryIds).not.toContain(memoryId);
       const [dossier] = hub.listDossiers(agent);
+      expect(dossier?.bodyMarkdown).toBe(
+        "[Conteúdo removido após purga verificável do artefato-fonte]",
+      );
       expect(dossier).toMatchObject({ status: "stale", staleReason: "source_purged", claims: [] });
       const [matrix] = hub.listComparisonMatrices(agent);
       expect(matrix).toMatchObject({ status: "stale", staleReason: "source_purged", cells: [] });
@@ -187,6 +190,7 @@ test("nothing is saved under a key while its purge runs, and a promotion under w
     const note = relembra.note.bind(relembra);
     const redact = relembra.redact.bind(relembra);
     const gate = Promise.withResolvers<void>();
+    let concurrentResume: number | undefined;
     let refusals = 0;
     Object.assign(relembra, {
       note: async (...args: Parameters<typeof note>) => {
@@ -197,6 +201,7 @@ test("nothing is saved under a key while its purge runs, and a promotion under w
         if (args[1].memoryId === memoryId) {
           expect(() => capture(hub, owner, "source", "Too early")).toThrow(OpConflictError);
           refusals += 1;
+          if (refusals === 1) concurrentResume = (await hub.resumePartialPurges(owner)).resumed;
         } else if (refusals++ === 1) {
           throw new Error("a memory that cannot be redacted yet");
         }
@@ -206,6 +211,7 @@ test("nothing is saved under a key while its purge runs, and a promotion under w
 
     const approval = hub.approveFactToRelembra(owner, { factId: during });
     const receipt = await purge(hub, id);
+    expect(concurrentResume).toBe(0);
     expect(receipt.stateReached).toBe("partial");
     expect(receipt.targets.filter(({ erased }) => !erased)).toMatchObject([{ kind: "promotion" }]);
     gate.resolve();
@@ -216,6 +222,91 @@ test("nothing is saved under a key while its purge runs, and a promotion under w
     expect(await hub.resumePartialPurges(owner)).toMatchObject({ completed: 1 });
     expect((await relembra.wake(owner, {})).memoryIds).toEqual([]);
     expect(capture(hub, owner, "source", "Saved again").deduped).toBe(false);
+  }));
+
+test("a comparison cannot attribute a passage to another source in the same scope", () =>
+  withLibrary(({ hub }) => {
+    const a = capture(hub, owner, "a", "First source").artifact;
+    const b = capture(hub, owner, "b", "Second source").artifact;
+    expect(() =>
+      hub.upsertComparisonMatrix(owner, {
+        scope,
+        slug: "mismatch",
+        title: "Sources",
+        criteria: ["says"],
+        cells: [
+          {
+            ...passageOf(hub, owner, a.id),
+            artifactId: b.id,
+            criterionKey: "says",
+            valueText: "Wrong attribution",
+            verdictStatus: "verified",
+          },
+        ],
+      }),
+    ).toThrow(MemoryNotFoundError);
+  }));
+
+test("a hidden source cannot approve a fact while the memory write is in flight", () =>
+  withLibrary(async ({ hub, studioDb }) => {
+    const { id } = capture(hub, owner, "hidden", "Source being erased").artifact;
+    const factId = propose(hub, id, "No longer suitable for approval");
+    const note = hub.relembra.note.bind(hub.relembra);
+    hub.relembra.note = async (...args) => {
+      const memory = await note(...args);
+      studioDb.db.prepare("UPDATE artifact SET deleted_at = 1 WHERE id = ?").run(id);
+      return memory;
+    };
+    await expect(hub.approveFactToRelembra(owner, { factId })).rejects.toThrow(MemoryNotFoundError);
+    expect((await hub.relembra.wake(owner, {})).memoryIds).toEqual([]);
+  }));
+
+test("an older erasure leaves a later capture under the same key intact", () =>
+  withLibrary(async ({ hub }) => {
+    const source = capture(hub, owner, "again", "Saved after deletion").artifact;
+    await hub.replayErasures(owner, [
+      {
+        scope,
+        requestedAt: 1,
+        ledgerId: "del_old",
+        artifactId: "art_old",
+        canonicalKey: source.canonicalKey,
+        memoryIds: [],
+        envelopeIds: [],
+      },
+    ]);
+    expect(hub.listArtifacts(owner).map((a) => a.id)).toEqual([source.id]);
+  }));
+
+test("replay reports an orphan it could not redact and retries it on the next run", () =>
+  withLibrary(async ({ hub }) => {
+    const provenance = { ...owner.provenance, trust: "owner" as const };
+    const memory = await hub.relembra.note(owner, { scope, text: "Orphan", provenance });
+    const rows = [
+      {
+        scope,
+        ledgerId: "orphan_replay",
+        requestedAt: 1,
+        artifactId: null,
+        canonicalKey: null,
+        envelopeIds: [],
+        memoryIds: [memory.id],
+      },
+    ];
+    const redact = hub.relembra.redact;
+    hub.relembra.redact = async () => {
+      throw new Error("Redaction unavailable");
+    };
+    expect(await hub.replayErasures(owner, rows)).toMatchObject({
+      adopted: 1,
+      remainingPartial: 1,
+    });
+    hub.relembra.redact = redact;
+    expect(await hub.replayErasures(owner, rows)).toMatchObject({
+      adopted: 0,
+      remainingPartial: 0,
+    });
+    expect((await hub.relembra.wake(owner, {})).memoryIds).not.toContain(memory.id);
   }));
 
 test("a purge finds the memory of a promotion that crashed before saying so", () =>
@@ -312,6 +403,7 @@ test("a restored backup erases again what was erased since, and keeps what was a
 
       // Where the erasure is known, replaying it leaves a source that was saved again alone.
       const erased = hub.exportErasureTombstones(owner);
+      expect(erased.map((entry) => entry.artifactId)).toEqual([artifactId]);
       capture(hub, owner, "talk", "Saved again after the purge");
       expect(await hub.replayErasures(owner, erased)).toMatchObject({ adopted: 0, resumed: 0 });
       expect(hub.listArtifacts(owner)).toHaveLength(2);

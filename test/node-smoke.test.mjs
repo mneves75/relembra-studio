@@ -52,6 +52,8 @@ test("unknown commands and missing operands cannot initialize SQLite or the vaul
     ["brief", " "],
     ["purge"],
     ["purge", " "],
+    ["erasures", "export"],
+    ["erasures", "replay"],
     ["refresh"],
     ["refresh", " "],
     ["add"],
@@ -80,6 +82,31 @@ function runCli(args) {
     encoding: "utf8",
   });
 }
+
+test("built CLI replays a private erasure archive once on a restored database", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-replay-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, "studio.db");
+  const archive = join(dir, "erasures.json");
+  const paths = ["--db", db, "--vault", join(dir, "vault")];
+  const cli = (...args) => JSON.parse(runCli([...args, ...paths]));
+  cli("add", "--text", "zqrestore sample", "--why", "Verify recovery after restoring a backup");
+  const id = cli("search", "zqrestore").hits[0].artifactId;
+  const backup = readFileSync(db);
+  const { plan } = cli("purge", id);
+  assert.equal(cli("purge", id, "--confirm", plan.confirmToken).mode, "purged");
+  assert.equal(cli("erasures", "export", "--out", archive).count, 1);
+  writeFileSync(db, backup);
+  assert.equal(cli("search", "zqrestore").hits.length, 1);
+  const replay = ["erasures", "replay", "--file", archive, "--confirm", "REPLAY"];
+  assert.equal(cli(...replay).adopted, 1);
+  assert.equal(cli(...replay).adopted, 0);
+  assert.equal(cli("search", "zqrestore").hits.length, 0);
+  writeFileSync(archive, JSON.stringify({ version: 1, tombstones: [{}] }));
+  const invalid = spawnSync(process.execPath, [cliPath, ...replay, ...paths], { encoding: "utf8" });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Arquivo de apagamentos inválido/);
+});
 
 test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanly", {
   timeout: 20_000,

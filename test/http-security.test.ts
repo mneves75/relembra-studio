@@ -187,6 +187,35 @@ describe("HTTP server", () => {
           });
           expect(badProtoMcp.status).toBe(400);
 
+          const ping = (version: string, header: string) =>
+            fetch(`${srv.url}/mcp`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": header,
+                "Mcp-Method": "ping",
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 10,
+                method: "ping",
+                params: {
+                  _meta: {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                  },
+                },
+              }),
+            });
+          const unsupported = await ping("1999-01-01", "1999-01-01");
+          expect(unsupported.status).toBe(400);
+          expect(await unsupported.json()).toMatchObject({ id: 10, error: { code: -32022 } });
+          const mismatch = await ping(MCP_PROTOCOL_VERSION, "2025-11-25");
+          expect(mismatch.status).toBe(400);
+          expect(await mismatch.json()).toMatchObject({ id: 10, error: { code: -32020 } });
+          expect((await ping(MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION)).status).toBe(200);
+
           const agentToken = generateCsprngToken();
           const agentPrincipal: StudioPrincipal = {
             id: "http-agent",

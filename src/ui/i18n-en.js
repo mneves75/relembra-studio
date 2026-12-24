@@ -108,9 +108,6 @@ export const TEXT = new Map([
   ["Autor", "Author"],
   ["Mudança", "Change"],
   ["Todos os escopos", "All scopes"],
-  ["Modo", "Mode"],
-  ["Híbrido (RRF)", "Hybrid (RRF)"],
-  ["Semântico", "Semantic"],
   ["Todos", "All"],
   ["Só atualizados", "Up to date only"],
   ["Pesquisar", "Search"],
@@ -131,7 +128,6 @@ export const TEXT = new Map([
   ["EN", "EN"],
   ["Link", "Link"],
   ["Total", "Total"],
-  ["Lexical (BM25)", "Lexical (BM25)"],
   ["relembra-studio serve --open", "relembra-studio serve --open"],
 ]);
 

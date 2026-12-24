@@ -1,5 +1,22 @@
 # Studio performance and layout stability
 
+## 0.12.0 candidate
+
+Run `bun scripts/measure-search.ts` on a disposable local library. It creates 200 sources
+with 25 short Portuguese passages each. It checks the row count and the expected
+hit counts, warms each query once and reports median process CPU over ten searches.
+On December 24, 2026, a miss took 4.432 ms, a term in ten sources took 4.017 ms,
+and a common term took 5.879 ms. Capture averaged 3.076 ms of CPU per source.
+The checkpointed database occupied 3,641,344 bytes. The short repeated passages
+make this a regression check. The original 0.11 benchmark corpus was unavailable,
+so these numbers cannot establish a speedup or compression ratio against 0.11.
+
+After building, run `UI_SEED_COUNT=100 bun run measure:ui 3` in Chrome.
+The three-run medians for 375 and 1440 px respectively were 25,299 and 25,300 bytes
+at first render, 59,830 and 59,824 bytes for the full walk. Neither viewport
+showed overflow or layout shifts. With zero sources the full walk transferred
+53,869 and 53,875 bytes respectively.
+
 ## 0.11.0 console
 
 Both builds were measured in uncached Chrome with 400 ms round trips, 500 kbit/s down and

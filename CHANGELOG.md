@@ -2,6 +2,17 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [0.12.0] - Unreleased
+
+- Upgrade schema 3.1 to 4 with an indexed lexical search and scope-filtered ranking.
+  The adjacent private backup is removed on the first purge.
+- Extract PDF text with local `pdftotext` when available. Ask for text when extraction fails.
+- Remove the synthetic evaluation corpus and unavailable semantic and hybrid search modes.
+- Reserve a purge and hide its source in one transaction. Export and replay erasures
+  from the CLI without treating approved memories as deletions.
+- Split the storage hub by responsibility and declare authenticated HTTP routes in one table.
+- Check redacted originals again on read, including legacy HTML with secrets split by tags.
+
 ## [0.11.0] - 2026-12-24
 
 The console starts from one document, keeps its live updates after a dropped connection, and does not move while it loads. Numbers and causes are in [docs/performance.md](docs/performance.md).

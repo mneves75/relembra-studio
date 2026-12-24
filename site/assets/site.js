@@ -18,7 +18,7 @@ const curLang = () => (root.lang === "pt-BR" ? "pt-BR" : "en");
 const COPY = {
   "pt-BR": {
     title: "Relembra Studio: segundo cérebro local-first para agentes de IA",
-    desc: "Guia prático do Relembra Studio v0.11.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
+    desc: "Guia prático do Relembra Studio v0.12.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 16 ferramentas MCP, firewall SPDX e purga verificável.",
     copied: "Copiado",
     copyFail: "Falha ao copiar",
     layers: {
@@ -31,10 +31,10 @@ const COPY = {
       },
       2: {
         t: "Camada 2: Busca escopada, dossiês e matrizes",
-        s: "Recupera trechos (spans) exatos com BM25 + trigram (e RRF híbrida opcional), mantendo rascunhos fora do índice e marcando dossiês como desatualizados via triggers SQL.",
-        g: "Filtro de escopo e licença antes do ranking; dossiês auto-stale",
+        s: "A busca por palavras usa BM25 para ordenar os trechos e mostra a fonte de cada resultado. Rascunhos ficam fora da busca.",
+        g: "Escopo e licença limitam os trechos antes da classificação",
         c: "search, brief, kb_search, kb_brief, kb_zoom, kb_compare, kb_dossier",
-        st: "span_fts + triggers relacionais de frescor e revisão imutável",
+        st: "Índice local de palavras e radicais com SQLite FTS5",
       },
       3: {
         t: "Camada 3: Memória curada no relembra",
@@ -145,7 +145,7 @@ const COPY = {
   },
   en: {
     title: "Relembra Studio: local-first second brain for AI agents",
-    desc: "Practical guide to Relembra Studio v0.11.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
+    desc: "Practical guide to Relembra Studio v0.12.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 16 MCP tools, SPDX firewall, and verifiable purge.",
     copied: "Copied",
     copyFail: "Copy failed",
     layers: {
@@ -158,10 +158,10 @@ const COPY = {
       },
       2: {
         t: "Layer 2: Scoped search, dossiers, and matrices",
-        s: "Retrieves exact spans with BM25 + trigram (and optional hybrid RRF), keeping drafts unindexed and flagging dossiers stale via SQL triggers.",
-        g: "Scope & license filter before ranking; auto-stale dossiers",
+        s: "Keyword search ranks passages with BM25 and shows the source for each result. Drafts stay out of search.",
+        g: "Scope and license filter passages before ranking",
         c: "search, brief, kb_search, kb_brief, kb_zoom, kb_compare, kb_dossier",
-        st: "span_fts + relational freshness triggers & immutable revisions",
+        st: "Local index of words and stems with SQLite FTS5",
       },
       3: {
         t: "Layer 3: Curated memory in relembra",
@@ -360,20 +360,20 @@ function initialRecords() {
     {
       id: "art_fts5",
       kind: "web",
-      title: "SQLite FTS5 e trigram em índices locais",
-      titleEn: "SQLite FTS5 and trigram in local indexes",
-      source: "https://example.org/sqlite-fts5-trigram",
+      title: "SQLite FTS5 e busca local",
+      titleEn: "SQLite FTS5 and local search",
+      source: "https://example.org/sqlite-fts5",
       scope: "research/ia",
       license: "MIT",
       tier: "strict_mit",
       revision: 1,
       status: "live",
       spans: 4,
-      why: "Comparar busca lexical local BM25 vs trigram para consultas curtas",
+      why: "Entender como o escopo afeta a classificação dos resultados",
       excerpt:
-        "FTS5 trigram acelera substrings de 3+ caracteres mantendo latência previsível sem serviço externo.",
+        "O índice FTS5 guarda palavras e radicais. A busca calcula a relevância usando apenas os trechos visíveis.",
       excerptEn:
-        "FTS5 trigram speeds up 3+ character substrings with predictable latency and no external service.",
+        "The FTS5 index stores words and stems. Search computes relevance from visible passages only.",
       promoted: false,
     },
     {

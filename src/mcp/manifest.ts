@@ -252,7 +252,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_search",
     title: "Search grounded evidence spans",
     description:
-      "Runs clean-room, scope-isolated lexical or hybrid BM25/RRF search returning grounded <evidence> blocks with exact citations and near-miss abstention. It searches spans of captured sources and documents in the readable scopes; use find for curated one-line memories. Returns at most limit spans (default 10), at most two per artifact. When no span scores above minScore (default 0) it returns no evidence, sets abstained with abstainReason, and lists up to three nearMisses. cleanRoomMode can only tighten the license filter that the caller and the scopes already apply. mode semantic fails when no embedder is configured.",
+      "Runs lexical search returning <evidence> blocks with exact citations. It searches spans of captured sources and documents in the readable scopes; use find for curated one-line memories. Returns at most limit spans (default 10), at most two per artifact. When no span scores above minScore (default 0) it returns no evidence, sets abstained with abstainReason, and lists up to three nearMisses. cleanRoomMode can only tighten the license filter that the caller and the scopes already apply.",
     inputSchema: {
       type: "object",
       properties: {
@@ -274,7 +274,6 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
         asOf: { type: "integer", description: "Epoch ms temporal cutoff for bitemporal replay" },
         limit: { type: "integer", minimum: 1, maximum: 50 },
         minScore: { type: "number" },
-        mode: { type: "string", enum: ["lexical", "semantic", "hybrid"] },
         cleanRoomMode: { type: "string", enum: ["strict_mit", "standard", "unrestricted"] },
         budgetBytes: { type: "integer", minimum: 256, maximum: 1000000 },
       },
@@ -287,7 +286,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_brief",
     title: "Compile bounded evidence brief",
     description:
-      "Fetches top clean-room spans on a topic and returns a UTF-8 byte-budgeted XML <knowledge_brief> block. It is kb_search with a fixed limit of 8 spans and no freshness, score, mode or license options; use kb_search when you need those.",
+      "Fetches top clean-room spans on a topic and returns a UTF-8 byte-budgeted XML <knowledge_brief> block. It is kb_search with a fixed limit of 8 spans and no freshness, score or license options; use kb_search when you need those.",
     inputSchema: {
       type: "object",
       properties: {
