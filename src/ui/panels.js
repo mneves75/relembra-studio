@@ -703,7 +703,6 @@ async function runEvaluation() {
 function reset() {
   zoomBody.replaceChildren();
   document.getElementById("purge-plan-summary").textContent = "";
-  document.getElementById("purge-token-input").value = "";
   setFieldError("purge-token-input", "err-purge-token", null);
   zoomDialog.close();
   purgeDialog.close();

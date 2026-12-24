@@ -893,6 +893,8 @@ function clearProtectedViews() {
     document.getElementById(id)?.replaceChildren();
   }
   syncScopeOptions(null);
+  // What was typed and not sent belongs to the session that ends.
+  for (const form of document.forms) form.reset();
   applySession(null);
   setText("overview-greeting", "");
   for (const stat of document.querySelectorAll(".stat-value")) stat.textContent = "–";
@@ -903,8 +905,6 @@ function clearProtectedViews() {
   panelsApi?.reset();
   const wakeBox = document.getElementById("wake-output");
   if (wakeBox) wakeBox.textContent = "";
-  const tokInput = document.getElementById("bearer-token-input");
-  if (tokInput) tokInput.value = "";
   const overviewTab = document.getElementById("tab-overview");
   if (overviewTab) activateTab(overviewTab);
 }

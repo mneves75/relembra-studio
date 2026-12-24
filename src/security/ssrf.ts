@@ -30,7 +30,10 @@ export interface ResolveOptions {
 
 export interface PinnedFetchOptions extends ResolveOptions {
   readonly maxRedirects?: number | undefined;
+  /** Longest silence of the server. */
   readonly timeoutMs?: number | undefined;
+  /** Longest whole fetch, redirects included. A slow drip of bytes never counts as silence. */
+  readonly maxWallClockMs?: number | undefined;
   readonly maxBytes?: number | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly customFetcher?:
@@ -419,10 +422,13 @@ export async function resolveAndPin(
   };
 }
 
+const DEFAULT_FETCH_WALL_CLOCK_MS = 120_000;
+
 function executePinnedHttpRequest(
   target: PinnedTarget,
   timeoutMs: number,
   maxBytes: number,
+  deadline: AbortSignal,
   extraHeaders?: Readonly<Record<string, string>>,
 ): Promise<{
   readonly status: number;
@@ -447,6 +453,7 @@ function executePinnedHttpRequest(
       path: target.pathAndQuery,
       method: "GET",
       timeout: timeoutMs,
+      signal: deadline,
       family: target.family,
       lookup: (_hostname, _opts, cb) => {
         cb(null, target.pinnedIp, target.family);
@@ -517,13 +524,24 @@ export async function resolveAndPinFetch(
   const maxRedirects = options?.maxRedirects ?? 5;
   const timeoutMs = options?.timeoutMs ?? 20_000;
   const maxBytes = options?.maxBytes ?? 16 * 1024 * 1024;
+  const maxWallClockMs = options?.maxWallClockMs ?? DEFAULT_FETCH_WALL_CLOCK_MS;
+  const deadline = AbortSignal.timeout(maxWallClockMs);
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const target = await resolveAndPin(currentUrl, options);
     const res = options?.customFetcher
       ? await options.customFetcher(target)
-      : await executePinnedHttpRequest(target, timeoutMs, maxBytes, options?.headers);
+      : await executePinnedHttpRequest(
+          target,
+          timeoutMs,
+          maxBytes,
+          deadline,
+          options?.headers,
+        ).catch((err: unknown) => {
+          if (!deadline.aborted) throw err;
+          throw new Error(`pinned fetch exceeded ${maxWallClockMs}ms`);
+        });
 
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const location = res.headers["location"];

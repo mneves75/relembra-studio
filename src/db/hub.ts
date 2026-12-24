@@ -3418,12 +3418,13 @@ export class StudioHub {
         )
         .run(walPurged ? "done" : "partial", finishedAt, JSON.stringify(purgeProofMeta), ledgerId);
 
-      this.recordAudit({
+      const partialDetail = `partially purged ${art.canonicalKey}`;
+      const auditId = this.recordAudit({
         actor: principal.id,
         action: "shred",
         scope: art.scope,
         resultCount: 1,
-        detail: `purged ${art.canonicalKey}`,
+        detail: walPurged ? `purged ${art.canonicalKey}` : partialDetail,
       });
 
       // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
@@ -3443,6 +3444,9 @@ export class StudioHub {
         this.db
           .prepare("UPDATE deletion_ledger SET status = 'partial', proof_json = ? WHERE id = ?")
           .run(JSON.stringify({ ...purgeProofMeta, walFinal }), ledgerId);
+        this.db
+          .prepare("UPDATE audit_read SET detail = ? WHERE id = ?")
+          .run(partialDetail, auditId);
       }
 
       const targets = (
@@ -3706,14 +3710,14 @@ export class StudioHub {
               "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
             )
             .run(now, JSON.stringify({ ...meta, walCheck1, integrity, resumedAt: now }), row.id);
+          const { wal: walPost, clean: resumeClean } = this.truncateAndSyncWalScrub();
           this.recordSecurityEvent({
             actor: principal.id,
             eventType: "purge_resumed",
             scope: row.scope,
-            outcome: "ok",
+            outcome: resumeClean ? "ok" : "partial",
             detail: `resumed ledger ${row.id}`,
           });
-          const { wal: walPost, clean: resumeClean } = this.truncateAndSyncWalScrub();
           if (resumeClean) {
             completed += 1;
           } else {
