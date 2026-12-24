@@ -96,10 +96,26 @@ test("built CLI replays a private erasure archive once on a restored database", 
   const { plan } = cli("purge", id);
   assert.equal(cli("purge", id, "--confirm", plan.confirmToken).mode, "purged");
   assert.equal(cli("erasures", "export", "--out", archive).count, 1);
+  const exported = JSON.parse(readFileSync(archive, "utf8"));
+  exported.tombstones.push({
+    ...exported.tombstones[0],
+    scope: "project/later",
+    ledgerId: "later",
+    artifactId: "later-source",
+    envelopeIds: [],
+    memoryIds: [],
+  });
+  writeFileSync(archive, JSON.stringify(exported));
   writeFileSync(db, backup);
   assert.equal(cli("search", "zqrestore").hits.length, 1);
   const replay = ["erasures", "replay", "--file", archive, "--confirm", "REPLAY"];
-  assert.equal(cli(...replay).adopted, 1);
+  const missing = join(dir, "wrong-vault");
+  const refused = spawnSync(process.execPath, [cliPath, ...replay, "--db", db, "--vault", missing]);
+  assert.equal(refused.status, 1);
+  assert.equal(existsSync(missing), false);
+  const first = cli(...replay);
+  assert.equal(first.adopted, 1);
+  assert.equal(first.skippedAbsentScope, 1);
   assert.equal(cli(...replay).adopted, 0);
   assert.equal(cli("search", "zqrestore").hits.length, 0);
   writeFileSync(archive, JSON.stringify({ version: 1, tombstones: [{}] }));

@@ -58,7 +58,7 @@ da amostra, sem inserir artigos de teste na biblioteca.
 - `relembra-studio brief <tema> [--scope nome | --git-scope] [--budget 9500]` — aplica o mesmo filtro e reúne evidências com citações. Cada revisão de um repositório cita o commit da captura.
 - `relembra-studio refresh <artifactId>` — verifica upstream por `ETag` ou `git ls-remote` via proxy anti-SSRF.
 - `relembra-studio purge <artifactId> [--confirm TOKEN_16_HEX]` — apaga artefato nas 4 etapas (inclui redação no `relembra`, limpeza de dossiês derivados, shred pós-commit de envelopes AES-256-GCM, `VACUUM` e `wal_checkpoint(TRUNCATE)` após o ledger).
-- `relembra-studio erasures export --out <arquivo>` e `erasures replay --file <arquivo> --confirm REPLAY` — preservam apagamentos ao restaurar um backup.
+- `relembra-studio erasures export --out <arquivo>` e `erasures replay --file <arquivo> --vault <cofre> --confirm REPLAY` — preservam apagamentos ao restaurar um backup.
 - `relembra-studio doctor [--use-relembra | --db ...]` — valida integridade SQLite, índices FTS5 e PRAGMAs obrigatórios.
 - `relembra-studio mcp-config [--port 4318]` — gera snippets JSON para clientes MCP (`stdio` e HTTP usando `<COLE_SEU_MCP_AGENT_TOKEN>`).
 - `relembra-studio org …` — Modo Empresa: pessoas, times, concessões por escopo e tokens individuais (abaixo).
@@ -135,6 +135,12 @@ chaves de fontes, e a CLI valida o formato sem autenticar a origem. Confira os c
 antes de confirmar. O comando apaga dados e retoma purgas pendentes. Se houver falha ou
 `remainingPartial` for maior que zero, mantenha o servidor parado, corrija a causa e repita.
 Uma segunda execução com o mesmo arquivo não deve adotar novos apagamentos.
+
+Informe o cofre restaurado por `--vault` ou `RELEMBRA_STUDIO_VAULT`. A CLI exige
+um diretório existente, mas não consegue provar que ele pertence ao banco. Confira
+o par antes de prosseguir. `skippedAbsentScope` conta registros de escopos ausentes
+do backup. Esses registros ficam de fora, inclusive seus arquivos de cofre.
+Se o número for inesperado, verifique se o banco e o cofre vieram do mesmo backup.
 
 ## Desempenho e recuperação
 

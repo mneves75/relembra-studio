@@ -148,7 +148,7 @@ Comandos:
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
   erasures export --out <arquivo>             Salva o histórico de apagamentos em arquivo novo
-  erasures replay --file <arquivo> --confirm REPLAY
+  erasures replay --file <arquivo> --vault <cofre> --confirm REPLAY
                                               Reaplica apagamentos em um backup restaurado
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
@@ -650,15 +650,29 @@ async function main(): Promise<void> {
         }
         if (!existsSync(dbPath)) throw new Error("Banco de origem ou backup restaurado ausente.");
         const rows = replaying && file ? readErasures(file) : undefined;
+        if (
+          rows &&
+          (!(flag("vault") ?? process.env["RELEMBRA_STUDIO_VAULT"])?.trim() ||
+            !existsSync(vaultDir))
+        ) {
+          throw new Error("Replay requires --vault pointing to the restored vault.");
+        }
         const { hub, owner, studioDb } = openStore();
         // A scope may have lost its last source in the very purge we need to export.
-        const ledger = studioDb.db.prepare("SELECT DISTINCT scope FROM deletion_ledger").all();
+        const ledger = studioDb.db
+          .prepare("SELECT scope FROM deletion_ledger UNION SELECT scope FROM artifact")
+          .all();
         const operator = buildOwnerPrincipal([
           ...new Set([...owner.owned, ...ledger.map((row) => String(row["scope"]))]),
         ]);
         if (rows) {
-          const result = await hub.replayErasures(operator, rows);
-          console.log(JSON.stringify(result));
+          // A later scope may be absent from this backup. Never grant access from the archive.
+          const scopes = new Set(operator.owned);
+          const applicable = rows.filter((row) => scopes.has(row.scope));
+          const result = await hub.replayErasures(operator, applicable);
+          console.log(
+            JSON.stringify({ ...result, skippedAbsentScope: rows.length - applicable.length }),
+          );
           if (result.remainingPartial || result.walCheck.some((n) => n !== 0)) process.exitCode = 1;
         } else if (out) {
           const tombstones = hub.exportErasureTombstones(operator);

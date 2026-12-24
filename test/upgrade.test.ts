@@ -149,8 +149,42 @@ test("the library as it was stays beside the new one until the first purge", () 
     expect(files()).toEqual([]);
   }));
 
+test("upgrade preserves a memory known only through a pending purge operation", () =>
+  withOldLibrary(async (dir) => {
+    const memory = withFile(join(dir, "studio.db"), (db) => {
+      const op = db
+        .prepare(
+          "SELECT principal_id, op_id, memory_id FROM ops WHERE memory_id IS NOT NULL LIMIT 1",
+        )
+        .get();
+      if (typeof op?.["memory_id"] !== "string") throw new Error("Missing operation in fixture");
+      db.prepare(
+        "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json) VALUES ('pending', 'research/global', 1, 'owner_purge', 'partial', ?)",
+      ).run(
+        JSON.stringify({
+          artifactId: "old",
+          canonicalKey: "old",
+          memoryIds: [],
+          envelopeIds: [],
+          opRefs: [{ principalId: op["principal_id"], opId: op["op_id"] }],
+        }),
+      );
+      db.exec(`INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, updated_at)
+        VALUES ('old-env','pending','envelope','env_pending','failed',1),
+               ('old-mem','pending','relembra_memory','memory_pending','failed',1)`);
+      return op["memory_id"];
+    });
+    await openLibrary(dir, ({ hub }) => {
+      const entry = hub.exportErasureTombstones(owner).find((row) => row.ledgerId === "pending");
+      expect(entry?.memoryIds?.slice().sort()).toEqual([memory, "memory_pending"].sort());
+      expect(entry?.envelopeIds).toEqual(["env_pending"]);
+    });
+  }));
+
 test("a library that cannot be brought along stays exactly as it was", async () => {
   const reasons: Record<string, string> = {
+    "an invalid erasure record":
+      "INSERT INTO deletion_ledger(id, scope, requested_at) VALUES ('bad', 'research/global', 1)",
     'rows in "participant"':
       "INSERT INTO participant(id, scope, display_name, created_at) VALUES ('p', 'research/global', 'Someone', 0)",
     // Only found once every row was copied.

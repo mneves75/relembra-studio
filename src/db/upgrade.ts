@@ -120,6 +120,18 @@ const REFUSALS: Readonly<Record<string, string>> = {
     SELECT 1 FROM item i JOIN artifact a ON a.id = i.artifact_id
     WHERE i.deleted_at IS NOT NULL AND a.deleted_at IS NULL AND i.branch_status <> 'draft'`,
   "a fact without the passage it came from": "SELECT 1 FROM fact WHERE source_span_id IS NULL",
+  "a GitHub source without a commit":
+    "SELECT 1 FROM artifact WHERE modality = 'github_repo' AND repo_commit_sha IS NULL",
+  "a snapshot without a matching revision": `SELECT 1 FROM artifact a WHERE snapshot_envelope_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM item i WHERE i.artifact_id = a.id AND i.envelope_id = a.snapshot_envelope_id)`,
+  "a fact with unsupported status or missing text": `SELECT 1 FROM fact
+    WHERE status NOT IN ('proposed','accepted','rejected') OR object_text IS NULL`,
+  "an accepted fact without a memory": `SELECT 1 FROM fact f WHERE status = 'accepted'
+    AND NOT EXISTS (SELECT 1 FROM memory_citation_bridge b
+      WHERE b.item_id = f.source_item_id AND b.fact_id = f.id AND b.relembra_memory_id IS NOT NULL)`,
+  "an invalid erasure record": `SELECT 1 FROM deletion_ledger WHERE reason IS NULL
+    OR reason NOT IN ('owner_purge_plan','owner_purge','pending_fact_promotion')
+    OR (reason <> 'owner_purge_plan' AND (proof_json IS NULL OR NOT json_valid(proof_json)))`,
 };
 
 const fromBridge = (column: string) =>
@@ -180,9 +192,7 @@ const CHANGED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   deletion_ledger: {
     status: `CASE
       WHEN o.status = 'pending' THEN 'partial'
-      WHEN o.status = 'failed' AND (o.reason = 'owner_purge'
-        OR json_extract(o.proof_json, '$.orphanMemoryId') IS NOT NULL) THEN 'partial'
-      WHEN o.status = 'failed' THEN 'done'
+      WHEN o.status = 'failed' THEN 'partial'
       ELSE o.status END`,
     // Releases before 0.10 did not write the operation or the source into a promotion.
     proof_json: `CASE o.reason
@@ -283,6 +293,27 @@ function rebuild(db: DatabaseSync, sql: Sql): void {
       SELECT ${values.join(", ")} FROM old_${table} o WHERE ${KEPT[table] ?? "TRUE"} ORDER BY o.rowid`);
   }
   db.exec("DROP TABLE lost_claim; DROP TABLE clean_passage");
+
+  // Old purge receipts sometimes recorded an operation before its memory ID was known.
+  db.exec(`UPDATE deletion_ledger AS d SET proof_json = json_set(proof_json, '$.memoryIds', (
+    SELECT json_group_array(id) FROM (
+      SELECT value AS id FROM json_each(d.proof_json, '$.memoryIds')
+      UNION
+      SELECT op.memory_id FROM json_each(d.proof_json, '$.opRefs') ref
+      JOIN ops op ON op.principal_id = ref.value ->> '$.principalId' AND op.op_id = ref.value ->> '$.opId'
+      WHERE op.memory_id IS NOT NULL
+      UNION
+      SELECT target_id FROM deletion_target WHERE ledger_id = d.id AND state = 'failed'
+        AND target_kind = 'relembra_memory' AND target_id NOT GLOB 'prom_*'
+    )
+  ), '$.envelopeIds', (
+    SELECT json_group_array(id) FROM (
+      SELECT value AS id FROM json_each(d.proof_json, '$.envelopeIds')
+      UNION
+      SELECT target_id FROM deletion_target WHERE ledger_id = d.id AND state = 'failed'
+        AND target_kind = 'envelope'
+    )
+  )) WHERE reason = 'owner_purge' AND status <> 'done'`);
 
   for (const table of old) db.exec(`DROP TABLE old_${table}`);
   for (const table of [...DROPPED, ...ALWAYS_EMPTY]) db.exec(`DROP TABLE ${table}`);
