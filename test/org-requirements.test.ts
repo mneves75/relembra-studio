@@ -7,7 +7,7 @@ import { parseArgs } from "../src/cli/args.js";
 import { runOrgCommand } from "../src/cli/org.js";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { type StudioHttpServerHandle, startStudioHttpServer } from "../src/server/http.js";
@@ -49,7 +49,7 @@ async function withFx(fn: (fx: Fx) => Promise<void>, publicOrigin?: string): Pro
   const dir = mkdtempSync(join(tmpdir(), "rst-review-"));
   const db = openStudioDatabase({ dbPath: join(dir, "studio.db"), vaultDir: join(dir, "vault") });
   try {
-    const hub = new StudioHub({ studioDb: db });
+    const hub = createStudioHub({ studioDb: db });
     const owner = principal("dona", ["research/global", PARENT, POA], true);
     const ownerToken = generateCsprngToken();
     const agentToken = generateCsprngToken();
@@ -494,7 +494,7 @@ describe("company mode requirements (written by an independent review)", () => {
       const dir = mkdtempSync(join(tmpdir(), "rst-review-po-"));
       const db = openStudioDatabase({ dbPath: join(dir, "s.db"), vaultDir: join(dir, "v") });
       try {
-        const hub = new StudioHub({ studioDb: db });
+        const hub = createStudioHub({ studioDb: db });
         for (const bad of [
           "http://brain.example.com",
           "https://brain.example.com/",

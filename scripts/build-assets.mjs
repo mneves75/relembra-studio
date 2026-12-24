@@ -62,8 +62,7 @@ async function inlineAssets(html) {
   return out;
 }
 
-mkdirSync(join(root, "dist", "sql"), { recursive: true });
-cpSync(join(root, "sql", "schema.sql"), join(root, "dist", "sql", "schema.sql"));
+cpSync(join(root, "src", "db", "schema.sql"), join(root, "dist", "db", "schema.sql"));
 chmodSync(join(root, "dist", "cli", "main.js"), 0o755);
 
 mkdirSync(distUi, { recursive: true });

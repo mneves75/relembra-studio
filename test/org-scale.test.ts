@@ -4,7 +4,7 @@ import { loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
@@ -70,7 +70,7 @@ test(`company scale: ${MEMBERS} members each see their own unit and never anothe
     return out;
   };
   try {
-    const hub = new StudioHub({ studioDb: db });
+    const hub = createStudioHub({ studioDb: db });
     const ownerScopes = [SCOPE_ALL, ...Array.from({ length: UNITS }, (_, unit) => unitScope(unit))];
     const owner: StudioPrincipal = {
       id: "dona",

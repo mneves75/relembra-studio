@@ -18,7 +18,7 @@ import { promisify } from "node:util";
 import { MemoryNotFoundError, OpConflictError, ScopeDeniedError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { computeLineDiff, MAX_DIFF_LINES } from "../src/docs/diff.js";
 import { normalizeDocPath } from "../src/docs/path.js";
 import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../src/docs/sync.js";
@@ -77,7 +77,7 @@ async function withStudio<T>(
   const vaultDir = join(dir, "vault");
   const studioDb = openStudioDatabase({ dbPath, vaultDir });
   try {
-    const hub = new StudioHub({ studioDb });
+    const hub = createStudioHub({ studioDb });
     const runner = new IngestJobRunner({ hub });
     const org = new OrgDirectory(studioDb.db, { actor: "owner" });
     return await fn({ dir, dbPath, vaultDir, hub, runner, org });

@@ -10,7 +10,7 @@ import { MemoryNotFoundError } from "relembra";
 import { buildLocalNotePayload } from "../src/connectors/note.js";
 import type { ConnectorRuntimeOptions } from "../src/connectors/types.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
 import {
   DAY_MS,
@@ -108,7 +108,7 @@ async function withCompany(
   const vaultDir = join(dir, "vault");
   const db = openStudioDatabase({ dbPath, vaultDir });
   try {
-    const hub = new StudioHub({ studioDb: db });
+    const hub = createStudioHub({ studioDb: db });
     const owner = ownerPrincipal();
     const ownerToken = generateCsprngToken();
     const tokenStore = new TokenPolicyStore();
@@ -783,7 +783,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
       const vaultDir = join(dir, "vault");
       try {
         const first = openStudioDatabase({ dbPath, vaultDir });
-        const hub = new StudioHub({ studioDb: first });
+        const hub = createStudioHub({ studioDb: first });
         seedDoc(hub, ownerPrincipal(), SCOPE_ALL, "pre-existente", "Documento anterior", "Linha.");
         const orgTablesBefore = first.db
           .prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'org_%'")
@@ -1132,7 +1132,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
       const dir = mkdtempSync(join(tmpdir(), "rst-org-origin-"));
       const db = openStudioDatabase({ dbPath: join(dir, "s.db"), vaultDir: join(dir, "vault") });
       try {
-        const hub = new StudioHub({ studioDb: db });
+        const hub = createStudioHub({ studioDb: db });
         for (const bad of [
           "http://brain.empresa.test",
           "https://brain.empresa.test/caminho",
@@ -1267,7 +1267,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         // The server, started later on the same database, honors the CLI-issued credential.
         const db = openStudioDatabase({ dbPath, vaultDir });
         try {
-          const hub = new StudioHub({ studioDb: db });
+          const hub = createStudioHub({ studioDb: db });
           const srv = await startStudioHttpServer({
             hub,
             tokenStore: new TokenPolicyStore(),
@@ -1408,7 +1408,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
         nowMs = 1_760_000_000_000;
         const db = openStudioDatabase({ dbPath, vaultDir });
         try {
-          const hub = new StudioHub({ studioDb: db, clock });
+          const hub = createStudioHub({ studioDb: db, clock });
           const owner = ownerPrincipal();
           const ownerToken = generateCsprngToken();
           const tokenStore = new TokenPolicyStore();

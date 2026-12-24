@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { openStudioDatabase } from "../dist/db/database.js";
-import { StudioHub } from "../dist/db/hub.js";
+import { createStudioHub } from "../dist/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../dist/security/policy.js";
 import { startStudioHttpServer } from "../dist/server/http.js";
 import { checkPartialPages, HANG_MS } from "./partial-page.mjs";
@@ -101,7 +101,7 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR", principa
   const tokenStore = new TokenPolicyStore();
   const token = generateCsprngToken();
   tokenStore.register(token, principal);
-  const hub = new StudioHub({ studioDb });
+  const hub = createStudioHub({ studioDb });
   seed(hub, seeds);
   const srv = await startStudioHttpServer({ hub, tokenStore, host: "127.0.0.1", port: 0 });
   const page = await browser.newPage({
@@ -218,7 +218,7 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR", principa
           vaultDir: join(dir, "vault"),
         });
         const url = `https://example.org/${encodeURIComponent(title)}`;
-        new StudioHub({ studioDb: other }).ingestExtractedArtifact(OWNER, webArticle(url, title));
+        createStudioHub({ studioDb: other }).ingestExtractedArtifact(OWNER, webArticle(url, title));
         await other.close();
       },
       note: (title) =>

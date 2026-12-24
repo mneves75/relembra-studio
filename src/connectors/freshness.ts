@@ -53,6 +53,5 @@ async function compareWithSource(
 }
 
 /** An address that fails says nothing about the content, so it is never "changed". */
-export const lookAgain = (
-  ...source: Parameters<typeof compareWithSource>
-): Promise<Finding> => compareWithSource(...source).catch(() => ({ status: "unreachable" }));
+export const lookAgain = (...source: Parameters<typeof compareWithSource>): Promise<Finding> =>
+  compareWithSource(...source).catch(() => ({ status: "unreachable" }));

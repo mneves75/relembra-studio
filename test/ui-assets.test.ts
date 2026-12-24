@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub } from "../src/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
@@ -48,7 +48,7 @@ test("static UI negotiates smaller, byte-equivalent bodies and revalidates on lo
   });
   try {
     const { url, close } = await startStudioHttpServer({
-      hub: new StudioHub({ studioDb }),
+      hub: createStudioHub({ studioDb }),
       tokenStore: new TokenPolicyStore(),
     });
     try {
@@ -104,7 +104,7 @@ test("JSON responses >= 256 B negotiate br/gzip while preserving small /api/heal
     vaultDir: join(dir, "vault"),
   });
   try {
-    const hub = new StudioHub({ studioDb });
+    const hub = createStudioHub({ studioDb });
     const scopes = Array.from({ length: 12 }, (_, i) => `project/scope-${i}`);
     const owner: StudioPrincipal = {
       id: "marcus",
@@ -228,7 +228,7 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
     vaultDir: join(dir, "vault"),
   });
   try {
-    const hub = new StudioHub({ studioDb });
+    const hub = createStudioHub({ studioDb });
     const scopes = ["project/sse"];
     const sessionA: StudioPrincipal = {
       id: "owner-a",

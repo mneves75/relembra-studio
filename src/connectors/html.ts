@@ -166,7 +166,8 @@ export function readHtml(html: string, baseUrl: string): HtmlPage {
     }
     const [, level] = /^h([1-6])$/.exec(name) ?? [];
     if (level) startLine(2, opens ? `${"#".repeat(Number(level))} ` : "");
-    else if (name === "li") startLine(1, opens ? `${"  ".repeat(Math.max(0, listDepth - 1))}- ` : "");
+    else if (name === "li")
+      startLine(1, opens ? `${"  ".repeat(Math.max(0, listDepth - 1))}- ` : "");
     else if (name === "blockquote") startLine(2, opens ? "> " : "");
     else if (name === "td" || name === "th") {
       if (opens && breaks > 0) mark += "| ";
@@ -195,7 +196,10 @@ export function readHtml(html: string, baseUrl: string): HtmlPage {
 
   const textOf = ({ from, to }: { readonly from: number; readonly to?: number }) => {
     const lines = out.slice(from, to).join("").split("\n");
-    return lines.map((line) => line.trimEnd()).join("\n").trim();
+    return lines
+      .map((line) => line.trimEnd())
+      .join("\n")
+      .trim();
   };
   const everything = textOf({ from: 0 });
   const found = REGIONS.map((name) => regions.get(name)).map((region) => region && textOf(region));
@@ -205,7 +209,8 @@ export function readHtml(html: string, baseUrl: string): HtmlPage {
       .find(Boolean) ?? "",
   );
   return {
-    title: oneLine(meta.get("og:title") ?? meta.get("twitter:title") ?? titleTag ?? "") || undefined,
+    title:
+      oneLine(meta.get("og:title") ?? meta.get("twitter:title") ?? titleTag ?? "") || undefined,
     author: oneLine(meta.get("author") ?? meta.get("article:author") ?? "") || undefined,
     publishedAt: Number.isFinite(published) ? published : undefined,
     markdown: found.find(Boolean) ?? everything,

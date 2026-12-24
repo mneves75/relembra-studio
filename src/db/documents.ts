@@ -228,60 +228,48 @@ export function documentOperations(store: Store) {
       metadata_json: JSON.stringify(notes),
     });
 
-  const listLivingDocumentsPage = (
-    principal: StudioPrincipal,
-    options: {
-      readonly scopes?: readonly string[] | undefined;
-      /** A folder or a document. */
-      readonly prefix?: string | undefined;
-      readonly limit?: number | undefined;
-      readonly offset?: number | undefined;
-    } = {},
-  ) => {
-    const scopes = readableScopes(principal, options.scopes);
-    const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 100)));
-    const offset = Math.max(0, Math.trunc(options.offset ?? 0));
-    const prefix = options.prefix?.trim().replace(/\/+$/, "");
-    const key = prefix ? docCanonicalKey(prefix) : "doc:";
-    const folder = prefix ? `${key}/` : key;
-
-    // Each scope has its own rule for what a licence hides. Filtering here keeps pages full.
-    const byMode = Map.groupBy(scopePolicies(sql, scopes), ({ cleanRoomMode }) =>
-      strictestCleanRoomMode([principal.cleanRoomMode, cleanRoomMode]),
-    );
-    const visible = [...byMode.keys()].map(
-      (mode) => `(a.scope ${IN} AND (i.id IS NULL OR ${cleanRoomFilter(mode)}))`,
-    );
-    const documents = sql.all<LivingDocumentSummary>(
-      `SELECT a.id AS artifactId, a.scope, substr(a.canonical_key, 5) AS path,
-              a.canonical_key AS canonicalKey, a.title, a.modality,
-              COALESCE(i.revision, 0) AS currentRevision,
-              (SELECT count(*) FROM item WHERE artifact_id = a.id AND branch_status = 'draft')
-                AS openDraftsCount,
-              a.freshness_status AS freshnessStatus, a.last_fetched_at AS updatedAt
-       FROM artifact a LEFT JOIN item i ON i.id = a.current_item_id
-       WHERE (${visible.join(" OR ") || "FALSE"}) AND a.deleted_at IS NULL
-         AND (a.canonical_key = ? OR substr(a.canonical_key, 1, length(?)) = ?)
-       ORDER BY a.last_fetched_at DESC, a.canonical_key, a.scope, a.id LIMIT ? OFFSET ?`,
-      ...[...byMode.values()].map((policies) => list(policies.map(({ scope }) => scope))),
-      key,
-      folder,
-      folder,
-      limit,
-      offset,
-    );
-    const nextOffset = offset + documents.length;
-    return { documents, nextOffset, hasMore: documents.length === limit };
-  };
-
   return {
-    listLivingDocumentsPage,
-
+    /** Documents, the last changed first. */
     listLivingDocuments(
       principal: StudioPrincipal,
-      options?: Parameters<typeof listLivingDocumentsPage>[1],
+      options: {
+        readonly scopes?: readonly string[] | undefined;
+        /** A folder or a document. */
+        readonly prefix?: string | undefined;
+        /** At most 500, unless it is `Infinity`. */
+        readonly limit?: number | undefined;
+      } = {},
     ): LivingDocumentSummary[] {
-      return listLivingDocumentsPage(principal, options).documents;
+      const { limit = 100 } = options;
+      const scopes = readableScopes(principal, options.scopes);
+      const prefix = options.prefix?.trim().replace(/\/+$/, "");
+      const key = prefix ? docCanonicalKey(prefix) : "doc:";
+      const folder = prefix ? `${key}/` : key;
+
+      // Each scope has its own rule for what a licence hides.
+      const byMode = Map.groupBy(scopePolicies(sql, scopes), ({ cleanRoomMode }) =>
+        strictestCleanRoomMode([principal.cleanRoomMode, cleanRoomMode]),
+      );
+      const visible = [...byMode.keys()].map(
+        (mode) => `(a.scope ${IN} AND (i.id IS NULL OR ${cleanRoomFilter(mode)}))`,
+      );
+      return sql.all<LivingDocumentSummary>(
+        `SELECT a.id AS artifactId, a.scope, substr(a.canonical_key, 5) AS path,
+                a.canonical_key AS canonicalKey, a.title, a.modality,
+                COALESCE(i.revision, 0) AS currentRevision,
+                (SELECT count(*) FROM item WHERE artifact_id = a.id AND branch_status = 'draft')
+                  AS openDraftsCount,
+                a.freshness_status AS freshnessStatus, a.last_fetched_at AS updatedAt
+         FROM artifact a LEFT JOIN item i ON i.id = a.current_item_id
+         WHERE (${visible.join(" OR ") || "FALSE"}) AND a.deleted_at IS NULL
+           AND (a.canonical_key = ? OR substr(a.canonical_key, 1, length(?)) = ?)
+         ORDER BY a.last_fetched_at DESC, a.canonical_key, a.scope, a.id LIMIT ?`,
+        ...[...byMode.values()].map((policies) => list(policies.map(({ scope }) => scope))),
+        key,
+        folder,
+        folder,
+        limit === Number.POSITIVE_INFINITY ? -1 : Math.max(1, Math.min(500, Math.trunc(limit))),
+      );
     },
 
     listArtifactRevisions(

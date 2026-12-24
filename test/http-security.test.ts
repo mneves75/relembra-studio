@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MCP_PROTOCOL_VERSION } from "relembra";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub } from "../src/db/hub.js";
 import { formatTokenHint, generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
@@ -49,7 +49,7 @@ describe("HTTP server", () => {
         vaultDir: join(dir, "vault"),
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const owner: StudioPrincipal = {
           id: "marcus",
           readable: ["research/global"],

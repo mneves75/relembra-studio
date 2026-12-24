@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { OpConflictError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { importDirectoryToStudio } from "../src/docs/sync.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
@@ -44,7 +44,7 @@ async function withStudio(
     vaultDir: join(dir, "vault"),
   });
   try {
-    const hub = new StudioHub({ studioDb });
+    const hub = createStudioHub({ studioDb });
     await run({ dir, hub, studioDb, runner: new IngestJobRunner({ hub }) });
   } finally {
     await studioDb.close();

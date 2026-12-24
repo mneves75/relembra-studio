@@ -124,7 +124,7 @@ test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanl
     // Direct library import check from dist/index.js in Node
     const studioDb = openStudioDatabase({ dbPath, vaultDir });
     try {
-      const hub = new StudioHub({ studioDb });
+      const hub = createStudioHub({ studioDb });
       const owner = {
         id: "node-owner",
         readable: ["research/global"],

@@ -96,7 +96,10 @@ function readRequest(req: IngestRequest, runtime: ConnectorRuntimeOptions) {
   const url = req.url?.trim() ? req.url : undefined;
   if (docPath !== undefined && url) throw new RangeError("docPath cannot be combined with url");
   const { expectedRevision } = req;
-  if (expectedRevision !== undefined && !(Number.isInteger(expectedRevision) && expectedRevision >= 0)) {
+  if (
+    expectedRevision !== undefined &&
+    !(Number.isInteger(expectedRevision) && expectedRevision >= 0)
+  ) {
     throw new RangeError("expectedRevision must be a non-negative integer");
   }
   const filePath = req.filePath?.trim()

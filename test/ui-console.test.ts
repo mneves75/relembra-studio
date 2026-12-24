@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { type StudioHttpServerHandle, startStudioHttpServer } from "../src/server/http.js";
@@ -65,7 +65,7 @@ async function withServer(
   const dir = mkdtempSync(join(tmpdir(), "rst-ui-"));
   const db = openStudioDatabase({ dbPath: join(dir, "studio.db"), vaultDir: join(dir, "vault") });
   try {
-    const hub = new StudioHub({ studioDb: db });
+    const hub = createStudioHub({ studioDb: db });
     const ownerToken = generateCsprngToken();
     const tokenStore = new TokenPolicyStore();
     tokenStore.register(ownerToken, ownerPrincipal());
@@ -208,7 +208,7 @@ describe("console and manual assets", () => {
     const dir = mkdtempSync(join(tmpdir(), "rst-ui-"));
     const db = openStudioDatabase({ dbPath: join(dir, "studio.db"), vaultDir: join(dir, "vault") });
     try {
-      const hub = new StudioHub({ studioDb: db });
+      const hub = createStudioHub({ studioDb: db });
       await expect(
         startStudioHttpServer({
           hub,

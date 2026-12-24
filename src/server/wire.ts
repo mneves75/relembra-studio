@@ -6,8 +6,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MIN_COMPRESSED_BYTES = 256;
 
 const JSON_ENCODERS = {
-  br: (raw: Buffer) =>
-    brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }),
+  br: (raw: Buffer) => brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }),
   gzip: (raw: Buffer) => gzipSync(raw),
   identity: (raw: Buffer) => raw,
 };
@@ -53,7 +52,8 @@ export function sendJson(
   }
   const raw = Buffer.from(JSON.stringify(body));
   const mustEncode = encodingFor(`${accept}, br;q=0, gzip;q=0`) === null;
-  const packed = mustEncode || raw.length >= MIN_COMPRESSED_BYTES ? JSON_ENCODERS[coding](raw) : raw;
+  const packed =
+    mustEncode || raw.length >= MIN_COMPRESSED_BYTES ? JSON_ENCODERS[coding](raw) : raw;
   const wire = mustEncode || packed.length < raw.length ? packed : raw;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",

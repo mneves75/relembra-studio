@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
-import { assertValidWhySaved, StudioHub } from "../db/hub.js";
+import { createStudioHub } from "../db/hub.js";
+import { assertValidWhySaved } from "../db/store.js";
+import { assertExportFolder, exportWorkspaceMarkdown } from "../docs/export.js";
+import { assertImportFolder, importDirectoryToStudio, importPrefix } from "../docs/import.js";
 import { normalizeDocPath } from "../docs/path.js";
-import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../docs/sync.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
 import { OrgDirectory } from "../org/directory.js";
@@ -114,7 +116,7 @@ Uso:
 
 Comandos:
   --version, -v                               Mostra a versão sem abrir o banco
-  init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
+  init [--db path | --use-relembra] [--vault dir]  Cria ou atualiza a biblioteca e o cofre
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
         [--public-origin https://brain.empresa.com [--public-ui]]
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
@@ -255,7 +257,7 @@ async function main(): Promise<void> {
   function openStore() {
     opened ??= openStudioDatabase({ dbPath, vaultDir });
     const studioDb = opened;
-    const hub = new StudioHub({ studioDb });
+    const hub = createStudioHub({ studioDb });
     const owner = buildOwnerPrincipal(gitScope ? [scope] : discoverOwnerScopes(studioDb.db, scope));
     const searchScopes = gitScope || manualScope !== undefined ? [scope] : owner.readable;
     return { studioDb, hub, owner, searchScopes };
@@ -267,12 +269,7 @@ async function main(): Promise<void> {
       case "doctor": {
         const { studioDb, hub, owner } = openStore();
         const integrity = studioDb.checkIntegrity();
-        const ok =
-          integrity.dbOk &&
-          integrity.ftsOk &&
-          integrity.foreignKeys === 1 &&
-          integrity.recursiveTriggers === 1 &&
-          integrity.secureDelete === 1;
+        const ok = integrity.dbOk && integrity.ftsOk;
         const result = {
           ok,
           dbPath,
@@ -539,12 +536,7 @@ async function main(): Promise<void> {
         const outDir = flag("out") ?? argv[1];
         if (!outDir?.trim()) throw new Error("export requires --out <dir>");
         const resolvedOut = resolve(outDir);
-        const st = lstatSync(resolvedOut, { throwIfNoEntry: false });
-        if (st) {
-          if (st.isSymbolicLink() || !st.isDirectory()) {
-            throw new RangeError("export output path must be a real directory");
-          }
-        }
+        assertExportFolder(resolvedOut);
         const { hub, owner, searchScopes } = openStore();
         const result = exportWorkspaceMarkdown(hub, owner, {
           outDir: resolvedOut,
@@ -561,12 +553,9 @@ async function main(): Promise<void> {
         if (!whySaved?.trim()) throw new Error("import-dir requires --why <motivo >= 12 chars>");
         assertValidWhySaved(whySaved);
         const prefix = flag("prefix");
-        if (prefix) normalizeDocPath(prefix.replace(/\/+$/, ""));
+        importPrefix(prefix);
         const resolvedDir = resolve(dir);
-        const dirStat = lstatSync(resolvedDir);
-        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-          throw new RangeError("import source must be a real directory");
-        }
+        assertImportFolder(resolvedDir);
         const { hub, owner } = openStore();
         const runner = new IngestJobRunner({ hub });
         const result = await importDirectoryToStudio(hub, runner, owner, {

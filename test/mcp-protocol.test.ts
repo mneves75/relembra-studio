@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub } from "../src/db/hub.js";
 import { type JsonRpcResponse, StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../src/mcp/manifest.js";
 import { startMcpStdioTransport } from "../src/mcp/stdio.js";
@@ -42,7 +42,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         vaultDir: join(dir, "vault"),
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const runner = new IngestJobRunner({ hub });
         const dispatcher = new StudioMcpDispatcher({ hub, runner });
         const agent = makePrincipal("agent", ["research/global"]);
@@ -253,7 +253,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         vaultDir: join(dir, "vault"),
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const runner = new IngestJobRunner({ hub });
         const dispatcher = new StudioMcpDispatcher({ hub, runner });
         const agentA = makePrincipal("agent", ["research/global"]);
@@ -543,7 +543,7 @@ describe("Relembra Studio Step 4: MCP 2026-07-28 Protocol, CaMeL, Tasks & Stdio"
         vaultDir: join(dir, "vault"),
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const dispatcher = new StudioMcpDispatcher({ hub, runner: new IngestJobRunner({ hub }) });
         const agent = makePrincipal("agent", ["research/global"]);
         const note = async (id: number, extra: Record<string, unknown>) => {

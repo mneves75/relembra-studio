@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { MemoryNotFoundError, OpConflictError } from "relembra";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { openEnvelope } from "../src/security/vault.js";
 import type { Embedder, StudioPrincipal } from "../src/types.js";
 
@@ -58,7 +58,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
           secureDelete: 1,
         });
 
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const ownerAll = makePrincipal(
           "owner",
           ["research/global", "project/alpha", "client/acme"],
@@ -219,7 +219,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
     try {
       const studioDb = openStudioDatabase({ dbPath, vaultDir });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const owner = makePrincipal("marcus", ["research/global"], {
           cleanRoomMode: "standard",
           actorKind: "human",
@@ -368,7 +368,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
             );
           },
         };
-        const hub = new StudioHub({ studioDb, embedder: fakeEmbedder });
+        const hub = createStudioHub({ studioDb, embedder: fakeEmbedder });
         const owner = makePrincipal("m", ["research/global"], {
           actorKind: "human",
           owned: ["research/global"],
@@ -416,7 +416,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         vaultDir,
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         const owner = makePrincipal("m", ["research/global"], {
           actorKind: "human",
           owned: ["research/global"],
@@ -497,7 +497,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         owned: ["research/global"],
       });
       try {
-        const hub = new StudioHub({ studioDb });
+        const hub = createStudioHub({ studioDb });
         hub.setScopePolicy(owner, { scope: "research/global", cleanRoomMode: "strict_mit" });
 
         // 1. M-02c: Permissive artifact containing an 'unknown'-tier item must NOT leak under strict_mit
@@ -588,7 +588,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         expect(upgradedCount.cnt).toBe(0);
 
         // 2. M-03: Convergent executePurge + concurrent approveFactToRelembra / late bridge redaction
-        const h2 = new StudioHub({ studioDb: upgradedDb });
+        const h2 = createStudioHub({ studioDb: upgradedDb });
         const fact1 = h2.proposeFactCandidate(owner, {
           scope: "research/global",
           itemId: zoomSpanItemId,
@@ -767,7 +767,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
       // 4. M-03 crash-boundary restart recovery (committed Layer 3 op before Studio recorded bridge/orphan)
       const crashDb = openStudioDatabase({ dbPath, vaultDir });
       try {
-        const crashHub1 = new StudioHub({ studioDb: crashDb });
+        const crashHub1 = createStudioHub({ studioDb: crashDb });
         const crashCanary = "CRASH_BOUNDARY_CANARY_9821";
         const crashArt = crashHub1.ingestExtractedArtifact(owner, {
           opId: "op-crash-boundary",
@@ -820,7 +820,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         // Restart fresh StudioHub instance -> executePurge resolves committed op memory_id automatically!
         const restartedDb = openStudioDatabase({ dbPath, vaultDir });
         try {
-          const restartedHub = new StudioHub({ studioDb: restartedDb });
+          const restartedHub = createStudioHub({ studioDb: restartedDb });
           const crashPlan = restartedHub.planPurge(owner, crashArt.artifact.id);
           const crashReceipt = await restartedHub.executePurge(
             owner,
@@ -855,7 +855,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
 
       const liveReplayDb = openStudioDatabase({ dbPath, vaultDir });
       try {
-        const liveHub = new StudioHub({ studioDb: liveReplayDb });
+        const liveHub = createStudioHub({ studioDb: liveReplayDb });
         const repArt = liveHub.ingestExtractedArtifact(owner, {
           opId: "op-replay-target",
           scope: "research/global",
@@ -901,7 +901,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
       // Open restored backup copy -> confirm canary resurrected -> replay tombstones -> confirm 0 bytes!
       const restoredDb = openStudioDatabase({ dbPath: backupPath, vaultDir: backupVaultDir });
       try {
-        const restoredHub = new StudioHub({ studioDb: restoredDb });
+        const restoredHub = createStudioHub({ studioDb: restoredDb });
         const preSearch = await restoredHub.search(owner, { query: replayCanary });
         expect(preSearch.abstained).toBe(false);
         const preWake = await restoredHub.relembra.wake(owner, {});
@@ -939,7 +939,7 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
         expect(integrity.recursiveTriggers).toBe(1);
         expect(integrity.secureDelete).toBe(1);
 
-        const hRun = new StudioHub({ studioDb: runDb });
+        const hRun = createStudioHub({ studioDb: runDb });
         const runCanary = "INTERRUPTED_RUNNING_PURGE_4409";
         const runArt = hRun.ingestExtractedArtifact(owner, {
           opId: "op-interrupted-running-purge",

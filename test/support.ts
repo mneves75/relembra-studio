@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import type { StudioPrincipal } from "../src/types.js";
 
 /** An owner of `scopes`, unless `over` says otherwise. */
@@ -57,7 +57,7 @@ export function withLibrary<T>(use: (library: TestLibrary) => Promise<T> | T): P
       vaultDir: join(dir, "vault"),
     });
     try {
-      return await use({ dir, hub: new StudioHub({ studioDb }), studioDb });
+      return await use({ dir, hub: createStudioHub({ studioDb }), studioDb });
     } finally {
       await studioDb.close();
     }

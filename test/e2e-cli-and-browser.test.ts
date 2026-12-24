@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openStudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub } from "../src/db/hub.js";
 import { generateCsprngToken } from "../src/security/policy.js";
 import type { StudioPrincipal } from "../src/types.js";
 import { STUDIO_VERSION } from "../src/version.js";
@@ -106,7 +106,7 @@ describe("Relembra Studio Step 6: Built CLI MCP Stdio & Live HTTP/UI E2E", () =>
       // Seed pre-existing Layer 3 relembra memories across "global" and a custom scope ("project/alpha")
       const seedDb = openStudioDatabase({ dbPath, vaultDir });
       try {
-        const seedHub = new StudioHub({ studioDb: seedDb });
+        const seedHub = createStudioHub({ studioDb: seedDb });
         const seedPrincipal: StudioPrincipal = {
           id: "seed-owner",
           readable: ["global", "project/alpha"],

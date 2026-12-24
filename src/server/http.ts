@@ -9,18 +9,14 @@ import {
   OpConflictError,
   ScopeDeniedError,
 } from "relembra";
-import {
-  ExternalFetchBlockedError,
-  IngestJobRunner,
-  IngestRateLimitError,
-} from "../connectors/runner.js";
+import { IngestJobRunner, IngestRateLimitError } from "../connectors/runner.js";
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
-import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
+  ExternalFetchBlockedError,
   isStudioOwner,
   LicenseFirewallError,
   type TokenPolicyStore,
@@ -29,8 +25,9 @@ import {
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
 import type { StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
-import { createAssetSender, encodingFor } from "./assets.js";
+import { createAssetSender } from "./assets.js";
 import { SseBroker } from "./sse.js";
+import { encodingFor } from "./wire.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
@@ -130,26 +127,6 @@ function trimmedString(body: Record<string, unknown>, key: string): string | und
   return trimmed || undefined;
 }
 
-function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
-  if (principal.readable.length === 0) {
-    return { liveMemories: 0, scopesCount: 0, scopes: [] };
-  }
-  const scopeRows = cachedStmt(
-    hub.db,
-    `SELECT scope, COUNT(*) AS count
-     FROM memories
-     WHERE status = 'live' AND scope IN (SELECT value FROM json_each(?))
-     GROUP BY scope
-     ORDER BY count DESC, scope ASC`,
-  ).all(JSON.stringify(principal.readable)) as { scope: string; count: number }[];
-  const liveMemories = scopeRows.reduce((acc, row) => acc + Number(row.count), 0);
-  return {
-    liveMemories,
-    scopesCount: scopeRows.length,
-    scopes: scopeRows.map((row) => ({ scope: row.scope, count: Number(row.count) })),
-  };
-}
-
 function parseOptionalNonNegInt(body: Record<string, unknown>, key: string): number | undefined {
   if (!(key in body) || body[key] === undefined) return undefined;
   const val = body[key];
@@ -168,20 +145,20 @@ function parseRequiredPosInt(body: Record<string, unknown>, key: string): number
 }
 
 function overview(hub: StudioHub, principal: StudioPrincipal) {
-  const artifacts = hub.listArtifactSummaries(principal);
-  const jobs = hub.listJobSummaries(principal);
+  const artifacts = hub.listArtifacts(principal);
+  const jobs = hub.listJobs(principal);
   const active = jobs.filter(
     (j) => j.state === "queued" || j.state === "working" || j.state === "input_required",
   );
   const failed = jobs.filter((j) => j.state === "failed");
-  const proposed = hub.listFactSummaries(principal);
-  const openDraftsInfo = hub.getOpenDraftOverview(principal);
+  const proposed = hub.listProposedFacts(principal).filter((f) => f.status === "proposed");
+  const openDrafts = hub.listDocumentDrafts(principal);
   const ownerRole = principal.actorKind === "human" && principal.trustCeiling === "owner";
   const fact = ownerRole ? proposed[0] : undefined;
-  const draft = !fact && ownerRole ? openDraftsInfo.first : undefined;
+  const draft = !fact && ownerRole ? openDrafts[0] : undefined;
   const job = fact || draft ? undefined : (failed[0] ?? active[0]);
   return {
-    stats: memoryStats(hub, principal),
+    stats: hub.memoryStats(principal),
     total: artifacts.length,
     stale: artifacts.filter((a) => a.freshnessStatus !== "fresh").length,
     recent: artifacts
@@ -196,7 +173,7 @@ function overview(hub: StudioHub, principal: StudioPrincipal) {
     active: active.length,
     failed: failed.length,
     proposed: proposed.length,
-    ...(openDraftsInfo.count > 0 ? { openDrafts: openDraftsInfo.count } : {}),
+    ...(openDrafts.length > 0 ? { openDrafts: openDrafts.length } : {}),
     draft:
       draft &&
       ({
@@ -657,7 +634,7 @@ export async function startStudioHttpServer(
 
       if (method === "GET" && pathname === "/api/inbox") {
         replySnapshotJson(() => ({
-          jobs: options.hub.listJobSummaries(principal).map((job) => ({
+          jobs: options.hub.listJobs(principal).map((job) => ({
             taskId: job.taskId,
             scope: job.scope,
             modality: job.modality,
@@ -666,7 +643,7 @@ export async function startStudioHttpServer(
             errorCode: job.errorCode,
             stage: job.stage,
           })),
-          artifacts: options.hub.listArtifactSummaries(principal).map((item) => ({
+          artifacts: options.hub.listArtifacts(principal).map((item) => ({
             id: item.id,
             scope: item.scope,
             title: item.title,
@@ -966,7 +943,7 @@ export async function startStudioHttpServer(
 
       if (method === "GET" && pathname.startsWith("/api/jobs/")) {
         const taskId = segmentBetween(pathname, "/api/jobs/");
-        const job = runner.getJob(principal, taskId);
+        const job = options.hub.getJob(principal, taskId);
         if (!job) {
           replyJson(404, { error: "job_not_found" });
           return;
@@ -1004,8 +981,6 @@ export async function startStudioHttpServer(
               ? (body["modality"] as never)
               : undefined,
           freshness: body["freshness"] === "fresh_only" ? "fresh_only" : "all",
-          mode:
-            typeof body["mode"] === "string" && body["mode"] ? (body["mode"] as never) : "lexical",
           limit: typeof body["limit"] === "number" ? body["limit"] : 15,
         });
         replyJson(200, searchRes);
@@ -1145,8 +1120,6 @@ export async function startStudioHttpServer(
             typeof body["allowExternalFetch"] === "boolean"
               ? body["allowExternalFetch"]
               : undefined,
-          allowExternalApis:
-            typeof body["allowExternalApis"] === "boolean" ? body["allowExternalApis"] : undefined,
           cleanRoomMode:
             typeof body["cleanRoomMode"] === "string"
               ? (body["cleanRoomMode"] as never)
@@ -1203,15 +1176,12 @@ export async function startStudioHttpServer(
 
       if (method === "GET" && pathname === "/api/cemetery") {
         // Searches change these counts and publish no event, as with the audit above.
-        replyJson(200, {
-          stats: options.hub.getCemeteryStats(principal),
-          purgeTrail: options.hub.getDerivedPurgeTrail(principal),
-        });
+        replyJson(200, { stats: options.hub.getCemeteryStats(principal) });
         return;
       }
 
       if (method === "GET" && pathname === "/api/relembra/stats") {
-        replyJson(200, memoryStats(options.hub, principal));
+        replyJson(200, options.hub.memoryStats(principal));
         return;
       }
 

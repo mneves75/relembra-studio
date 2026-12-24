@@ -7,7 +7,7 @@ import { MemoryNotFoundError, OpConflictError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
 import { chunkStructuredMarkdown } from "../src/db/chunker.js";
 import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
-import { StudioHub } from "../src/db/hub.js";
+import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import {
   generateCsprngToken,
@@ -58,7 +58,7 @@ async function withHub(
       vaultDir: join(root, "vault"),
     });
     try {
-      await run(new StudioHub({ studioDb }), new StudioHub({ studioDb }), studioDb);
+      await run(createStudioHub({ studioDb }), createStudioHub({ studioDb }), studioDb);
     } finally {
       await studioDb.close();
     }

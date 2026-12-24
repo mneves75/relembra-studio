@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { MCP_SUPPORTED_VERSIONS, MemoryNotFoundError, ScopeDeniedError } from "relembra";
 import type { IngestJobRunner } from "../connectors/runner.js";
-import { escapeXmlEvidence } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { LicenseFirewallError } from "../security/policy.js";
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
-import type { ComparisonCellInput, DossierClaimInput, StudioPrincipal } from "../types.js";
+import { escapeXmlEvidence } from "../text.js";
+import type { StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import {
   STUDIO_MCP_INSTRUCTIONS,
@@ -415,7 +415,7 @@ export class StudioMcpDispatcher {
 
     if (method === "tasks/get") {
       const taskId = asString(params["taskId"], "taskId");
-      const job = this.runner.getJob(principal, taskId);
+      const job = this.hub.getJob(principal, taskId);
       if (!job) {
         throw Object.assign(new Error(`Task not found: ${taskId}`), { code: -32602 });
       }
@@ -446,7 +446,7 @@ export class StudioMcpDispatcher {
       if (action === "cancel") {
         return escapeCaMeLValue(this.runner.cancelJob(principal, taskId));
       }
-      const job = this.runner.getJob(principal, taskId);
+      const job = this.hub.getJob(principal, taskId);
       if (!job) throw Object.assign(new Error(`Task not found: ${taskId}`), { code: -32602 });
       return escapeCaMeLValue(job);
     }
@@ -690,7 +690,7 @@ export class StudioMcpDispatcher {
       case "kb_status": {
         const taskId = asOptionalString(args["taskId"]);
         if (taskId) {
-          const job = this.runner.getJob(principal, taskId);
+          const job = this.hub.getJob(principal, taskId);
           if (!job) throw new MemoryNotFoundError();
           return {
             content: [
@@ -733,7 +733,6 @@ export class StudioMcpDispatcher {
           asOf: asOptionalNumber(args["asOf"]),
           limit: asOptionalNumber(args["limit"]),
           minScore: asOptionalNumber(args["minScore"]),
-          mode: asOptionalString(args["mode"]) as "lexical" | "semantic" | "hybrid" | undefined,
           cleanRoomMode: asOptionalString(args["cleanRoomMode"]) as
             | "strict_mit"
             | "standard"
@@ -848,7 +847,7 @@ export class StudioMcpDispatcher {
         const slug = asString(args["slug"], "slug");
         const title = asString(args["title"], "title");
         const criteria = asOptionalStringArray(args["criteria"]) ?? [];
-        const cells = (Array.isArray(args["cells"]) ? args["cells"] : []) as ComparisonCellInput[];
+        const cells = (Array.isArray(args["cells"]) ? args["cells"] : []) as never;
         const saved = this.hub.upsertComparisonMatrix(principal, {
           scope,
           slug,
@@ -906,7 +905,7 @@ export class StudioMcpDispatcher {
           | "architecture"
           | "project";
         const bodyMarkdown = asString(args["bodyMarkdown"], "bodyMarkdown");
-        const claims = (Array.isArray(args["claims"]) ? args["claims"] : []) as DossierClaimInput[];
+        const claims = (Array.isArray(args["claims"]) ? args["claims"] : []) as never;
         const compiled = this.hub.compileDossier(principal, {
           scope,
           slug,

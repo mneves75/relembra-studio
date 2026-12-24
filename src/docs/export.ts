@@ -58,7 +58,9 @@ function assertWritesInside(root: string, path: string): void {
     const part = parts.slice(0, depth).join("/");
     const stat = lstatSync(join(root, part), { throwIfNoEntry: false });
     if (stat && !(depth < parts.length ? stat.isDirectory() : stat.isFile())) {
-      throw new RangeError(`refusing to export "${path}": "${part}" is a link or not what it needs`);
+      throw new RangeError(
+        `refusing to export "${path}": "${part}" is a link or not what it needs`,
+      );
     }
   }
 }
@@ -101,47 +103,39 @@ export function exportWorkspaceMarkdown(
     return path;
   };
 
-  const documents = [];
-  for (let offset = 0, hasMore = true; hasMore; ) {
-    const page = hub.listLivingDocumentsPage(principal, { scopes, limit: 500, offset });
-    for (const { path, scope, artifactId, freshnessStatus } of page.documents) {
+  const documents = hub
+    .listLivingDocuments(principal, { scopes, limit: Number.POSITIVE_INFINITY })
+    .flatMap(({ path, scope, artifactId, freshnessStatus }) => {
       const { head } = hub.readCurrent(principal, { artifactId });
-      if (!head) continue; // so far it has drafts only
+      if (!head) return []; // so far it has drafts only
       const { revision, text, textHash } = head;
       const file = plan(`docs/${folderOf(scope)}/${path}`, text);
-      documents.push({ path, scope, artifactId, revision, textHash, freshnessStatus, file });
-    }
-    offset = page.nextOffset;
-    hasMore = page.hasMore;
-  }
+      return { path, scope, artifactId, revision, textHash, freshnessStatus, file };
+    });
 
-  const dossiers = [];
-  const memories = [];
-  for (const scope of scopes) {
+  const dossiers = scopes.flatMap((scope) => {
     const saved = hub.listDossiers(principal, [scope]);
     const nameOf = fileNames(saved.map(({ slug }) => slug));
-    for (const { id, slug, status, title, bodyMarkdown } of saved) {
+    return saved.map(({ id, slug, status, title, bodyMarkdown }) => {
       const file = plan(
         `dossiers/${folderOf(scope)}/${nameOf(slug)}.md`,
         `# ${title}\n\n<!-- scope: ${scope} | slug: ${slug} | status: ${status} -->\n\n${bodyMarkdown}\n`,
       );
-      dossiers.push({ id, scope, slug, status, file });
-    }
+      return { id, scope, slug, status, file };
+    });
+  });
 
+  const memories = scopes.flatMap((scope) => {
     const lines = hub
       .listMemories(principal, [scope])
       .map(
         ({ id, text, pinned, trust }) =>
           `- ${pinned ? "[fixada] " : ""}${text} (\`${id}\`, trust: ${trust})`,
       );
-    if (lines.length === 0) continue;
+    if (lines.length === 0) return [];
     const page = [`# Memórias — ${scope}`, "", ...lines, ""].join("\n");
-    memories.push({
-      scope,
-      count: lines.length,
-      file: plan(`memories/${folderOf(scope)}.md`, page),
-    });
-  }
+    return { scope, count: lines.length, file: plan(`memories/${folderOf(scope)}.md`, page) };
+  });
 
   const exportedAt = new Date().toISOString();
   const manifest = { studioVersion: STUDIO_VERSION, exportedAt, scopes };

@@ -215,8 +215,7 @@ function assertScope(scope: string): void {
   assertValid(isScope, `scope must be 1 to ${MAX_SCOPE_BYTES} UTF-8 bytes without whitespace`);
 }
 
-const isWholeDays = (days: number) =>
-  Number.isInteger(days) && days >= 1 && days <= MAX_TOKEN_DAYS;
+const isWholeDays = (days: number) => Number.isInteger(days) && days >= 1 && days <= MAX_TOKEN_DAYS;
 
 const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString("hex")}`;
 
