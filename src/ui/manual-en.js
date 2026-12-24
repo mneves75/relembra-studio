@@ -65,6 +65,7 @@ const TEXT = new Map([
   ["Conferir e desligar", "Verify and offboard"],
   ["Acesso remoto (origem pública)", "Remote access (public origin)"],
   ["Confira o proxy antes de divulgar", "Check the proxy before sharing"],
+  ["Apagamento incompleto", "Incomplete purge"],
 ]);
 
 export const applyManualLang = (lang) =>

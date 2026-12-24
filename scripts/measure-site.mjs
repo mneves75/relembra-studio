@@ -208,8 +208,13 @@ async function checkViewport(browser, baseUrl, options) {
 
     // Theme toggle round-trip
     await page.click("#theme-toggle");
-    const afterToggle = await page.getAttribute('meta[name="color-scheme"]', "content");
-    assert(afterToggle === "dark" || afterToggle === "light", `${label}: theme toggle failed`);
+    // The system changing its own theme never clears an explicit choice.
+    const chosen = await page.getAttribute('meta[name="color-scheme"]', "content");
+    assert(chosen === "dark" || chosen === "light", `${label}: theme toggle failed`);
+    for (const scheme of [colorScheme === "dark" ? "light" : "dark", colorScheme]) {
+      await page.emulateMedia({ colorScheme: scheme });
+      assert.equal(await page.getAttribute('meta[name="color-scheme"]', "content"), chosen);
+    }
     await page.click("#theme-toggle");
     const afterReset = await page.getAttribute('meta[name="color-scheme"]', "content");
     assert.equal(afterReset, "light dark", `${label}: theme toggle revert failed`);

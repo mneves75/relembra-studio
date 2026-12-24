@@ -1,3 +1,5 @@
+import { type EventMark, parseMark } from "./snapshot.js";
+
 /**
  * connecting -> live -> waiting -> connecting. `refused` (the credential no longer works) and
  * `close()` end the stream. See LiveStream in docs/formal/README.md.
@@ -7,8 +9,8 @@ export type StreamState = "connecting" | "live" | "waiting" | "refused";
 export interface LiveStreamOptions {
   readonly open: (signal: AbortSignal) => Promise<Response>;
   readonly onState: (state: StreamState) => void;
-  /** The server has published events up to `seq`, counting those sent before this stream opened. */
-  readonly onProgress: (seq: number) => void;
+  /** The server has published events up to `mark`, counting those from before this stream opened. */
+  readonly onProgress: (mark: EventMark) => void;
 }
 
 export interface LiveStream {
@@ -56,8 +58,8 @@ export function startLiveStream(options: LiveStreamOptions): LiveStream {
   const onFrame = (frame: string): void => {
     if (signal.aborted) return;
     retryMs = FIRST_RETRY_MS;
-    const seq = /^id: (\d+)$/m.exec(frame)?.[1];
-    if (seq) options.onProgress(Number(seq));
+    const mark = parseMark(/^id: (.+)$/m.exec(frame)?.[1]);
+    if (mark) options.onProgress(mark);
   };
 
   /** One connection, from request to end. Returns false when the server refused the credential. */

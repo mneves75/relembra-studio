@@ -450,6 +450,7 @@ export async function startStudioHttpServer(
       body: unknown,
       extraHeaders?: Readonly<Record<string, string>>,
     ) => sendJson(res, status, body, extraHeaders, req.headers["accept-encoding"]);
+    let ownerWrite = false;
     try {
       const rawHost = req.headers["host"];
       const viaPublic =
@@ -599,10 +600,11 @@ export async function startStudioHttpServer(
         res.end(JSON.stringify({ error: "unauthorized" }));
         return;
       }
+      ownerWrite = method !== "GET" && isStudioOwner(principal);
       const replySnapshotJson = (load: () => unknown) => {
         // Taken before the read, so a write in between makes the page read again.
         const seq = sse.seqFor(principal);
-        replyJson(200, load(), seq === undefined ? undefined : { "X-Event-Seq": String(seq) });
+        replyJson(200, load(), seq === undefined ? undefined : { "X-Event-Seq": seq });
       };
 
       if (method === "POST" && pathname === "/mcp") {
@@ -1221,10 +1223,11 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/cemetery") {
-        replySnapshotJson(() => ({
+        // Searches change these counts and publish no event, as with the audit above.
+        replyJson(200, {
           stats: options.hub.getCemeteryStats(principal),
           purgeTrail: options.hub.getDerivedPurgeTrail(principal),
-        }));
+        });
         return;
       }
 
@@ -1326,6 +1329,8 @@ export async function startStudioHttpServer(
 
       replyJson(404, { error: "not_found" });
     } catch (err) {
+      // Purges and promotions commit in steps, so a failed write may have changed something.
+      if (ownerWrite) sse.announce();
       const status =
         err instanceof ScopeDeniedError ||
         err instanceof LicenseFirewallError ||
@@ -1375,6 +1380,7 @@ export async function startStudioHttpServer(
       launchCodes.clear();
       sse.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runner.drain();
     },
   };
 }

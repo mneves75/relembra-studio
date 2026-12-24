@@ -211,7 +211,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
         rawBytesBase64: {
           type: "string",
           description:
-            "Base64-encoded UTF-8 doc or PDF bytes (<= 4 MiB); safer than local filePath",
+            "Base64-encoded UTF-8 doc or PDF bytes; safer than local filePath. The whole message is limited to 4 MiB, so about 3 MiB of file",
         },
         title: { type: "string" },
         text: {

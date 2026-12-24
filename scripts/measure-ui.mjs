@@ -1,6 +1,7 @@
 // Drives the built console and manual in Chrome on a slow connection with the cache off. Every flow
 // has its own server, vault and page, so all of them run at once.
 // Usage: UI_SEED_COUNT=100 node scripts/measure-ui.mjs [samples]
+// UI_FLOWS=english runs only the flows whose name starts that way.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
@@ -463,7 +464,8 @@ async function checkSplitSnapshot(studio) {
     await studio.click("#ingest-form button[type=submit]");
     const first = await inbox;
     const next = await page.waitForResponse("**/api/inbox");
-    assert(Number(next.headers()["x-event-seq"]) > Number(first.headers()["x-event-seq"]));
+    const number = (response) => Number(response.headers()["x-event-seq"].split(".")[1]);
+    assert(number(next) > number(first));
     await studio.note("Concurrent note");
     assert.equal(overviewReads, 1);
   } finally {
@@ -504,13 +506,13 @@ const liveFlow = (width) =>
     await count(2);
     await assertStill("reconnect");
 
-    // A restart that found the clock set back numbers events below what the page already read.
+    // A restarted server numbers events below what the page already read.
     await page.route(
       "**/api/events?*",
       (request) =>
         request.fulfill({
           contentType: "text/event-stream",
-          body: "id: 1\nevent: snapshot\ndata: null\n\n",
+          body: "id: restarted.1\nevent: snapshot\ndata: null\n\n",
         }),
       { times: 1 },
     );
@@ -584,12 +586,30 @@ const manualFlow = (width) =>
     assert(checkpoints[0].received + checkpoints[0].sent < 22000);
   });
 
-const englishFlow = () =>
-  withStudio({ width: 1440, seeds: 0, locale: "en-US" }, async ({ page, srv, assertStill }) => {
+/** Static texts of the page that the English dictionary does not have. */
+async function untranslated() {
+  const { TEXT } = await import("/i18n-en.js");
+  const html = await (await fetch("/")).text();
+  const { body } = new DOMParser().parseFromString(html, "text/html");
+  for (const node of body.querySelectorAll("script, svg")) node.remove();
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const missing = [];
+  while (walker.nextNode()) {
+    const text = walker.currentNode.nodeValue.trim().replace(/\s+/g, " ");
+    if (/\p{L}/u.test(text) && !TEXT.has(text)) missing.push(text);
+  }
+  return missing;
+}
+
+const englishFlow = (width) =>
+  withStudio({ width, seeds: 2, locale: "en-US" }, async (studio) => {
+    const { page, srv, assertStill } = studio;
     const shows = (selector, text) =>
       page.locator(selector).first().filter({ hasText: text }).waitFor();
+    // Another language has other widths, so only the first view must not move.
     const switchBothWays = async (selector, pt, en) => {
       await shows(selector, en);
+      await assertStill(en);
       await page.click('[data-lang-choice="pt-BR"]');
       await shows(selector, pt);
       await page.click('[data-lang-choice="en"]');
@@ -598,10 +618,23 @@ const englishFlow = () =>
     };
     await page.goto(srv.url);
     await switchBothWays("#h-connect", "Entre no Studio", "Sign in to Studio");
-    await assertStill("english");
+    assert.deepEqual(await page.evaluate(untranslated), []);
     await page.goto(`${srv.url}/manual.html`);
     await switchBothWays("h1", "Manual do usuário", "User manual");
-    console.log(JSON.stringify({ flow: "english", ok: true }));
+    await studio.open();
+    for (const name of [
+      "overview",
+      "inbox",
+      "search",
+      "dossiers",
+      "promotion",
+      "governance",
+      "eval",
+    ]) {
+      await studio.navigate(name);
+      await studio.settle();
+    }
+    console.log(JSON.stringify({ flow: "english", width, ok: true }));
   });
 
 /** Off loopback, a link never signs anyone in, and an owner token never leaves the browser. */
@@ -623,15 +656,18 @@ const tokenFlow = () =>
     await signedIn();
     assert.equal(await page.evaluate(() => location.hash), "", "the token stayed in the address");
 
-    // This action waits for its code. The next session must not run it.
+    // This read and this action wait for their code. The next session must not run them.
+    await navigate("dossiers");
     await page.evaluate(() => document.getElementById("btn-run-eval").click());
     await page.click("#btn-sign-out");
     await submit(token);
     await signedIn();
+    assert.equal(await page.getAttribute("#btn-run-eval", "aria-busy"), null);
     panels.resolve();
     await navigate("eval");
     await page.waitForResponse("**/api/eval/runs*");
-    assert(!requests.some(([, path]) => path === "/api/eval/run"), "an old action ran");
+    for (const old of ["/api/eval/run", "/api/dossiers"])
+      assert(!requests.some(([, path]) => path === old), `the next session sent ${old}`);
 
     const publicUrl = "https://studio.example.test";
     const sent = [];
@@ -675,8 +711,87 @@ const tokenFlow = () =>
     console.log(JSON.stringify({ flow: "token", ok: true }));
   });
 
+/** Code and answers that arrive late never replace what the person did or saw since. */
+const lateFlow = () =>
+  withStudio({ width: 1440, seeds: 2 }, async (studio) => {
+    const { page, click, navigate, requests } = studio;
+    const code = Promise.withResolvers();
+    await page.route("**/panels.js", async (route) => {
+      await code.promise;
+      await route.continue();
+    });
+    await studio.open();
+    await navigate("inbox");
+    await studio.fillNote("Sent title", "First line\nSecond line");
+    const capture = page.waitForRequest("**/api/ingest");
+    await click("#ingest-form button[type=submit]");
+    await page.fill("#ingest-title", "Typed later");
+    await page.fill("#ingest-text", "Typed later");
+    code.resolve();
+    const { title, text } = (await capture).postDataJSON();
+    assert.deepEqual([title, text], ["Sent title", "First line\nSecond line"]);
+    await studio.note("Sent title");
+
+    await navigate("search");
+    const answered = Promise.withResolvers();
+    const isSearch = (query) => (response) =>
+      response.url().endsWith("/api/search") && response.request().postDataJSON().query === query;
+    await page.route(
+      "**/api/search",
+      async (route) => {
+        const response = await route.fetch();
+        await answered.promise;
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+    const search = async (query) => {
+      await page.fill("#search-query", query);
+      await click("#search-form button[type=submit]");
+    };
+    const results = page.locator("#search-results-list");
+    const older = page.waitForResponse(isSearch("Archive"));
+    await search("Archive");
+    await search("Second line");
+    await results.getByText("Second line").first().waitFor();
+    answered.resolve();
+    await (await older).finished();
+    await page.waitForTimeout(300);
+    assert.equal(await results.getByText("Archive").count(), 0, "an older search replaced a newer");
+
+    // Searches change these counts without an event, so every visit asks.
+    for (const visit of [1, 2]) {
+      const counts = page.waitForResponse("**/api/cemetery");
+      await navigate("eval");
+      await (await counts).finished();
+      await navigate("search");
+      assert.equal(requests.filter(([, path]) => path === "/api/cemetery").length, visit);
+    }
+
+    // A purge that could not clean the disk must not be reported as done.
+    await page.route("**/api/purge/execute", async (route) => {
+      const response = await route.fetch();
+      const { receipt } = await response.json();
+      await route.fulfill({ response, json: { receipt: { ...receipt, stateReached: "partial" } } });
+    });
+    await navigate("inbox");
+    await page
+      .locator("#artifacts-tbody tr")
+      .filter({ hasText: "Sent title" })
+      .getByRole("button", { name: "Apagar", exact: true })
+      .click();
+    await page.locator("#purge-dialog[open]").waitFor();
+    const plan = await page.textContent("#purge-plan-summary");
+    await page.fill("#purge-token-input", plan.split(" ").at(-1));
+    await click("#purge-form button[type=submit]");
+    await page.locator('#live-status[data-tone="error"]').getByText("incompleto").waitFor();
+    assert.equal(await results.locator("article").count(), 0, "results still quote a purged note");
+    console.log(JSON.stringify({ flow: "late", ok: true }));
+  });
+
 // A failed flow closes its page, which also rejects waits it never reached. Report the flow instead.
 process.on("unhandledRejection", () => {});
+const only = process.env.UI_FLOWS ?? "";
 async function runAll(flows) {
   const results = await Promise.allSettled(flows.map(([, run]) => run()));
   results.forEach(({ reason }, i) => {
@@ -687,19 +802,23 @@ async function runAll(flows) {
 }
 const atEachWidth = (name, flow) => WIDTHS.map((width) => [`${name} ${width}`, () => flow(width)]);
 try {
-  await runAll([
+  const flows = [
     ...atEachWidth("console", consoleFlow),
     ...atEachWidth("interaction", interactionFlow),
     ...atEachWidth("live", liveFlow),
     ...atEachWidth("manual", manualFlow),
-    ["english", englishFlow],
+    ...atEachWidth("english", englishFlow),
     ["agent", agentFlow],
     ["token", tokenFlow],
+    ["late", lateFlow],
     ["partial pages", () => checkPartialPages(browser)],
     ["partial pages, control", () => checkPartialPages(browser, { expectShifts: true })],
-  ]);
+  ].filter(([name]) => name.startsWith(only));
+  assert(flows.length > 0, `no flow is named ${only}`);
+  await runAll(flows);
   // More samples only add timing data, so they repeat the measured flow alone.
-  for (let run = 1; run < samples; run++) await runAll(atEachWidth("console", consoleFlow));
+  for (let run = 1; run < samples && !only; run++)
+    await runAll(atEachWidth("console", consoleFlow));
 } finally {
   await browser.close();
 }

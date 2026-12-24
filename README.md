@@ -117,7 +117,8 @@ sqlite3 ~/.relembra/relembra.db ".backup '~/.relembra-studio/backups/relembra-pr
 O console carrega os dados da aba visível e dos contadores compartilhados. Usa
 `/api/events?view=signals` para receber avisos de mudança. A rota sem esse parâmetro
 continua enviando eventos completos. Se a conexão cair, a página reconecta sozinha e lê só o
-que perdeu. Uma área que não mudou reabre sem nova requisição. O servidor entrega apenas a
+que perdeu. Para o dono conectado, Visão geral, Captura e
+Dossiês reabrem sem nova requisição quando nada mudou. O servidor entrega apenas a
 interface de `dist/ui` e a mantém em memória: depois de editar `src/ui`, rode o build e
 reinicie. `bun run dev` faz o build antes de iniciar.
 

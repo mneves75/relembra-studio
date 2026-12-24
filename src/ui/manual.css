@@ -94,9 +94,6 @@
   color: var(--graphite-ink);
   text-decoration: none;
   touch-action: manipulation;
-  transition:
-    border-color 160ms var(--ease-out),
-    transform 120ms var(--ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -355,6 +352,10 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .path-card {
+    transition: transform 120ms var(--ease-out);
+  }
+
   .path-card:active {
     transform: scale(0.97);
   }

@@ -192,8 +192,8 @@ html[lang="en"] :is(.top-nav a, .hero h1, .hero-lead, .hero-specs) > [lang="pt-B
 .btn-ghost { background: transparent; border-color: rgb(255 255 255 / 0.3); color: var(--g-ink); }
 
 @media (prefers-reduced-motion: no-preference) {
-  .btn, .icon-btn, .layer-btn, .preset-btn, .seg-btn, .tab-btn, .copy-btn, .lang-seg button, .copy-tip {
-    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), opacity 150ms var(--ease), transform 120ms var(--ease);
+  .btn, .icon-btn, .layer-btn, .preset-btn, .seg-btn, .copy-btn, .lang-seg button, .copy-tip {
+    transition: opacity 150ms var(--ease), transform 120ms var(--ease);
   }
   :is(.btn, .icon-btn, .preset-btn, .seg-btn, .copy-btn, .layer-btn, .lang-seg button):active {
     transform: scale(0.97);

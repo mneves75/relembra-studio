@@ -116,6 +116,15 @@ export interface SubItemInput {
   readonly attachments?: readonly AttachmentWriteInput[] | undefined;
 }
 
+export interface StoredCapture {
+  readonly artifact: Artifact;
+  readonly captureEvent: CaptureEvent;
+  readonly deduped: boolean;
+  readonly revision: number;
+  readonly secretsBlocked: number;
+  readonly spanCount: number;
+}
+
 export interface IngestExtractedArtifactInput {
   readonly opId: string;
   readonly scope: string;
@@ -637,17 +646,21 @@ export class StudioHub {
     }));
   }
 
+  /** Drafts and hidden rows reserve numbers too. See ItemRevision in docs/formal/README.md. */
+  nextRevision(logicalId: string): number {
+    const row = cachedStmt(
+      this.db,
+      "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
+    ).get(logicalId) as { nextRev: number };
+    return row.nextRev;
+  }
+
+  /** `onStored` runs in the same transaction: if it throws, nothing is stored. */
   ingestExtractedArtifact(
     principal: StudioPrincipal,
     input: IngestExtractedArtifactInput,
-  ): {
-    readonly artifact: Artifact;
-    readonly captureEvent: CaptureEvent;
-    readonly deduped: boolean;
-    readonly revision: number;
-    readonly secretsBlocked: number;
-    readonly spanCount: number;
-  } {
+    onStored?: (stored: StoredCapture) => void,
+  ): StoredCapture {
     this.requireWritableScope(principal, input.scope);
     const whySaved = assertValidWhySaved(input.whySaved);
     const now = this.clock.now();
@@ -751,7 +764,7 @@ export class StudioHub {
           const existingArt = this.readArtifactById(existingOp["artifact_id"] as string);
           if (!existingArt) throw new OpConflictError();
           if (existingArt.canonicalKey !== input.canonicalKey) throw new OpConflictError();
-          return {
+          const stored = {
             artifact: existingArt,
             captureEvent: this.mapCaptureEvent(existingOp),
             deduped: true,
@@ -759,6 +772,8 @@ export class StudioHub {
             secretsBlocked: 0,
             spanCount: 0,
           };
+          onStored?.(stored);
+          return stored;
         }
 
         // Fence concurrent ingestion of the same (scope, canonicalKey) while executePurge is active
@@ -1154,7 +1169,7 @@ export class StudioHub {
         const capRow = this.db
           .prepare("SELECT * FROM capture_event WHERE id = ?")
           .get(captureId) as Record<string, unknown>;
-        return {
+        const stored = {
           artifact,
           captureEvent: this.mapCaptureEvent(capRow),
           deduped: false,
@@ -1162,6 +1177,8 @@ export class StudioHub {
           secretsBlocked,
           spanCount: totalSpans,
         };
+        onStored?.(stored);
+        return stored;
       });
     } catch (err) {
       for (const eid of createdEnvIds) {
@@ -1635,24 +1652,22 @@ export class StudioHub {
 
     const nearMisses = hits.length === 0 ? scoredHits.slice(0, 3) : [];
     const now = this.clock.now();
-    const usedArtifacts = new Set<string>();
-    for (const h of hits) {
-      if (!usedArtifacts.has(h.artifactId)) {
-        usedArtifacts.add(h.artifactId);
-        this.db
-          .prepare(
-            "INSERT INTO artifact_usage(id, scope, artifact_id, action, actor_kind, at) VALUES (?, ?, ?, 'search_hit', ?, ?)",
-          )
-          .run(`use_${randomUUID()}`, h.scope, h.artifactId, principal.actorKind, now);
-      }
-    }
-
-    this.recordAudit({
-      actor: principal.id,
-      action: "search",
-      scope: scopes[0] as string,
-      queryHash: sha256Hex(input.query),
-      resultCount: hits.length,
+    // One transaction: every commit waits for the disk.
+    this.runImmediate(() => {
+      const recordUse = cachedStmt(
+        this.db,
+        "INSERT INTO artifact_usage(id, scope, artifact_id, action, actor_kind, at) VALUES (?, ?, ?, 'search_hit', ?, ?)",
+      );
+      const scopeOf = new Map(hits.map((h) => [h.artifactId, h.scope]));
+      for (const [artifactId, scope] of scopeOf)
+        recordUse.run(`use_${randomUUID()}`, scope, artifactId, principal.actorKind, now);
+      this.recordAudit({
+        actor: principal.id,
+        action: "search",
+        scope: scopes[0] as string,
+        queryHash: sha256Hex(input.query),
+        resultCount: hits.length,
+      });
     });
 
     if (hits.length === 0) {
@@ -4310,11 +4325,10 @@ export class StudioHub {
     const rows = this.db
       .prepare(
         `SELECT a.*,
-                (SELECT i.revision FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_revision,
-                (SELECT i.clean_room_tier FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_tier,
-                (SELECT i.kind FROM item i WHERE i.id = a.current_item_id AND i.deleted_at IS NULL) AS current_kind,
+                i.revision AS current_revision, i.clean_room_tier AS current_tier, i.kind AS current_kind,
                 (SELECT COUNT(*) FROM item d WHERE d.artifact_id = a.id AND d.branch_status = 'draft' AND d.deleted_at IS NULL) AS open_drafts
          FROM artifact a
+         LEFT JOIN item i ON i.id = a.current_item_id AND i.deleted_at IS NULL
          WHERE a.scope IN (${ph})
            AND a.deleted_at IS NULL
            ${prefixSql}
@@ -4670,12 +4684,7 @@ export class StudioHub {
 
         const lineDiff = computeLineDiff(currentHead?.text ?? "", safeText);
 
-        const nextRow = this.db
-          .prepare(
-            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
-          )
-          .get(logicalId) as { nextRev: number };
-        const nextRev = nextRow.nextRev;
+        const nextRev = this.nextRevision(logicalId);
 
         const snapshotBuf = Buffer.from(safeText, "utf8");
         const envId = `env_${randomUUID().replace(/-/g, "")}`;
@@ -5051,12 +5060,7 @@ export class StudioHub {
           throw new OpConflictError();
         }
 
-        const nextRow = this.db
-          .prepare(
-            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
-          )
-          .get(logicalId) as { nextRev: number };
-        const nextRev = nextRow.nextRev;
+        const nextRev = this.nextRevision(logicalId);
         const publishWhy = assertValidWhySaved(
           scanAndRedactSecrets(
             input.whySaved ??
@@ -5294,12 +5298,7 @@ export class StudioHub {
           throw new OpConflictError();
         }
 
-        const nextRow = this.db
-          .prepare(
-            "SELECT COALESCE(MAX(revision), 0) + 1 AS nextRev FROM item WHERE logical_id = ?",
-          )
-          .get(logicalId) as { nextRev: number };
-        const nextRev = nextRow.nextRev;
+        const nextRev = this.nextRevision(logicalId);
         const restoredText = (targetRow["text"] as string | null) ?? "";
         const restoredTitle =
           (targetRow["context_header"] as string | null) ??

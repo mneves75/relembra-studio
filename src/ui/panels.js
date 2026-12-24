@@ -68,34 +68,23 @@ function isActiveJob(j) {
   return j.state === "queued" || j.state === "working" || j.state === "input_required";
 }
 
-function setChipCount(id, text) {
-  const node = document.getElementById(id);
-  if (!node) return;
-  node.textContent = text;
-  node.hidden = !text;
-}
-
 function pct(v) {
   return typeof v === "number" ? `${(v * 100).toFixed(1)}%` : "-";
 }
 
-function renderEvalMetrics(latest) {
-  const report = latest ?? {};
-  const shown = (v, format = String) => (typeof v === "number" ? format(v) : "–");
-  const values = [
-    shown(report.totalQuestions),
-    shown(report.bm25Accuracy, pct),
-    shown(report.grepAccuracy, pct),
-    shown(report.citationPrecision, pct),
-    shown(report.abstentionF1, (v) => v.toFixed(3)),
-    shown(report.camelInjectionsExecuted),
-    shown(report.cleanRoomLeaks),
-    shown(report.mcnemarPValue),
-  ];
-  // The page already holds the labels, in this order.
-  document.querySelectorAll("#eval-summary .metric-value").forEach((node, i) => {
-    node.textContent = values[i];
-  });
+const METRIC_FORMAT = {
+  bm25Accuracy: pct,
+  grepAccuracy: pct,
+  citationPrecision: pct,
+  abstentionF1: (v) => v.toFixed(3),
+};
+
+function renderEvalMetrics(report) {
+  for (const node of document.querySelectorAll("[data-metric]")) {
+    const { metric } = node.dataset;
+    const value = report?.[metric];
+    node.textContent = value === undefined ? "–" : (METRIC_FORMAT[metric] ?? String)(value);
+  }
 }
 
 function validateUrlBeforeSubmit(rawUrl) {
@@ -154,7 +143,9 @@ function openPurgePlan(artifactId) {
       app.apiFetch("/api/purge/plan", { method: "POST", body: JSON.stringify({ artifactId }) }),
       import("/doc-inspector.js"),
     ]);
-    if (app.isSessionCurrent(epoch)) inspector.openPurgeDialog(out.plan, artifactId, app);
+    if (app.isSessionCurrent(epoch)) {
+      inspector.openPurgeDialog(out.plan, artifactId, { ...app, clearSearch });
+    }
   });
 }
 
@@ -231,7 +222,7 @@ async function loadInbox(read) {
         : [emptyRow(6, "O acervo está vazio. Capture a primeira referência no formulário acima.")]),
     );
 
-  setChipCount("drafts-count", drafts.length ? String(drafts.length) : "");
+  setCount("drafts-count", drafts.length);
   const dBody = document.getElementById("drafts-tbody");
   if (drafts.length) {
     const mod = await import("/doc-inspector.js");
@@ -246,7 +237,7 @@ function renderSearchHits(res) {
   const container = document.getElementById("search-results-list");
   if (!container) return;
   if (res.abstained) {
-    setChipCount("search-count", "");
+    setCount("search-count", 0);
     container.replaceChildren(
       emptyState(
         "Sem evidência suficiente para responder",
@@ -255,7 +246,7 @@ function renderSearchHits(res) {
     );
     return;
   }
-  setChipCount("search-count", `${res.hits.length}`);
+  setCount("search-count", res.hits.length);
   if (res.hits.length === 0) {
     container.replaceChildren(
       emptyState("Nenhum trecho encontrado", "Tente outras palavras ou o modo híbrido."),
@@ -305,7 +296,7 @@ function renderRelembraHits(memRes) {
   const container = document.getElementById("relembra-results-list");
   if (!container) return;
   const results = Array.isArray(memRes?.results) ? memRes.results : [];
-  setChipCount("memory-count", results.length ? String(results.length) : "");
+  setCount("memory-count", results.length);
   if (results.length === 0) {
     container.replaceChildren(
       emptyState(
@@ -563,16 +554,12 @@ async function loadEvalAndCemetery(read) {
     ?.replaceChildren(...(cRows.length ? cRows : [emptyRow(5, "Sem dados de reuso ainda.")]));
 }
 
-async function submitCapture(submitBtn) {
-  if (submitBtn?.getAttribute("aria-busy") === "true") return;
-  const scope = document.getElementById("ingest-scope").value;
-  const modality = document.getElementById("ingest-modality").value || undefined;
-  const url = document.getElementById("ingest-url").value.trim();
-  const docPath = document.getElementById("ingest-doc-path").value.trim();
-  const asDraft = Boolean(document.getElementById("ingest-as-draft").checked);
-  const title = document.getElementById("ingest-title").value.trim();
-  const text = document.getElementById("ingest-text").value;
-  const whySaved = document.getElementById("ingest-why").value;
+async function submitCapture(values) {
+  const { scope, modality, text, whySaved } = values;
+  const url = values.url.trim();
+  const docPath = values.docPath.trim();
+  const asDraft = values.asDraft !== undefined;
+  const title = values.title.trim();
 
   const urlErr = validateUrlBeforeSubmit(url);
   setFieldError("ingest-url", "err-ingest-url", urlErr);
@@ -601,7 +588,6 @@ async function submitCapture(submitBtn) {
     return;
   }
 
-  submitBtn?.setAttribute("aria-busy", "true");
   const epoch = app.epoch();
   const releaseLiveRefresh = app.holdLiveRefresh();
   try {
@@ -609,7 +595,7 @@ async function submitCapture(submitBtn) {
       method: "POST",
       body: JSON.stringify({
         scope,
-        modality,
+        modality: modality || undefined,
         docPath: docPath || undefined,
         asDraft: asDraft || undefined,
         url: url || undefined,
@@ -633,21 +619,32 @@ async function submitCapture(submitBtn) {
     if (!app.isSessionCurrent(epoch)) return;
     app.announceStatus(`Captura recusada: ${err.message}`, "error");
   } finally {
-    submitBtn?.removeAttribute("aria-busy");
     releaseLiveRefresh();
   }
 }
 
-async function submitSearch() {
-  const query = document.getElementById("search-query").value.trim();
+let searchTurn = 0;
+
+/** Also makes an answer that is still on its way late. */
+function clearSearch() {
+  searchTurn += 1;
+  for (const id of ["search-results-list", "relembra-results-list"])
+    document.getElementById(id).replaceChildren();
+  for (const id of ["search-count", "memory-count"]) setCount(id, 0);
+}
+
+async function submitSearch({ scope, mode, freshness, ...values }) {
+  const query = values.query.trim();
   if (!query) {
     setFieldError("search-query", "err-search-query", "Digite o que procura.");
     document.getElementById("search-query")?.focus();
     return;
   }
   setFieldError("search-query", "err-search-query", null);
-  const scopeVal = document.getElementById("search-scope")?.value || "";
   const epoch = app.epoch();
+  clearSearch();
+  const turn = searchTurn;
+  const isLatest = () => turn === searchTurn && app.isSessionCurrent(epoch);
   document.getElementById("search-results-list")?.replaceChildren(skeleton(), skeleton());
   document.getElementById("relembra-results-list")?.replaceChildren(skeleton());
   try {
@@ -656,21 +653,21 @@ async function submitSearch() {
         method: "POST",
         body: JSON.stringify({
           query,
-          ...(scopeVal ? { scopes: [scopeVal] } : {}),
-          mode: document.getElementById("search-mode").value,
-          freshness: document.getElementById("search-freshness").value,
+          ...(scope ? { scopes: [scope] } : {}),
+          mode,
+          freshness,
         }),
       }),
       app.apiFetch("/api/relembra/find", {
         method: "POST",
         body: JSON.stringify({
           query,
-          ...(scopeVal ? { scope: scopeVal } : {}),
+          ...(scope ? { scope } : {}),
           includeText: false,
         }),
       }),
     ]);
-    if (!app.isSessionCurrent(epoch)) return;
+    if (!isLatest()) return;
     renderSearchHits(res);
     renderRelembraHits(memRes);
     const memCount = Array.isArray(memRes?.results) ? memRes.results.length : 0;
@@ -678,16 +675,13 @@ async function submitSearch() {
       `${res.abstained ? "Sem evidência suficiente no acervo" : `${count(res.hits.length, "trecho", "trechos")} no acervo`} · ${count(memCount, "memória curada", "memórias curadas")}.`,
     );
   } catch (err) {
-    if (!app.isSessionCurrent(epoch)) return;
-    document.getElementById("search-results-list")?.replaceChildren();
-    document.getElementById("relembra-results-list")?.replaceChildren();
+    if (!isLatest()) return;
+    clearSearch();
     app.announceStatus(`Erro na pesquisa: ${err.message}`, "error");
   }
 }
 
-async function runEvaluation(btn) {
-  if (btn.getAttribute("aria-busy") === "true") return;
-  btn.setAttribute("aria-busy", "true");
+async function runEvaluation() {
   const epoch = app.epoch();
   app.announceStatus("Executando a suíte de 40 perguntas em 13 categorias…");
   try {
@@ -702,8 +696,6 @@ async function runEvaluation(btn) {
   } catch (err) {
     if (!app.isSessionCurrent(epoch)) return;
     app.announceStatus(`A avaliação falhou: ${err.message}`, "error");
-  } finally {
-    btn.removeAttribute("aria-busy");
   }
 }
 
@@ -715,6 +707,7 @@ function reset() {
   setFieldError("purge-token-input", "err-purge-token", null);
   zoomDialog.close();
   purgeDialog.close();
+  clearSearch();
   renderEvalMetrics(null);
 }
 

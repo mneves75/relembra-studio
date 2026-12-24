@@ -632,14 +632,14 @@
                 <button type="button" class="btn-primary" id="btn-run-eval">Executar avaliação</button>
               </div>
               <div id="eval-summary" class="metrics-strip">
-                <div class="metric-box"><span class="metric-label">Perguntas</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Acerto do Hub</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Baseline grep</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Precisão de citação</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Abstenção F1</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Injeções executadas</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">Vazamentos clean-room</span><span class="metric-value">–</span></div>
-                <div class="metric-box"><span class="metric-label">McNemar p</span><span class="metric-value">–</span></div>
+                <div class="metric-box"><span class="metric-label">Perguntas</span><span class="metric-value" data-metric="totalQuestions">–</span></div>
+                <div class="metric-box"><span class="metric-label">Acerto do Hub</span><span class="metric-value" data-metric="bm25Accuracy">–</span></div>
+                <div class="metric-box"><span class="metric-label">Baseline grep</span><span class="metric-value" data-metric="grepAccuracy">–</span></div>
+                <div class="metric-box"><span class="metric-label">Precisão de citação</span><span class="metric-value" data-metric="citationPrecision">–</span></div>
+                <div class="metric-box"><span class="metric-label">Abstenção F1</span><span class="metric-value" data-metric="abstentionF1">–</span></div>
+                <div class="metric-box"><span class="metric-label">Injeções executadas</span><span class="metric-value" data-metric="camelInjectionsExecuted">–</span></div>
+                <div class="metric-box"><span class="metric-label">Vazamentos clean-room</span><span class="metric-value" data-metric="cleanRoomLeaks">–</span></div>
+                <div class="metric-box"><span class="metric-label">McNemar p</span><span class="metric-value" data-metric="mcnemarPValue">–</span></div>
               </div>
               <div class="card table-wrap">
                 <table class="data-table">

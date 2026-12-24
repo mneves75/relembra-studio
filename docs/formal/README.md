@@ -35,8 +35,8 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | DocumentWorkflow | One living document path, direct puts, draft proposals, owner publish/discard, forward rollback | 48 / 31 | 6 | Draft visible in search (`DraftNeverInSearch`); double publish (`NoDoublePublish`); stale-base publish (`NoSilentStaleOverwrite`) |
 | SitePreferences | Two-state theme pin vs OS shifts + query > storage > browser language precedence (`src/site/logic.ts`, `site/assets/boot.js`, `src/ui/theme-init.js`) | 540 / 108 | 3 | Buggy OS handler clears explicit pin (`NoUnexpectedClear`, exit 13); click desyncs `htmlLang` from query/storage (`LangMatchesPrecedence`, exit 12) |
 | SiteSimulator | Client-side second-brain simulator capture, draft isolation, agent scope boundary & owner-only actions (`src/site/logic.ts`) | 204 / 40 | 6 | Agent promotes candidate (`NoAgentPromote`, exit 13); draft leaks into keyword search (`DraftNeverInSearch`, exit 12) |
-| LiveStream | One resource, three writes, two faults: a dropped stream, a failed read, or a restart that can also find the clock set back | 1,114,608 / 249,333 | 25 | Ignore the snapshot number, restart the count, or trust a read from before the clock went back: the page stays stale (`NoLostUpdate`). Trust the last number while disconnected: an area opens without asking (`OfflineShowReads`, exit 13) |
-| LiveStream, not the owner | The same page for an agent or a member, who is not told about writes of unknown scope | 1,401,015 / 290,115 | 24 | Give its reads a number: an area opens without asking (`OpenReads`, exit 13) |
+| LiveStream | One resource, three writes, two faults: a dropped stream, a failed read, or a restart that counts from one again while an old answer is still on its way | 579,577 / 138,787 | 21 | Ignore the snapshot number, or compare numbers of two runs: the page stays stale (`NoLostUpdate`). Trust the last number while disconnected: an area opens without asking (`OfflineShowReads`, exit 13) |
+| LiveStream, not the owner | The same page for an agent or a member, who is not told about writes of unknown scope | 1,053,806 / 234,524 | 20 | Give its reads a number: an area opens without asking (`OpenReads`, exit 13) |
 
 [TLA-ts](https://tla-ts.com/llms.txt) 0.0.21 is a second, independent checker. It gave the same
 verdict for all 11 models and their controls. It also explored the TypeScript of the theme toggle
@@ -51,8 +51,8 @@ exercise a second writer after the first inbox response and before the badge res
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
-LiveStream does cover dropped connections, failed reads and server restarts. It assumes that no
-read is in flight across a restart that also finds the clock set back.
+LiveStream does cover dropped connections, failed reads, server restarts and answers that arrive
+from an earlier run.
 The panel model counts shared navigation badges as visible. The fact model abstracts orphan
 redaction as one atomic recovery step and ends before physical deletion.
 The other flows below have implementation checks or tests only.

@@ -181,7 +181,8 @@ export function extractPagesFromPdfBuffer(
 
   if (latin.includes("%PDF-")) {
     let pos = 0;
-    let pageNum = 1;
+    let pageNumber = 0;
+    let streamEnd = -1;
     let blocks = 0;
     while (pos < latin.length && blocks < MAX_PDF_BT_BLOCKS) {
       const btIdx = latin.indexOf("BT", pos);
@@ -203,10 +204,17 @@ export function extractPagesFromPdfBuffer(
       }
       if (etIdx === -1) break;
       blocks += 1;
-      const pageText = extractTextFromBtBlock(latin, btIdx + 2, etIdx);
-      if (pageText !== "") {
-        pages.push({ pageNumber: pageNum, text: pageText });
-        pageNum += 1;
+      // Each content stream is taken as one page, however many text blocks it holds.
+      if (btIdx > streamEnd) {
+        pageNumber += 1;
+        const end = latin.indexOf("endstream", btIdx);
+        streamEnd = end === -1 ? latin.length : end;
+      }
+      const text = extractTextFromBtBlock(latin, btIdx + 2, etIdx);
+      const page = pages.at(-1);
+      if (text !== "") {
+        if (page?.pageNumber === pageNumber) page.text += ` ${text}`;
+        else pages.push({ pageNumber, text });
       }
       pos = etIdx + 2;
     }
@@ -214,12 +222,15 @@ export function extractPagesFromPdfBuffer(
   }
 
   // Fallback for form-feed delimited text or raw UTF-8 text exports
-  const utf8 = bounded.toString("utf8").replace(/\r\n?/g, "\n").trim();
-  const ffPages = utf8
+  return splitTextPages(bounded.toString("utf8").replace(/\r\n?/g, "\n"));
+}
+
+/** Blank pages are left out but still count, so a citation keeps the page of the document. */
+function splitTextPages(text: string) {
+  return text
     .split("\f")
-    .map((p) => p.trim())
-    .filter(Boolean);
-  return ffPages.map((text, idx) => ({ pageNumber: idx + 1, text }));
+    .map((page, idx) => ({ pageNumber: idx + 1, text: page.trim() }))
+    .filter((page) => page.text !== "");
 }
 
 export async function extractPdfArtifact(input: {
@@ -250,11 +261,7 @@ export async function extractPdfArtifact(input: {
       timeoutMs: 45_000,
     });
     if (res.code === 0 && res.stdout.trim() !== "") {
-      const split = res.stdout
-        .split("\f")
-        .map((t) => t.trim())
-        .filter(Boolean);
-      pages = split.map((text, idx) => ({ pageNumber: idx + 1, text }));
+      pages = splitTextPages(res.stdout);
       extractorUsed = "docling";
     }
   } else if (input.filePath && input.runtime?.pdfBytes === undefined && !input.rawBytes) {
@@ -271,11 +278,7 @@ export async function extractPdfArtifact(input: {
         },
       );
       if (res.code === 0 && res.stdout.trim() !== "") {
-        pages = res.stdout
-          .split("\f")
-          .map((t) => t.trim())
-          .filter(Boolean)
-          .map((text, idx) => ({ pageNumber: idx + 1, text }));
+        pages = splitTextPages(res.stdout);
       }
     }
   }

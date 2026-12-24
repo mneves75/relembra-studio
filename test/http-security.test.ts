@@ -404,7 +404,7 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           expect(ownerSseData).toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).not.toContain(ownerIngestBody.job.taskId);
           expect(agentSseData).toContain(agentIngestBody.job.taskId);
-          expect(signalData).toMatch(/^id: \d+\nevent: snapshot\ndata: null\n\n/);
+          expect(signalData).toMatch(/^id: \w+\.\d+\nevent: snapshot\ndata: null\n\n/);
           expect(signalData).toContain("event: upsert\ndata: null\n\n");
           const eventsIn = (text: string) => text.match(/^event:/gm)?.length ?? 0;
           expect(eventsIn(signalData)).toBe(eventsIn(ownerSseData) + 1);
@@ -413,16 +413,16 @@ describe("Relembra Studio Step 4: HTTP Security, SSE Parity & One-Shot Tickets",
           const agentEvents = eventsIn(agentSseData);
           expect(eventsIn(agentSignalData)).toBe(agentEvents);
           for (const stream of [agentSseData, agentSignalData])
-            expect(Array.from(stream.matchAll(/^id: (\d+)$/gm), ([, id]) => Number(id))).toEqual(
-              Array.from({ length: agentEvents }, (_, index) => index + 1),
-            );
+            expect(
+              Array.from(stream.matchAll(/^id: \w+\.(\d+)$/gm), ([, id]) => Number(id)),
+            ).toEqual(Array.from({ length: agentEvents }, (_, index) => index + 1));
           const numberFor = async (bearer: string) =>
             (
               await fetch(`${srv.url}/api/inbox`, {
                 headers: { Authorization: `Bearer ${bearer}` },
               })
             ).headers.get("x-event-seq");
-          expect(await numberFor(token)).toMatch(/^\d+$/);
+          expect(await numberFor(token)).toMatch(/^\w+\.\d+$/);
           expect(await numberFor(agentToken)).toBeNull();
           expect(signalData.length).toBeLessThan(ownerSseData.length / 2);
 

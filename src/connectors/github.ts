@@ -859,6 +859,14 @@ export async function checkArtifactFreshness(
         ).run(now, res.status, art.id);
         return { artifactId: art.id, freshnessStatus: "unreachable", changed: true };
       }
+      if (art.modality === "video") {
+        // The snapshot is the transcript, so the page behind the link says only that it is there.
+        const freshnessStatus = res.status < 400 ? "fresh" : "unreachable";
+        db.prepare(
+          "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = ? WHERE id = ?",
+        ).run(now, res.status, freshnessStatus, art.id);
+        return { artifactId: art.id, freshnessStatus, changed: false };
+      }
       const nextSha = sha256Hex(res.body);
       const changed = art.snapshotSha256 !== null ? nextSha !== art.snapshotSha256 : true;
       const nextStatus = changed ? "stale" : "fresh";

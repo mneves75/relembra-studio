@@ -30,16 +30,26 @@ export function makeButton(label, cls, onClick) {
   btn.type = "button";
   btn.className = cls;
   btn.textContent = label;
-  btn.addEventListener("click", async () => {
-    if (btn.getAttribute("aria-busy") === "true") return;
-    btn.setAttribute("aria-busy", "true");
-    try {
-      await onClick();
-    } finally {
-      btn.removeAttribute("aria-busy");
-    }
-  });
+  btn.addEventListener("click", () => whileBusy(btn, onClick));
   return btn;
+}
+
+const busyTurn = new WeakMap();
+
+/**
+ * Marks the button until `work` ends, and ignores it meanwhile. Signing out clears every mark, so
+ * work of the previous session must not clear the mark of the next one.
+ */
+export async function whileBusy(btn, work) {
+  if (btn.getAttribute("aria-busy") === "true") return;
+  const turn = {};
+  busyTurn.set(btn, turn);
+  btn.setAttribute("aria-busy", "true");
+  try {
+    await work();
+  } finally {
+    if (busyTurn.get(btn) === turn) btn.removeAttribute("aria-busy");
+  }
 }
 
 export const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;

@@ -19,11 +19,12 @@ import {
   setText,
   shortDate,
   skeleton,
+  whileBusy,
 } from "./dom.js";
 import { startLiveStream } from "./live-stream.js";
 import { connectPreferences } from "./preferences.js";
 import { handoffTokenFromHash, isLoopbackHost, isTokenAllowedOnHost } from "./session-handoff.js";
-import { loadSnapshot } from "./snapshot.js";
+import { loadSnapshot, parseMark } from "./snapshot.js";
 
 const STORAGE_TOKEN_KEY = "studio-bearer-token";
 
@@ -134,7 +135,7 @@ async function requestJson(path, options = {}) {
   if (!res.ok) {
     throw new Error((parsed && (parsed.message || parsed.error)) || `HTTP ${res.status}`);
   }
-  return { body: parsed, seq: Number(res.headers.get("X-Event-Seq")) };
+  return { body: parsed, mark: parseMark(res.headers.get("X-Event-Seq")) };
 }
 
 // ---------------------------------------------------------------- Roles
@@ -333,7 +334,11 @@ function loadPanels() {
   return panelsLoading;
 }
 
-const lazyLoader = (name) => async (read) => (await loadPanels())[name](read);
+const lazyLoader = (name) => async (read) => {
+  const epoch = sessionEpoch;
+  const panel = await loadPanels();
+  if (isSessionCurrent(epoch)) await panel[name](read);
+};
 const loadFacts = lazyLoader("loadFacts");
 
 /** Runs a panel action, unless the session changed while its code was downloading. */
@@ -347,23 +352,30 @@ function runPanelAction(errPrefix, call) {
 const openZoom = (query) =>
   runPanelAction("Não foi possível abrir a evidência", (panel) => panel.openZoom(query));
 
-// The listeners live here so a form sent before the module arrives never submits natively.
-for (const [formId, action] of [
-  ["ingest-form", "submitCapture"],
-  ["search-form", "submitSearch"],
-]) {
+/**
+ * The listener lives here so a form sent before the module arrives never submits natively. The
+ * values are read at once: what the person types during the download belongs to the next send.
+ */
+function onSubmit(formId, action, send) {
   const form = document.getElementById(formId);
-  form?.addEventListener("submit", (ev) => {
+  form.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    // Not every submit names its button, and the button carries the busy mark.
-    const button = form.querySelector("button[type=submit]");
-    void runPanelAction("Não foi possível enviar", (panel) => panel[action](button));
+    const values = Object.fromEntries(new FormData(form));
+    void send(form.querySelector("[type=submit]"), () =>
+      runPanelAction("Não foi possível enviar", (panel) => panel[action](values)),
+    );
   });
 }
-document.getElementById("btn-run-eval")?.addEventListener("click", (ev) => {
-  const btn = ev.currentTarget;
-  void runPanelAction("A avaliação falhou", (panel) => panel.runEvaluation(btn));
-});
+onSubmit("ingest-form", "submitCapture", whileBusy);
+// A new search replaces the one still running.
+onSubmit("search-form", "submitSearch", (_button, search) => search());
+document
+  .getElementById("btn-run-eval")
+  ?.addEventListener("click", (ev) =>
+    whileBusy(ev.currentTarget, () =>
+      runPanelAction("A avaliação falhou", (panel) => panel.runEvaluation()),
+    ),
+  );
 
 // ---------------------------------------------------------------- Visão geral
 function greeting() {
@@ -666,6 +678,12 @@ const panelLoaders = {
 const refreshing = new Map();
 const coveredThrough = new Map();
 
+/** The last event this resource includes, or 0 when its number comes from another server run. */
+function coverage(load) {
+  const mark = coveredThrough.get(load);
+  return mark?.run === knownRun ? mark.seq : 0;
+}
+
 // The overview request leaves together with /api/me; the first overview render takes its response.
 let earlyOverview = null;
 
@@ -689,8 +707,8 @@ async function refreshResource(load, epoch) {
       do {
         state.dirty = false;
         try {
-          const seq = await loadSnapshot(load, readSnapshot);
-          if (isSessionCurrent(epoch)) coveredThrough.set(load, seq);
+          const mark = await loadSnapshot(load, readSnapshot);
+          if (isSessionCurrent(epoch)) coveredThrough.set(load, mark);
         } catch (err) {
           // A queued refresh supersedes this failed snapshot.
           if (!state.dirty) throw err;
@@ -711,9 +729,7 @@ async function refreshVisible(updateBadges = false, seq = Infinity) {
   const loaders = new Set(panelLoaders[panel.id]);
   if (updateBadges) loaders.add(loadOverview);
   const results = await Promise.allSettled(
-    [...loaders]
-      .filter((load) => (coveredThrough.get(load) ?? 0) < seq)
-      .map((load) => refreshResource(load, epoch)),
+    [...loaders].filter((load) => coverage(load) < seq).map((load) => refreshResource(load, epoch)),
   );
   if (!isSessionCurrent(epoch)) return;
   const failed = results.filter((r) => r.status === "rejected");
@@ -771,6 +787,7 @@ let pendingSeq = 0;
 let refreshHeld = false;
 /** Last event number heard. While the stream is down, no reading counts as current. */
 let knownSeq = Infinity;
+let knownRun = "";
 
 function showStreamState(state) {
   // A reconnection attempt keeps the last label instead of flickering between two.
@@ -825,18 +842,15 @@ function openLiveStream(epoch) {
         if (currentPrincipal && isSessionCurrent(epoch))
           endSession("Sessão encerrada: o token expirou ou foi revogado.");
       },
-      onProgress(seq) {
-        if (knownSeq === Infinity) forgetReadsAfter(seq);
+      onProgress({ run, seq }) {
+        // A restarted server counts from the start again.
+        if (run !== knownRun) pendingSeq = 0;
+        knownRun = run;
         knownSeq = seq;
         scheduleRefresh(seq);
       },
     });
   });
-}
-
-/** No read is ahead of its server. Such a read predates a restart that found the clock set back. */
-function forgetReadsAfter(seq) {
-  for (const [load, covered] of coveredThrough) if (covered > seq) coveredThrough.delete(load);
 }
 
 window.addEventListener("online", () => liveStream?.retryNow());
@@ -857,6 +871,8 @@ function clearProtectedViews() {
   liveStream?.close();
   liveStream = null;
   showStreamState("offline");
+  for (const btn of document.querySelectorAll("button[aria-busy]"))
+    btn.removeAttribute("aria-busy");
   for (const id of [
     "jobs-tbody",
     "artifacts-tbody",

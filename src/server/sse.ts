@@ -35,18 +35,19 @@ export class SseBroker {
   private readonly heartbeat: ReturnType<typeof setInterval>;
   private readonly beforePublish: (() => void) | undefined;
   /**
-   * Starts at the clock so numbers keep growing across restarts, and a page that reconnects can
-   * compare them with what it already read. If the clock went back, the page sees a lower number
-   * and reads again. See LiveStream in docs/formal/README.md.
+   * Counts events since this server started. Numbers of two runs say nothing about each other, so
+   * each one is sent with its run and a page compares only numbers of the same run. See LiveStream
+   * in docs/formal/README.md.
    *
    * It counts every scope, so only the owner sees it. Anyone else could tell from the gaps that
    * others were active: their streams number their own frames, and their reads carry no number.
    */
-  private seq = Date.now();
+  private seq = 1;
+  private readonly run = randomUUID().slice(0, 8);
 
   /** The number a read may carry. A page without one never takes an earlier read for current. */
-  seqFor(principal: StudioPrincipal): number | undefined {
-    return isStudioOwner(principal) ? this.seq : undefined;
+  seqFor(principal: StudioPrincipal): string | undefined {
+    return isStudioOwner(principal) ? `${this.run}.${this.seq}` : undefined;
   }
 
   constructor(options: SseBrokerOptions = {}) {
@@ -176,7 +177,7 @@ export class SseBroker {
 
   private sendRaw(client: SseClient, event: string, data: unknown): void {
     client.frames++;
-    const id = this.seqFor(client.principal) ?? client.frames;
+    const id = this.seqFor(client.principal) ?? `${this.run}.${client.frames}`;
     try {
       client.res.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     } catch {

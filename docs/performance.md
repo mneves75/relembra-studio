@@ -13,7 +13,7 @@ with 100 sources.
 | Panel code after the first render, bytes | 0 | 6,247 | |
 | Every area once, requests | 26 | 22 | -4 |
 | Every area once, bytes | 66,962 | 61,721 | -8% |
-| Reopening an area that nothing changed, requests | 1 or more | 0 | |
+| Reopening Overview, Capture or Dossiers when nothing changed, requests | 1 or more | 0 | |
 | Manual, requests | 5 | 1 | -4 |
 | Manual, bytes | 24,405 | 19,600 | -20% |
 
@@ -50,6 +50,19 @@ that is arriving in pieces. The check stops the HTML at 56 points across pages a
 none of them moves the page afterwards. A control without the fix must still move it.
 
 Text rendered after the page loads stays in Portuguese in the English console.
+
+### Work on the server
+
+One search that returns 15 references, and one export of 30 documents with 20 revisions each, on
+the same machine and data:
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Search | 10.3 ms | 7.8 ms |
+| Markdown export | 28.4 ms | 15.5 ms |
+
+A search committed up to 16 times, and each commit waits for the disk. An export read every old
+revision to use the latest.
 
 ## 0.10.0 console, public guide & complexity
 

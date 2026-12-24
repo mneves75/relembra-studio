@@ -421,8 +421,14 @@
             <p>
               O Studio percorre quatro estados: remove e compacta o banco (<code>VACUUM</code>), redige o que estava na memória
               curada, destrói o conteúdo no cofre e trunca o registro de escrita (WAL). O recibo final mostra o estado alcançado.
-              Se o processo for interrompido, ele retoma de onde parou.
             </p>
+            <h3 id="apagamento-incompleto">Apagamento incompleto</h3>
+            <p>
+              Se outro programa segurar o banco ou o processo parar no meio, o artefato sai do acervo, mas ainda pode haver
+              cópia no disco. Feche os outros programas que usam o banco e, com o <code>serve</code> no ar, retome:
+            </p>
+            <pre><code>curl -X POST -H "Authorization: Bearer TOKEN_DO_DONO" http://127.0.0.1:4318/api/purge/resume</code></pre>
+            <p>Terminou quando a resposta traz <code>"remainingPartial":0</code>.</p>
           </section>
 
           <section id="papeis" class="doc-section">

@@ -20,9 +20,6 @@ import {
   evaluateCapture,
   type Principal,
   type SimRecord,
-  type StoredTheme,
-  type ThemeScheme,
-  toggleTheme,
   visibleSimRecords,
 } from "../src/site/logic.js";
 import type { StudioPrincipal } from "../src/types.js";
@@ -806,6 +803,8 @@ test("a panel covers exactly the events included by every successful read", asyn
   for (let i = 0; i < 128; i++) {
     const revisions = Array.from({ length: 1 + pick(4) }, () => pick(10));
     const event = 1 + pick(9);
+    // A server can restart between two reads of one panel.
+    const runs = revisions.map(() => (pick(8) ? "a" : "b"));
     const covered = await loadSnapshot(
       async (read) => {
         const bodies = await Promise.all(revisions.map((_, k) => read(String(k))));
@@ -814,10 +813,11 @@ test("a panel covers exactly the events included by every successful read", asyn
       async (path) => {
         const seq = revisions[Number(path)] ?? 0;
         if (pick(2)) await Promise.resolve();
-        return { seq, body: seq };
+        return { mark: { run: runs[Number(path)] ?? "", seq }, body: seq };
       },
     );
-    expect(covered >= event).toBe(revisions.every((seq) => seq >= event));
+    const coversEvent = covered?.run === "a" && covered.seq >= event;
+    expect(coversEvent).toBe(revisions.every((seq, k) => seq >= event && runs[k] === "a"));
   }
   await expect(
     loadSnapshot(
@@ -826,7 +826,7 @@ test("a panel covers exactly the events included by every successful read", asyn
       },
       async (path) => {
         if (path === "missing") throw new Error("incomplete panel");
-        return { seq: 7, body: null };
+        return { mark: { run: "a", seq: 7 }, body: null };
       },
     ),
   ).rejects.toThrow("incomplete panel");
@@ -836,8 +836,9 @@ test("LiveStream: the page learns the last event number across drops, errors and
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   for (let seed = 0; seed < 60; seed++) {
     const next = samples(seed);
-    let seq = 1_000;
-    let learned = 0;
+    let run = 1;
+    let seq = 1;
+    let learned = "";
     let opened = 0;
     let refuse = false;
     let wire: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -859,12 +860,12 @@ test("LiveStream: the page learns the last event number across drops, errors and
             wire = controller;
           },
         });
-        send(`id: ${seq}\nevent: snapshot\ndata: null\n\n`);
+        send(`id: run${run}.${seq}\nevent: snapshot\ndata: null\n\n`);
         return new Response(body);
       },
       onState: (state) => void states.push(state),
-      onProgress(n) {
-        learned = Math.max(learned, n);
+      onProgress(mark) {
+        learned = `${mark.run}.${mark.seq}`;
       },
     });
     const drop = () => {
@@ -881,18 +882,23 @@ test("LiveStream: the page learns the last event number across drops, errors and
     await reconnect();
     for (let step = 0; step < 12; step++) {
       const action = next(4);
-      if (action === 0) drop();
-      else if (action === 1) send(": ping\n\n");
+      if (action === 0) {
+        drop();
+        if (next(2)) {
+          run += 1;
+          seq = 1;
+        }
+      } else if (action === 1) send(": ping\n\n");
       else {
         seq += 1;
-        send(`id: ${seq}\nevent: upsert\ndata: null\n\n`);
+        send(`id: run${run}.${seq}\nevent: upsert\ndata: null\n\n`);
       }
       if (next(2)) await tick();
     }
     await tick();
     await reconnect();
     await tick();
-    expect({ seed, learned }).toEqual({ seed, learned: seq });
+    expect({ seed, learned }).toEqual({ seed, learned: `run${run}.${seq}` });
 
     // A refused credential ends the stream: no state after it and no further request.
     refuse = true;
@@ -1046,7 +1052,7 @@ function bootLang(
   return documentElement.lang;
 }
 
-test("SitePreferences keeps query > storage > browser precedence and pins across OS flips", () => {
+test("SitePreferences keeps query > storage > browser precedence", () => {
   const next = samples(0x517e);
   const queries = [null, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
   const storedLangs = [null, "", "pt-BR", "en", "de"];
@@ -1080,26 +1086,6 @@ test("SitePreferences keeps query > storage > browser precedence and pins across
         ...input,
         lang: expected,
       });
-    }
-  }
-
-  let storedTheme: StoredTheme = null;
-  let systemTheme: ThemeScheme = "light";
-  let metaContent: "light dark" | ThemeScheme = "light dark";
-  for (let i = 0; i < 200; i++) {
-    if (next(2) === 0) {
-      const res = toggleTheme(storedTheme, systemTheme);
-      storedTheme = res.storedTheme;
-      metaContent = res.metaContent;
-    } else {
-      const prevStored = storedTheme;
-      systemTheme = systemTheme === "dark" ? "light" : "dark";
-      // OS flips never clear an explicit user pin.
-      expect(storedTheme).toBe(prevStored);
-    }
-    expect(metaContent).toBe(storedTheme ?? "light dark");
-    if (storedTheme !== null) {
-      expect(metaContent).toBe(storedTheme);
     }
   }
 });
