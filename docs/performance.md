@@ -9,13 +9,13 @@ with 100 sources.
 | | 0.10.0 | 0.11.0 | Change |
 | --- | ---: | ---: | ---: |
 | First render, requests | 7 | 4 | -3 |
-| First render, bytes | 32,542 | 25,531 | -22% |
-| Panel code after the first render, bytes | 0 | 6,247 | |
+| First render, bytes | 32,542 | 25,716 | -21% |
+| Panel code after the first render, bytes | 0 | 6,240 | |
 | Every area once, requests | 26 | 22 | -4 |
-| Every area once, bytes | 66,962 | 61,721 | -8% |
+| Every area once, bytes | 66,962 | 62,019 | -7% |
 | Reopening Overview, Capture or Dossiers when nothing changed, requests | 1 or more | 0 | |
 | Manual, requests | 5 | 1 | -4 |
-| Manual, bytes | 24,405 | 19,600 | -20% |
+| Manual, bytes | 24,405 | 19,663 | -19% |
 
 Time comes from 12 alternating pairs of both builds on one machine, because separate runs on a
 shared host differ more than the builds do. The new build was faster in all 12.

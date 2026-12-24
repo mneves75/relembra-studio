@@ -21,7 +21,7 @@ The console starts from one document, keeps its live updates after a dropped con
 
 ### Changed
 
-- The first render needs 4 requests instead of 7 and 22% fewer bytes. Panel code loads after it. For the connected owner, Overview, Capture and Dossiers open again without a request when nothing changed.
+- The first render needs 4 requests instead of 7 and 21% fewer bytes. Panel code loads after it. For the connected owner, Overview, Capture and Dossiers open again without a request when nothing changed.
 - Pages reconnect to the live stream on their own and read only what they missed.
 - Every pressed control answers, with reduced motion too. Tabs and the manual index switch at once, and dialogs close faster than they open.
 - CI runs tests, console and guide as three jobs.
