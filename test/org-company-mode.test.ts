@@ -79,8 +79,6 @@ function seedDoc(
     scope,
     rawSubmittedRef: `file:///acervo/${slug}.md`,
     whySaved: "Documento semente do acervo corporativo de teste",
-    extractorUsed: payload.extractorUsed,
-    ssrfPolicyOk: true,
   });
 }
 
@@ -814,9 +812,7 @@ describe("Relembra Studio company mode: member directory, per-person access and 
           expect(
             (reopened.db.prepare("SELECT count(*) AS n FROM artifact").get() as { n: number }).n,
           ).toBe(1);
-          const integrity = reopened.checkIntegrity();
-          expect(integrity.dbOk && integrity.ftsOk).toBe(true);
-          expect(integrity.foreignKeys).toBe(1);
+          expect(reopened.checkIntegrity()).toEqual({ dbOk: true, ftsOk: true });
 
           const ana = org.addMember({ email: "Ana@Empresa.Test", displayName: "Ana" });
           expect(ana.email).toBe("ana@empresa.test");

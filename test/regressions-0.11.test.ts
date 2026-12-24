@@ -1,60 +1,70 @@
 // Defects found by the 0.11.0 audit. Each test failed before its fix.
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OpConflictError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
-import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
-import { createStudioHub, type StudioHub } from "../src/db/hub.js";
-import { importDirectoryToStudio } from "../src/docs/sync.js";
+import { importDirectoryToStudio } from "../src/docs/import.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
-import type { StudioPrincipal } from "../src/types.js";
+import { openLibrary, principal, type TestLibrary, withDir, withLibrary } from "./support.js";
 
 const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli", "main.js");
 const scope = "research/global";
 const whySaved = "Keep this synthetic fixture for a regression";
-const owner: StudioPrincipal = {
-  id: "owner",
-  readable: [scope],
-  writable: [scope],
-  owned: [scope],
-  promotable: [scope],
-  pinnable: [scope],
-  actorKind: "human",
-  trustCeiling: "owner",
-  cleanRoomMode: "standard",
-  provenance: { agent: "test", harness: "test", model: "test", host: "local" },
+const owner = principal("owner", [scope]);
+
+interface Studio extends TestLibrary {
+  readonly runner: IngestJobRunner;
+  /** Runs `action` right after the cleanup of the log with this number, counted from now. */
+  onCleanup(number: number, action: () => void): void;
+}
+
+const withStudio = (run: (studio: Studio) => Promise<void> | void) =>
+  withLibrary((library) => {
+    const { hub, studioDb } = library;
+    const truncate = studioDb.walCheckpointTruncate;
+    const onCleanup = (number: number, action: () => void) => {
+      let calls = 0;
+      studioDb.walCheckpointTruncate = () => {
+        const result = truncate();
+        calls += 1;
+        if (calls === number) action();
+        return result;
+      };
+    };
+    return run({ ...library, runner: new IngestJobRunner({ hub }), onCleanup });
+  });
+
+const diskFull = () => {
+  throw new Error("disk full");
 };
 
-async function withStudio(
-  run: (studio: {
-    readonly dir: string;
-    readonly hub: StudioHub;
-    readonly runner: IngestJobRunner;
-    readonly studioDb: StudioDatabase;
-  }) => Promise<void>,
-) {
-  const dir = mkdtempSync(join(tmpdir(), "studio-regression-"));
-  const studioDb = openStudioDatabase({
-    dbPath: join(dir, "studio.db"),
-    vaultDir: join(dir, "vault"),
-  });
-  try {
-    const hub = createStudioHub({ studioDb });
-    await run({ dir, hub, studioDb, runner: new IngestJobRunner({ hub }) });
-  } finally {
-    await studioDb.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+const refuseWrites = ({ studioDb }: Studio, change: string) =>
+  studioDb.db.exec(
+    `CREATE TRIGGER refuse_writes BEFORE ${change} BEGIN SELECT RAISE(ABORT, 'write refused'); END`,
+  );
+
+/** Saves a note and plans its purge. */
+async function planned({ hub, runner }: Studio, opId: string) {
+  const text = `Text to erase ${opId}`;
+  const { artifact } = await runner.submitAndWait(owner, { scope, opId, text, whySaved });
+  if (!artifact) throw new Error("expected a note");
+  const { confirmToken } = hub.planPurge(owner, artifact.id);
+  return { artifact, purge: () => hub.executePurge(owner, artifact.id, confirmToken) };
 }
+
+const outcomesOf = ({ studioDb }: Studio, eventType: string) =>
+  studioDb.db
+    .prepare("SELECT outcome FROM security_audit_event WHERE event_type = ? ORDER BY rowid")
+    .all(eventType)
+    .map((row) => row["outcome"]);
 
 /** A Studio server and one owner session that can read the event number. */
 async function withServer(
-  { hub }: { readonly hub: StudioHub },
+  { hub }: Studio,
   run: (
     call: (path: string, body?: unknown) => Promise<{ status: number; run: string; seq: number }>,
   ) => Promise<void>,
@@ -80,7 +90,7 @@ async function withServer(
 }
 
 test("an opId that proposed a draft cannot report a direct write as saved", () =>
-  withStudio(async ({ hub, runner }) => {
+  withStudio(({ hub, runner }) => {
     const request = { scope, opId: "same", docPath: "guide.md", text: "Proposed text", whySaved };
     hub.proposeDocumentDraft(owner, { ...request, title: "Guide" });
     expect(() => runner.submitAsync(owner, { ...request, text: "Published text" })).toThrow(
@@ -90,7 +100,7 @@ test("an opId that proposed a draft cannot report a direct write as saved", () =
   }));
 
 test("a URL sent together with a text is refused", () =>
-  withStudio(async ({ runner }) => {
+  withStudio(({ runner }) => {
     // The schema refuses to complete a job that has a URL nobody fetched.
     expect(() =>
       runner.submitAsync(owner, {
@@ -118,7 +128,7 @@ test("every state a job goes through is announced", () =>
   }));
 
 test("an upload of exactly 4 MiB reaches the content checks", () =>
-  withStudio(async ({ runner }) => {
+  withStudio(({ runner }) => {
     const upload = (bytes: number) => () =>
       runner.submitAsync(owner, {
         scope,
@@ -131,16 +141,12 @@ test("an upload of exactly 4 MiB reaches the content checks", () =>
     expect(upload(4 * 1024 * 1024 + 1)).toThrow("4 MiB limit");
   }));
 
-test("the stdio server finishes accepted captures before it exits", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "studio-stdio-"));
-  const dbPath = join(dir, "studio.db");
-  const vaultDir = join(dir, "vault");
-  try {
-    const child = spawn(
-      process.execPath,
-      [cliPath, "mcp", "--scope", scope, "--db", dbPath, "--vault", vaultDir],
-      { stdio: ["pipe", "ignore", "inherit"] },
-    );
+test("the stdio server finishes accepted captures before it exits", () =>
+  withDir(async (dir) => {
+    const paths = ["--db", join(dir, "studio.db"), "--vault", join(dir, "vault")];
+    const child = spawn(process.execPath, [cliPath, "mcp", "--scope", scope, ...paths], {
+      stdio: ["pipe", "ignore", "inherit"],
+    });
     child.stdin.end(
       `${JSON.stringify({
         jsonrpc: "2.0",
@@ -153,17 +159,11 @@ test("the stdio server finishes accepted captures before it exits", async () => 
       })}\n`,
     );
     expect(await new Promise((done) => child.once("exit", done))).toBe(0);
-    const studioDb = openStudioDatabase({ dbPath, vaultDir });
-    try {
+    await openLibrary(dir, ({ studioDb }) => {
       const jobs = studioDb.db.prepare("SELECT state FROM ingest_job").all();
       expect(jobs.map((job) => job["state"])).toEqual(["completed"]);
-    } finally {
-      await studioDb.close();
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+    });
+  }));
 
 test("import refuses two files with one document path, and a dry run predicts the revision", () =>
   withStudio(async ({ dir, hub, runner }) => {
@@ -217,27 +217,16 @@ test("revalidating a video never compares its transcript with the web page", () 
     expect(await revalidate(200)).toMatchObject({ freshnessStatus: "fresh" });
   }));
 
-const refuseWrites = (studioDb: StudioDatabase, change: string) =>
-  studioDb.db.exec(
-    `CREATE TRIGGER refuse_writes BEFORE ${change} BEGIN SELECT RAISE(ABORT, 'write refused'); END`,
-  );
-
 test("a purge that fails after its commit still moves the event number", () =>
   withStudio(async (studio) => {
     const { hub, studioDb } = studio;
-    const { artifact } = await studio.runner.submitAndWait(owner, {
-      scope,
-      opId: "purged",
-      text: "Text to erase",
-      whySaved,
-    });
-    if (!artifact) throw new Error("expected a note");
+    const { artifact } = await planned(studio, "purged");
     const { confirmToken } = hub.planPurge(owner, artifact.id);
     await withServer(studio, async (call) => {
       const before = await call("/api/overview");
-      studioDb.walCheckpointTruncate = () => {
-        throw new Error("disk full");
-      };
+      // Rewriting the file needs room for a second copy of it.
+      const exec = studioDb.db.exec.bind(studioDb.db);
+      studioDb.db.exec = (sql) => (sql === "VACUUM" ? diskFull() : exec(sql));
       const failed = await call("/api/purge/execute", { artifactId: artifact.id, confirmToken });
       expect(failed.status).toBe(500);
       expect(hub.listArtifacts(owner)).toHaveLength(0);
@@ -245,95 +234,49 @@ test("a purge that fails after its commit still moves the event number", () =>
     });
   }));
 
-test("a purge whose last cleanup throws is partial everywhere, and so is a resume", () =>
-  withStudio(async ({ hub, runner, studioDb }) => {
-    const { artifact } = await runner.submitAndWait(owner, {
-      scope,
-      opId: "last-cleanup",
-      text: "Text to erase",
-      whySaved,
-    });
-    if (!artifact) throw new Error("expected a note");
-    const truncate = studioDb.walCheckpointTruncate.bind(studioDb);
-    const failSecondCleanup = () => {
-      let calls = 0;
-      studioDb.walCheckpointTruncate = () => {
-        calls += 1;
-        if (calls === 2) throw new Error("disk full");
-        return truncate();
-      };
-    };
-    const { confirmToken } = hub.planPurge(owner, artifact.id);
-    failSecondCleanup();
-    const receipt = await hub.executePurge(owner, artifact.id, confirmToken);
-    expect(receipt.stateReached).toBe("partial");
+test("a purge whose cleanup throws is partial everywhere, and so is a resume", () =>
+  withStudio(async (studio) => {
+    const { hub, studioDb, onCleanup } = studio;
+    const { artifact, purge } = await planned(studio, "cleanup");
+    onCleanup(1, diskFull);
+    const receipt = await purge();
     const status = () =>
       studioDb.db
         .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
         .get(receipt.ledgerId)?.["status"];
+    expect([receipt.stateReached, status()]).toEqual(["partial", "partial"]);
     const erasure = hub.listAuditReads(owner).find((row) => row.action === "shred");
     expect(erasure?.detail).toBe(`partially purged ${artifact.canonicalKey}`);
 
-    const outcomes = (type: string) =>
-      studioDb.db
-        .prepare("SELECT outcome FROM security_audit_event WHERE event_type = ? ORDER BY rowid")
-        .all(type)
-        .map((row) => row["outcome"]);
-    failSecondCleanup();
+    onCleanup(1, diskFull);
     expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(1);
     expect(status()).toBe("partial");
-    expect(outcomes("purge_resumed")).toEqual(["partial"]);
+    expect(outcomesOf(studio, "purge_resumed")).toEqual(["partial"]);
 
     // A resume that cannot write its own record must stay open for the next one.
-    refuseWrites(studioDb, "INSERT ON security_audit_event");
-    for (const prepare of [failSecondCleanup, () => {}]) {
-      studioDb.walCheckpointTruncate = truncate;
-      prepare();
+    refuseWrites(studio, "INSERT ON security_audit_event");
+    for (const failing of [1, 0]) {
+      onCleanup(failing, diskFull);
       await expect(hub.resumePartialPurges(owner)).rejects.toThrow("write refused");
       expect(status()).toBe("partial");
     }
     studioDb.db.exec("DROP TRIGGER refuse_writes");
-    studioDb.walCheckpointTruncate = truncate;
     expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(0);
     expect(status()).toBe("done");
-    expect(outcomes("purge_resumed")).toEqual(["partial", "ok"]);
-
-    studioDb.walCheckpointTruncate = () => {
-      throw new Error("disk full");
-    };
-    const replay = await hub.replayErasures(owner, hub.exportErasureTombstones(owner));
-    expect(replay.walCheck).not.toEqual([0, 0, 0]);
-    expect(outcomes("erasure_replayed")).toEqual(["partial"]);
-    studioDb.walCheckpointTruncate = truncate;
+    expect(outcomesOf(studio, "purge_resumed")).toEqual(["partial", "ok"]);
   }));
 
 test("the purge ledger and the audit history agree when either write is refused", () =>
-  withStudio(async ({ hub, runner, studioDb }) => {
-    const truncate = studioDb.walCheckpointTruncate.bind(studioDb);
-    for (const cleanupFails of [true, false]) {
-      const { artifact } = await runner.submitAndWait(owner, {
-        scope,
-        opId: `agree-${cleanupFails}`,
-        text: `Text to erase ${cleanupFails}`,
-        whySaved,
-      });
-      if (!artifact) throw new Error("expected a note");
-      const { confirmToken } = hub.planPurge(owner, artifact.id);
-      let calls = 0;
-      studioDb.walCheckpointTruncate = () => {
-        calls += 1;
-        return cleanupFails && calls === 2 ? [1, 1, 1] : truncate();
-      };
-      refuseWrites(studioDb, "UPDATE ON audit_read");
-      await hub.executePurge(owner, artifact.id, confirmToken).catch(() => {});
+  withStudio(async (studio) => {
+    const { hub, studioDb, onCleanup } = studio;
+    for (const failing of [1, 0]) {
+      const { artifact, purge } = await planned(studio, `agree-${failing}`);
+      onCleanup(failing, diskFull);
+      refuseWrites(studio, "UPDATE ON audit_read");
+      await purge().catch(() => {});
       studioDb.db.exec("DROP TRIGGER refuse_writes");
-      studioDb.walCheckpointTruncate = truncate;
-      const detail = hub
-        .listAuditReads(owner)
-        .find(
-          (row) => row.action === "shred" && row.detail?.endsWith(artifact.canonicalKey),
-        )?.detail;
-      expect(detail).toBe(`partially purged ${artifact.canonicalKey}`);
+      const [erasure] = hub.listAuditReads(owner).filter((row) => row.action === "shred");
+      expect(erasure?.detail).toBe(`partially purged ${artifact.canonicalKey}`);
       expect(await hub.resumePartialPurges(owner)).toMatchObject({
         completed: 1,
         remainingPartial: 0,
@@ -342,90 +285,51 @@ test("the purge ledger and the audit history agree when either write is refused"
   }));
 
 test("a finished purge stays finished, and counts only the erasures its own cleanup covered", () =>
-  withStudio(async ({ hub, runner, studioDb }) => {
-    const truncate = studioDb.walCheckpointTruncate.bind(studioDb);
-    const onCleanup = (number: number, action: () => void) => {
-      let calls = 0;
-      studioDb.walCheckpointTruncate = () => {
-        const result = truncate();
-        calls += 1;
-        if (calls === number) action();
-        return result;
-      };
-    };
-    const diskFull = () => {
-      throw new Error("disk full");
-    };
-    const purge = async (opId: string) => {
-      const { artifact } = await runner.submitAndWait(owner, {
-        scope,
-        opId,
-        text: `Text to erase ${opId}`,
-        whySaved,
-      });
-      if (!artifact) throw new Error("expected a note");
-      return hub.executePurge(owner, artifact.id, hub.planPurge(owner, artifact.id).confirmToken);
-    };
-
-    // Another process erases something right after this purge's last cleanup.
-    onCleanup(2, () =>
+  withStudio(async (studio) => {
+    const { hub, studioDb, onCleanup } = studio;
+    // Another process erases something right after the cleanup of this purge.
+    onCleanup(1, () =>
       studioDb.db.exec("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1"),
     );
-    await purge("other-writer");
+    await (await planned(studio, "other-writer")).purge();
     expect({ ...studioDb.db.prepare("SELECT redacted, scrubbed FROM wal_scrub").get() }).toEqual({
       redacted: 2,
       scrubbed: 1,
     });
 
-    // The receipt cannot be read back after the purge is complete.
-    studioDb.walCheckpointTruncate = truncate;
-    const prepare = studioDb.db.prepare.bind(studioDb.db);
-    studioDb.db.prepare = (sql: string) =>
-      sql.startsWith("SELECT target_kind, target_id, state, proof_kind")
-        ? diskFull()
-        : prepare(sql);
-    await expect(purge("no-receipt")).rejects.toThrow("disk full");
-    studioDb.db.prepare = prepare;
+    // Whatever fails after the purge is recorded as complete, it stays complete.
+    onCleanup(2, diskFull);
+    expect((await (await planned(studio, "complete")).purge()).stateReached).toBe("wal_purged");
     expect(await hub.resumePartialPurges(owner)).toMatchObject({ resumed: 0, remainingPartial: 0 });
 
+    onCleanup(1, diskFull);
+    expect((await (await planned(studio, "resumed")).purge()).stateReached).toBe("partial");
     onCleanup(2, diskFull);
-    expect((await purge("resumed")).stateReached).toBe("partial");
-    onCleanup(4, diskFull);
     expect(await hub.resumePartialPurges(owner)).toMatchObject({
       completed: 1,
       remainingPartial: 0,
     });
-    studioDb.walCheckpointTruncate = truncate;
   }));
 
-test("a replay that cannot destroy an envelope says so, and a second one finishes", () =>
-  withStudio(async ({ hub, runner, studioDb }) => {
-    const { artifact } = await runner.submitAndWait(owner, {
-      scope,
-      opId: "stuck-envelope",
-      text: "Text to erase",
-      whySaved,
-    });
-    if (!artifact) throw new Error("expected a note");
-    const { confirmToken } = hub.planPurge(owner, artifact.id);
-    await hub.executePurge(owner, artifact.id, confirmToken);
-    const [tombstone] = hub.exportErasureTombstones(owner);
-    if (!tombstone) throw new Error("expected a tombstone");
+test("a replay that cannot erase everything says so, and a later one finishes", () =>
+  withStudio(async (studio) => {
+    const { hub, studioDb, onCleanup } = studio;
+    await (await planned(studio, "elsewhere")).purge();
+    const [known] = hub.exportErasureTombstones(owner);
+    if (!known) throw new Error("expected a tombstone");
+    // A purge this library has not heard of, as after restoring a backup.
+    const tombstones = [{ ...known, ledgerId: "del_elsewhere", envelopeIds: ["stuck"] }];
+    const replay = async () => (await hub.replayErasures(owner, tombstones)).remainingPartial;
+
     // A directory in place of the key file cannot be overwritten.
     const key = join(studioDb.vaultDir, "keys", "stuck.dek");
     mkdirSync(key, { recursive: true });
-    const outcomes: unknown[] = [];
-    for (const envelopesFailed of [1, 0]) {
-      const replay = await hub.replayErasures(owner, [{ ...tombstone, envelopeIds: ["stuck"] }]);
-      expect(replay.envelopesFailed).toBe(envelopesFailed);
-      outcomes.push(
-        studioDb.db
-          .prepare("SELECT outcome FROM security_audit_event ORDER BY rowid DESC LIMIT 1")
-          .get()?.["outcome"],
-      );
-      rmSync(key, { recursive: true, force: true });
-    }
-    expect(outcomes).toEqual(["partial", "ok"]);
+    expect(await replay()).toBe(1);
+    rmSync(key, { recursive: true });
+    onCleanup(1, diskFull);
+    expect(await replay()).toBe(1);
+    expect(await replay()).toBe(0);
+    expect(outcomesOf(studio, "erasure_replayed")).toEqual(["partial", "partial", "ok"]);
   }));
 
 test("event numbers name the server run, and answers that searches change carry none", () =>

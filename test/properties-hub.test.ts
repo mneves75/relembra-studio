@@ -1,12 +1,9 @@
 import { expect, jest, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { MemoryNotFoundError, OpConflictError } from "relembra";
 import { IngestJobRunner } from "../src/connectors/runner.js";
-import { chunkStructuredMarkdown } from "../src/db/chunker.js";
-import { openStudioDatabase, type StudioDatabase } from "../src/db/database.js";
+import type { StudioDatabase } from "../src/db/database.js";
 import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import {
@@ -22,79 +19,33 @@ import {
   type SimRecord,
   visibleSimRecords,
 } from "../src/site/logic.js";
-import type { StudioPrincipal } from "../src/types.js";
 import { startLiveStream } from "../src/ui/live-stream.js";
 import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
 import { loadSnapshot } from "../src/ui/snapshot.js";
-
-function samples(seed: number) {
-  return (bound: number) => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return Math.floor((seed / 2 ** 32) * bound);
-  };
-}
+import { capture, passageOf, principal, samples, withLibrary } from "./support.js";
 
 const scopes = ["research/global", "project/alpha"];
-const owner: StudioPrincipal = {
-  id: "owner",
-  readable: scopes,
-  writable: scopes,
-  owned: scopes,
-  promotable: scopes,
-  pinnable: scopes,
-  actorKind: "human",
-  trustCeiling: "owner",
-  cleanRoomMode: "strict_mit",
-  provenance: { agent: "test", harness: "test", model: "test", host: "local" },
-};
+const owner = principal("owner", scopes, { cleanRoomMode: "strict_mit" });
 
-async function withHub(
+const withHub = (
   run: (hub: StudioHub, other: StudioHub, studioDb: StudioDatabase) => Promise<void>,
-) {
-  const root = mkdtempSync(join(tmpdir(), "studio-property-"));
-  try {
-    const studioDb = openStudioDatabase({
-      dbPath: join(root, "db", "store.db"),
-      vaultDir: join(root, "vault"),
-    });
-    try {
-      await run(createStudioHub({ studioDb }), createStudioHub({ studioDb }), studioDb);
-    } finally {
-      await studioDb.close();
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-}
+  now?: () => number,
+) => withLibrary(({ hub, studioDb }) => run(hub, createStudioHub({ studioDb }), studioDb), now);
 
 function captureRevision(hub: StudioHub, index: number, copies = 1, scope = "research/global") {
-  return hub.ingestExtractedArtifact(owner, {
+  const copy = (n: number) => ({
+    itemKind: "web_article" as const,
+    text: `A synthetic source for the decision test. Version ${index} copy ${n}.`,
+  });
+  return capture(hub, owner, "source", "", {
     scope,
     opId: `${scope}-capture-${index}`,
-    modality: "web_article",
-    canonicalKey: "url:https://example.org/source",
-    rawSubmittedRef: "https://example.org/source",
-    whySaved: "Measure synthetic source transitions",
-    title: "Source",
-    extractorUsed: "synthetic",
-    ssrfPolicyOk: true,
-    items: Array.from({ length: copies }, (_, copy) => {
-      const text = `A synthetic source for the decision test. Version ${index} copy ${copy}.`;
-      return {
-        itemKind: "web_article" as const,
-        text,
-        spans: chunkStructuredMarkdown({ title: "Source", text }),
-      };
-    }),
+    items: [copy(0), ...Array.from({ length: copies - 1 }, (_, n) => copy(n + 1))],
   });
 }
 
-function seedArticle(hub: StudioHub, scope: string) {
-  const { artifact } = captureRevision(hub, 1, 1, scope);
-  const span = hub.zoomArtifactOrSpan(owner, { artifactId: artifact.id }).spans[0];
-  if (!span) throw new Error("expected indexed source");
-  return { artifactId: artifact.id, itemId: span.itemId, spanId: span.spanId };
-}
+const seedArticle = (hub: StudioHub, scope: string) =>
+  passageOf(hub, owner, captureRevision(hub, 1, 1, scope).artifact.id);
 
 test("policy lists agree with independent reads, including implicit and owner-only scopes", () =>
   withHub(async (hub) => {
@@ -102,7 +53,7 @@ test("policy lists agree with independent reads, including implicit and owner-on
     hub.setScopePolicy(owner, {
       scope: "project/alpha",
       cleanRoomMode: "unrestricted",
-      retentionDays: 8,
+      defaultFreshnessDays: 8,
     });
     for (let i = 0; i < 12; i++) {
       const choices = [...scopes, "client/default", "project/default"];
@@ -141,7 +92,7 @@ test("a fact has one decision, even before note resolves", () =>
         gate = deferred.promise;
         const pending = approve();
         try {
-          await other.reconcilePendingPromotions(owner);
+          await other.resumePartialPurges(owner);
           expect(reject).toThrow(OpConflictError);
           await expect(other.approveFactToRelembra(owner, { factId: id })).rejects.toThrow(
             OpConflictError,
@@ -155,14 +106,13 @@ test("a fact has one decision, even before note resolves", () =>
       }
       await expect(approve()).rejects.toThrow(OpConflictError);
       expect(reject).toThrow(OpConflictError);
-      expect(hub.db.prepare("SELECT status FROM fact WHERE id = ?").get(id)?.["status"]).toBe(
-        accepted ? "accepted" : "rejected",
-      );
-      expect(
-        hub.db
-          .prepare("SELECT count(*) AS n FROM memory_citation_bridge WHERE fact_id = ?")
-          .get(id)?.["n"],
-      ).toBe(Number(accepted));
+      const fact = hub.db
+        .prepare("SELECT status, memory_id IS NOT NULL AS hasMemory FROM fact WHERE id = ?")
+        .get(id);
+      expect({ ...fact }).toEqual({
+        status: accepted ? "accepted" : "rejected",
+        hasMemory: Number(accepted),
+      });
     }
   }));
 
@@ -188,7 +138,7 @@ test("a lost note acknowledgement cannot leave two live memories after retry", (
       if (committed) {
         await expect(retry()).rejects.toThrow(OpConflictError);
         expect(() => other.rejectFactCandidate(owner, factId)).toThrow(OpConflictError);
-        expect((await other.reconcilePendingPromotions(owner)).redacted).toBe(1);
+        await other.resumePartialPurges(owner);
       }
       await retry();
     }
@@ -212,7 +162,7 @@ test("an owner can explicitly recover interrupted reviews before or after note c
         body: "{}",
       });
     try {
-      const operations: string[] = [];
+      const memoryIds: string[] = [];
       for (const committed of [true, false]) {
         const text = `Synthetic review interrupted after note commit: ${committed}`;
         const { id: factId } = hub.proposeFactCandidate(owner, {
@@ -254,11 +204,7 @@ test("an owner can explicitly recover interrupted reviews before or after note c
         const { promoted } = (await retry.json()) as { promoted: { memoryId: string } };
         expect(promoted.memoryId).not.toBe(orphan?.id);
         expect(live.get(promoted.memoryId)).toBeDefined();
-        const op = hub.db
-          .prepare("SELECT op_id FROM ops WHERE memory_id = ?")
-          .get(promoted.memoryId);
-        if (typeof op?.["op_id"] !== "string") throw new Error("Missing promotion operation");
-        operations.push(op["op_id"]);
+        memoryIds.push(promoted.memoryId);
         const decided = await post(`facts/${factId}/reject`);
         expect(decided.status).toBe(409);
         expect(await blocked.json()).toMatchObject({
@@ -273,7 +219,7 @@ test("an owner can explicitly recover interrupted reviews before or after note c
       const tombstone = hub
         .exportErasureTombstones(owner)
         .find((t) => t.ledgerId === receipt.ledgerId);
-      expect(tombstone?.opRefs.map((ref) => ref.opId).sort()).toEqual(operations.sort());
+      expect([...(tombstone?.memoryIds ?? [])].sort()).toEqual(memoryIds.sort());
     } finally {
       await server.close();
     }
@@ -398,21 +344,22 @@ test("HN-01/02/03: foreign and missing references yield the same result", () =>
 
 test("SEC-03: passive checks never extend either expiry deadline", () =>
   withHub(async (hub) => {
+    const day = 24 * 60 * 60 * 1000;
     let now = 0;
     const next = samples(0x03);
     const directory = new OrgDirectory(hub.db, { clock: { now: () => now } });
     const member = directory.addMember({ email: "example@example.org", displayName: "Member" });
     for (let i = 0; i < 12; i++) {
-      const ttlMs = 10000 + next(5000);
-      const idleTtlMs = ttlMs - next(4000);
+      const ttlDays = 10 + next(5);
+      const idleDays = ttlDays - next(4);
       const start = now;
-      const { token } = directory.issueToken(member.id, { ttlMs, idleTtlMs });
+      const { token } = directory.issueToken(member.id, { ttlDays, idleDays });
       const check = (touchLastUsed = false) =>
         Boolean(directory.authenticate(`Bearer ${token}`, { touchLastUsed }));
-      now = start + idleTtlMs - 1;
+      now = start + idleDays * day - 1;
       const active = i % 2 === 0;
       expect(check(active)).toBe(true);
-      now = start + (active ? ttlMs : idleTtlMs);
+      now = start + (active ? ttlDays : idleDays) * day;
       expect(check()).toBe(false);
     }
   }));
@@ -433,9 +380,9 @@ test("capture advances beyond every reserved revision but supersedes only a live
     let head = captureRevision(hub, 1).artifact.currentItemId;
     for (let revision = 2; revision <= 15; revision++) {
       const transition = next(3);
-      if (transition === 1)
-        hub.db.prepare("UPDATE item SET branch_status = 'draft' WHERE id = ?").run(head);
-      if (transition === 2) hub.db.prepare("UPDATE item SET deleted_at = 1 WHERE id = ?").run(head);
+      const status = [undefined, "draft", "retired_draft"][transition];
+      if (status)
+        hub.db.prepare("UPDATE item SET branch_status = ? WHERE id = ?").run(status, head);
       const result = captureRevision(other, revision);
       expect(result.revision).toBe(revision);
       const row = hub.db
@@ -503,46 +450,40 @@ test("a retry identifies the original capture even after the runner restarts", (
     hub.db
       .prepare(`WITH RECURSIVE newer(n) AS (
         SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 200
-      ) INSERT INTO artifact(id, scope, modality, canonical_key, first_ingested_at)
-        SELECT 'later-' || n, ?, 'agent_note', 'note:later-' || n, ? FROM newer`)
+      ) INSERT INTO artifact(id, scope, modality, canonical_key, title, first_ingested_at,
+          last_fetched_at, last_checked_at, freshness_ttl_days, clean_room_tier, trust)
+        SELECT 'later-' || n, ?1, 'agent_note', 'note:later-' || n, 'Later', ?2, ?2, ?2, 30,
+          'owner_authored', 'agent' FROM newer`)
       .run(request.scope, Date.now() + 1);
     expect((await runner.submitAndWait(owner, request)).artifact?.id).toBe(first.artifact?.id);
     expect((await runner.submitAsync(owner, request).done).artifact?.id).toBe(first.artifact?.id);
   }));
 
-test("historical Git citations identify the matching item revision", () =>
-  withHub(async (hub) => {
-    const commits = ["abcdef0123456789", "1234567abcdef012"];
-    for (const [index, repoCommitSha] of commits.entries()) {
-      const text = `Synthetic revision ${index}`;
-      const { artifact } = hub.ingestExtractedArtifact(owner, {
-        scope: "research/global",
-        opId: `revision-${index}`,
-        modality: "github_repo",
-        canonicalKey: "gh:example/demo",
-        repoFullName: "example/demo",
-        repoCommitSha,
-        rawSubmittedRef: "https://github.com/example/demo",
-        licenseSpdx: "MIT",
-        whySaved: "Track commits for repeatable historical search",
-        title: "Demo",
-        items: [
-          { itemKind: "github_doc", text, spans: chunkStructuredMarkdown({ title: "Demo", text }) },
-        ],
-        extractorUsed: "git_sparse",
-        ssrfPolicyOk: true,
-      });
-      hub.db
-        .prepare("UPDATE item SET ingested_at=? WHERE id=?")
-        .run(1000 + index, artifact.currentItemId);
-    }
-    for (const [index, commit] of commits.entries()) {
-      const { hits } = await hub.search(owner, { query: "synthetic", asOf: 1000 + index });
-      expect(hits[0]?.text).toContain(`revision ${index}`);
-      expect(hits[0]?.repoCommitSha).toBe(commit);
-      expect(hits[0]?.citation).toContain(`@${commit.slice(0, 7)}`);
-    }
-  }));
+test("historical Git citations identify the matching item revision", () => {
+  let now = 0;
+  return withHub(
+    async (hub) => {
+      const commits = ["abcdef0123456789", "1234567abcdef012"];
+      for (const [index, repoCommitSha] of commits.entries()) {
+        now = 1000 + index;
+        capture(hub, owner, "demo", "", {
+          modality: "github_repo",
+          repoFullName: "example/demo",
+          repoCommitSha,
+          licenseSpdx: "MIT",
+          items: [{ itemKind: "github_doc", text: `Synthetic revision ${index}` }],
+        });
+      }
+      for (const [index, commit] of commits.entries()) {
+        const { hits } = hub.search(owner, { query: "synthetic", asOf: 1000 + index });
+        expect(hits[0]?.text).toContain(`revision ${index}`);
+        expect(hits[0]?.repoCommitSha).toBe(commit);
+        expect(hits[0]?.citation).toContain(`@${commit.slice(0, 7)}`);
+      }
+    },
+    () => now,
+  );
+});
 
 test("IngestJobRunner preserves monotonic cancellation and slot release under mid-flight cancel races", async () => {
   let arrived!: () => void;
@@ -593,7 +534,7 @@ test("IngestJobRunner preserves monotonic cancellation and slot release under mi
         const done = await submitted.done;
         expect(done.job.state).toBe("cancelled");
         expect(done.artifact).toBeUndefined();
-        expect(runner.getJob(owner, submitted.job.taskId)?.state).toBe("cancelled");
+        expect(hub.getJob(owner, submitted.job.taskId)?.state).toBe("cancelled");
         expect(hub.listArtifacts(owner, { scopes: ["research/global"] })).toHaveLength(0);
       }
       // Also simulate a cancel arriving synchronously in the window after extraction before commit.
@@ -716,7 +657,7 @@ test("MemberAccess enforces loopback vs public token rules and exact OrgDirector
     const teamA = dir.createTeam({ slug: "alpha-team", name: "Alpha Team" });
     const teamB = dir.createTeam({ slug: "beta-team", name: "Beta Team" });
     const m = dir.addMember({ email: "member@example.com", displayName: "Member" });
-    const { token } = dir.issueToken(m.id, { ttlMs: 60_000, idleTtlMs: 30_000 });
+    const { token } = dir.issueToken(m.id);
     const scopesPool = ["project/alpha", "research/global", "project/alpha/sub"];
     const teamGrants = {
       [teamA.slug]: new Map<string, "read" | "write">(),

@@ -205,10 +205,10 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     const dir = mkdtempSync(join(tmpdir(), "rst-vault-"));
     try {
       const secretText = "Confidential snapshot payload: VAULT_CANARY_42";
-      const meta = sealEnvelope(dir, "env_001", secretText);
+      sealEnvelope(dir, "env_001", secretText);
       expect(openEnvelope(dir, "env_001").toString("utf8")).toBe(secretText);
 
-      const envRaw = readFileSync(join(dir, meta.vaultPath));
+      const envRaw = readFileSync(join(dir, "envelopes", "env_001.env"));
       expect(envRaw.includes(Buffer.from("VAULT_CANARY_42"))).toBe(false);
 
       const shredded = shredEnvelope(dir, "env_001");
@@ -223,7 +223,6 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
     const scan = scanAndRedactSecrets(
       "Do not leak token ghp_0123456789abcdefghijklmnopqrstuvwxyz0123 or sk-proj-abcdef1234567890abcdef",
     );
-    expect(scan.clean).toBe(false);
     expect(scan.findingsCount).toBe(2);
     expect(scan.redactedText).not.toContain("ghp_");
 

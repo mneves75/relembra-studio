@@ -1,6 +1,6 @@
 import { MemoryNotFoundError } from "relembra";
 import { cleanRoomFilter, readableScopes, requireWritable } from "../security/policy.js";
-import { REDACTED } from "../security/secrets.js";
+import { REDACTED, scanAndRedactSecrets } from "../security/secrets.js";
 import { openEnvelope } from "../security/vault.js";
 import type {
   Artifact,
@@ -45,11 +45,11 @@ export function libraryOperations(store: Store) {
     const name = ORIGINAL_NAME[artifact.modality];
     if (!name) return undefined;
     const mode = cleanRoomModeFor(sql, principal, [artifact.scope]);
-    // Releases before 0.12 also kept originals whose text had shown a secret.
+    // Up to 0.11 a PDF was also kept when its text had shown a secret.
     const sealed = sql.get<{ envelopeId: string }>(
       `SELECT i.envelope_id AS envelopeId FROM item i JOIN artifact a ON a.id = i.artifact_id
-       WHERE i.id = ? AND i.envelope_id IS NOT NULL AND instr(i.text, ?) = 0
-         AND ${cleanRoomFilter(mode)}`,
+       WHERE i.id = ? AND i.envelope_id IS NOT NULL
+         AND (a.modality <> 'pdf_paper' OR instr(i.text, ?) = 0) AND ${cleanRoomFilter(mode)}`,
       artifact.currentItemId,
       REDACTED,
     );
@@ -120,8 +120,12 @@ export function libraryOperations(store: Store) {
       const artifact = resolveArtifact(sql, { artifactId }, principal.readable);
       const original = originalOf(principal, artifact);
       if (!original) throw new MemoryNotFoundError();
-      const bytes = openEnvelope(store.studioDb.vaultDir, original.envelopeId);
-      return { name: original.name, bytes };
+      const { name, envelopeId } = original;
+      const bytes = openEnvelope(store.studioDb.vaultDir, envelopeId);
+      if (artifact.modality === "pdf_paper") return { name, bytes };
+      // Up to 0.11 a page in UTF-16 kept a zero byte after each letter, which hid its secrets.
+      const text = bytes.toString("utf8").replaceAll("\0", "");
+      return { name, bytes: Buffer.from(scanAndRedactSecrets(text).redactedText) };
     },
 
     /** A source with the text it has now, and the number its next revision will get. */

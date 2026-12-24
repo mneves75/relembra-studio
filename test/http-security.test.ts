@@ -139,32 +139,8 @@ describe("HTTP server", () => {
             rawSubmittedRef: "https://youtu.be/httpTicketTest",
             whySaved: "Test SSE live update and the download of an original",
             title: "Ticket Video",
-            snapshotContent: "WEBVTT original",
-            snapshotFormat: "markdown",
-            items: [
-              {
-                itemKind: "video_transcript",
-                text: "Keyframe diagram token proof",
-                spans: [
-                  {
-                    ordinal: 0,
-                    startOffset: 0,
-                    endOffset: 28,
-                    text: "Keyframe diagram token proof",
-                    contextHeader: "Ticket Video | @00:10:slide=1",
-                    textHash: "kfhash",
-                    sectionPath: "@00:10:slide=1",
-                    timeStartMs: 10_000,
-                    timeEndMs: 12_000,
-                    pageNumber: null,
-                    filePath: null,
-                    symbolName: null,
-                  },
-                ],
-              },
-            ],
-            extractorUsed: "yt_dlp",
-            ssrfPolicyOk: true,
+            original: { content: "WEBVTT original", shows: String },
+            items: [{ itemKind: "video_transcript", text: "Diagram token proof" }],
           });
           srv.sse.publish({
             event: "upsert",

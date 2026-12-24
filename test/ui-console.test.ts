@@ -506,9 +506,7 @@ test("console snapshots count the same visible rows and only send display fields
         rawSubmittedRef: url,
         whySaved: "Measure the console",
         title: `Source ${i}`,
-        extractorUsed: "fixture",
-        ssrfPolicyOk: true,
-        items: [{ itemKind: "web_article", text: `Source ${i}`, spans: [] }],
+        items: [{ itemKind: "web_article", text: `Source ${i}` }],
       });
     }
     for (const [token, count] of [

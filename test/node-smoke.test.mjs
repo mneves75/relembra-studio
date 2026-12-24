@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { openStudioDatabase, StudioHub } from "../dist/index.js";
+import { gunzipSync } from "node:zlib";
+import { createStudioHub, openStudioDatabase } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = join(root, "dist", "cli", "main.js");
@@ -148,7 +150,6 @@ test("Node v26 runtime smoke: dist library APIs & CLI subcommands execute cleanl
 });
 
 test("failed initialization releases both SQLite handles", async (t) => {
-  const { DatabaseSync } = await import("node:sqlite");
   const root = mkdtempSync(join(tmpdir(), "studio-open-"));
   const options = { dbPath: join(root, "test.db"), vaultDir: join(root, "vault") };
   try {
@@ -159,11 +160,11 @@ test("failed initialization releases both SQLite handles", async (t) => {
       assert.equal([...handles].filter((db) => db.isOpen).length, 0);
     }
     const initial = openStudioDatabase(options);
-    initial.db.exec("DROP TABLE source_account");
+    initial.db.exec("UPDATE schema_meta SET value = '9' WHERE key = 'schema_version'");
     await initial.close();
     checkClosed();
     prepare.mock.resetCalls();
-    assert.throws(() => openStudioDatabase(options), /source_account/);
+    assert.throws(() => openStudioDatabase(options), /uses schema 9/);
     await new Promise((resolve) => setImmediate(resolve));
     checkClosed();
   } finally {
@@ -193,49 +194,47 @@ test("init and doctor report a failed index check to both JSON and shell callers
   }
 });
 
-test("an upgraded database preserves earlier jobs and only replays verifiable requests", async () => {
+test("the CLI upgrades an earlier library and only repeats the requests it can compare", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "studio-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "test.db");
-  const vaultDir = join(dir, "vault");
-  const add = [
-    "add",
-    "--db",
-    dbPath,
-    "--vault",
-    vaultDir,
-    "--text",
-    "Synthetic note",
-    "--why",
-    "Test the upgrade from an earlier version",
-    "--op-id",
-  ];
-  try {
-    const old = JSON.parse(runCli([...add, "old"]));
-    const studio = openStudioDatabase({ dbPath, vaultDir });
+  const readJobs = (change = "") => {
+    const db = new DatabaseSync(dbPath);
     try {
-      studio.db.exec("ALTER TABLE ingest_job DROP COLUMN request_hash");
+      db.exec(change);
+      return db.prepare("SELECT * FROM ingest_job ORDER BY rowid").all();
     } finally {
-      await studio.close();
+      db.close();
     }
-    const retry = spawnSync(process.execPath, [cliPath, ...add, "old"], { encoding: "utf8" });
-    assert.equal(retry.status, 1);
-    const created = JSON.parse(runCli([...add, "new"]));
-    const repeated = JSON.parse(runCli([...add, "new"]));
-    assert.equal(created.job.state, "completed");
-    assert.equal(created.job.taskId, repeated.job.taskId);
-    const reopened = openStudioDatabase({ dbPath, vaultDir });
-    try {
-      const rows = reopened.db
-        .prepare("SELECT task_id, request_hash FROM ingest_job ORDER BY created_at")
-        .all();
-      assert.equal(rows.length, 2);
-      assert.equal(rows[0].task_id, old.job.taskId);
-      assert.equal(rows[0].request_hash, null);
-      assert.match(rows[1].request_hash, /^[a-f0-9]{64}$/);
-    } finally {
-      await reopened.close();
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  };
+  const fixture = readFileSync(join(root, "test/fixtures/library-schema-3.db.gz"));
+  writeFileSync(dbPath, gunzipSync(fixture), { mode: 0o600 });
+  // Releases before 0.6.0 did not have this column.
+  const before = readJobs("ALTER TABLE ingest_job DROP COLUMN request_hash");
+  const early = before.find((job) => job.principal_id === "owner" && job.state === "completed");
+
+  const add = (opId) =>
+    spawnSync(
+      process.execPath,
+      [
+        ...[cliPath, "add", "--db", dbPath, "--vault", join(dir, "vault"), "--op-id", opId],
+        ...["--text", "Synthetic note", "--why", "Test the upgrade of an earlier library"],
+      ],
+      { encoding: "utf8", env: { ...process.env, USER: "owner" } },
+    );
+  const retry = add(early.op_id);
+  assert.equal(retry.status, 1);
+  assert.equal(retry.stdout, "");
+  const [created, repeated] = [add("new"), add("new")].map(({ stdout }) => JSON.parse(stdout));
+  assert.equal(created.job.state, "completed");
+  assert.equal(created.job.taskId, repeated.job.taskId);
+
+  const after = readJobs();
+  const added = after.pop();
+  assert.deepEqual(
+    after.map((job) => [job.task_id, job.state, job.request_hash]),
+    before.map((job) => [job.task_id, job.state, null]),
+  );
+  assert.equal(added.task_id, created.job.taskId);
+  assert.match(added.request_hash, /^[a-f0-9]{64}$/);
 });

@@ -12,15 +12,15 @@ import {
   extractInlineSpdxIdentifiers,
 } from "../src/connectors/github.js";
 import { extractPdfArtifact } from "../src/connectors/pdf.js";
-import {
-  ExternalFetchBlockedError,
-  IngestJobRunner,
-  IngestRateLimitError,
-} from "../src/connectors/runner.js";
+import { IngestJobRunner, IngestRateLimitError } from "../src/connectors/runner.js";
 import type { CliRunner } from "../src/connectors/types.js";
 import { parseWebVtt } from "../src/connectors/video.js";
 import { extractWebArticle } from "../src/connectors/web.js";
-import { buildMinimalSubprocessEnv, LicenseFirewallError } from "../src/security/policy.js";
+import {
+  buildMinimalSubprocessEnv,
+  ExternalFetchBlockedError,
+  LicenseFirewallError,
+} from "../src/security/policy.js";
 import { AGENT, principal, withDir, withLibrary } from "./support.js";
 
 const SCOPE = "research/global";
@@ -313,7 +313,10 @@ describe("PDFs and videos", () => {
     if (paper.kind !== "ok") throw new Error("expected a capture");
     expect(asked).toEqual(["arxiv.org/pdf/2501.01234"]);
     expect(paper.data.canonicalKey).toBe("arxiv:2501.01234");
-    expect(paper.data.items[0]?.spans.map((span) => span.sectionPath)).toEqual(["#p.1", "#p.3"]);
+    expect(paper.data.items[0].passages?.map((passage) => passage.sectionPath)).toEqual([
+      "#p.1",
+      "#p.3",
+    ]);
   });
 
   test("a PDF without readable text asks for it, and is saved once the text is given", async () => {
@@ -335,28 +338,32 @@ describe("PDFs and videos", () => {
     expect(runs).toBe(1);
     const read = await extractPdfArtifact({ rawBytes: pdf, text: "One\fTwo", runtime });
     expect(read).toMatchObject({ kind: "ok", extractorUsed: "manual_upload" });
-    expect(runs).toBe(1);
+    expect(runs).toBe(2);
 
     const executable = Buffer.from("\x7fELF\x02\x01\x01\x00not a pdf at all");
     await expect(extractPdfArtifact({ rawBytes: executable, runtime })).rejects.toThrow(RangeError);
-    expect(runs).toBe(1);
+    expect(runs).toBe(2);
   });
 
-  test("a PDF is kept as a file only when no secret was found in its text", () =>
+  test("a PDF is kept as a file only when it was read and showed no secret", () =>
     withLibrary(async ({ dir, hub }) => {
       const owner = principal("m", [SCOPE]);
-      const save = async (opId: string, text: string) => {
+      const save = async (opId: string, text: string, stdout: string, code = 0) => {
         const filePath = join(dir, `${opId}.pdf`);
         writeFileSync(filePath, `%PDF-1.7\n${opId}`);
         const { artifact } = await new IngestJobRunner({ hub }).submitAndWait(
           owner,
           { scope: SCOPE, opId, filePath, text, whySaved: "Keep the paper beside its text" },
-          { allowedImportDirs: [dir] },
+          { allowedImportDirs: [dir], cliRunner: async () => ({ code, stdout, stderr: "" }) },
         );
         return hub.zoomArtifactOrSpan(owner, { artifactId: artifact?.id }).originalName;
       };
-      expect(await save("clean", "Checkpoint design")).toBe("original.pdf");
-      expect(await save("leaky", `Deploy with ${TOKEN}`)).toBeNull();
+      const [clean, leaky] = ["Checkpoint design", `Deploy with ${TOKEN}`];
+      expect(await save("scan", clean, "\f")).toBe("original.pdf");
+      expect(await save("said", leaky, "\f")).toBeNull();
+      // The caller left out what the file shows.
+      expect(await save("unsaid", clean, leaky)).toBeNull();
+      expect(await save("unread", clean, "", 1)).toBeNull();
       expect(readdirSync(join(dir, "vault", "envelopes"))).toHaveLength(1);
     }));
 
@@ -584,7 +591,7 @@ describe("ingest jobs", () => {
       expect(failed?.state).toBe("failed");
       expect(failed?.errorDetail).not.toContain("SUPER_SECRET_OWNER_999");
       expect(hub.listJobs(agent, 10)).toEqual([]);
-      expect(runner.getJob(agent, failed?.taskId ?? "")).toBeUndefined();
+      expect(hub.getJob(agent, failed?.taskId ?? "")).toBeUndefined();
 
       const gate = Promise.withResolvers<void>();
       const slow = runner.submitAsync(

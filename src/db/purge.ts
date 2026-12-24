@@ -210,8 +210,15 @@ export function purgeOperations(store: Store) {
     return dbOk && ftsOk;
   };
 
-  /** Finishes purges together: rewriting the file takes as long for one as for ten. */
-  const carryOut = async (principal: StudioPrincipal, purges: readonly Purge[]) => {
+  /**
+   * Finishes purges together: rewriting the file takes as long for one as for ten. `record` runs in
+   * the transaction that says how each one ended.
+   */
+  const carryOut = async (
+    principal: StudioPrincipal,
+    purges: readonly Purge[],
+    record: (purge: Purge, isDone: boolean) => void = () => {},
+  ) => {
     const ids = purges.map(({ id }) => id);
     for (const id of ids) purgesHere.add(id);
     try {
@@ -249,6 +256,7 @@ export function purgeOperations(store: Store) {
           if (isDone && purge.proof.auditId) {
             store.updateAudit(purge.proof.auditId, `purged ${purge.proof.canonicalKey}`);
           }
+          record(purge, isDone);
           return { ...purge, targets, isDone };
         });
       });
@@ -269,8 +277,7 @@ export function purgeOperations(store: Store) {
     requireOwner(principal);
     await settlePromotions(store, principal);
     const purges = openPurges(principal);
-    const { results } = purges.length > 0 ? await carryOut(principal, purges) : { results: [] };
-    for (const { id, scope, isDone } of results) {
+    const record = ({ id, scope }: Purge, isDone: boolean) =>
       store.recordSecurityEvent({
         actor: principal.id,
         eventType: "purge_resumed",
@@ -278,7 +285,8 @@ export function purgeOperations(store: Store) {
         outcome: isDone ? "ok" : "partial",
         detail: `resumed ledger ${id}`,
       });
-    }
+    const { results } =
+      purges.length > 0 ? await carryOut(principal, purges, record) : { results: [] };
     return {
       resumed: results.length,
       completed: results.filter(({ isDone }) => isDone).length,

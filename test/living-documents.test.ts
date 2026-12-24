@@ -20,11 +20,13 @@ import { IngestJobRunner } from "../src/connectors/runner.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { createStudioHub, type StudioHub } from "../src/db/hub.js";
 import { computeLineDiff, MAX_DIFF_LINES } from "../src/docs/diff.js";
+import { exportWorkspaceMarkdown } from "../src/docs/export.js";
+import { importDirectoryToStudio } from "../src/docs/import.js";
 import { normalizeDocPath } from "../src/docs/path.js";
-import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../src/docs/sync.js";
 import { type JsonRpcResponse, StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { generateCsprngToken, TokenPolicyStore } from "../src/security/policy.js";
+import { sealEnvelope } from "../src/security/vault.js";
 import { startStudioHttpServer } from "../src/server/http.js";
 import type { StudioPrincipal } from "../src/types.js";
 
@@ -60,6 +62,22 @@ function makeAgent(scopes = ["blog-ia"], id = "agent-pesquisa"): StudioPrincipal
     actorKind: "agent",
     provenance: { agent: id, harness: "test", model: "external", host: "localhost" },
   };
+}
+
+/** Up to 0.11 a draft also had a sealed copy. Leaves one like that, and returns its files. */
+function sealAsBefore(hub: StudioHub, vaultDir: string, itemId: string): string[] {
+  sealEnvelope(vaultDir, "env_draft", "The text of the draft");
+  hub.db.prepare("UPDATE item SET envelope_id = 'env_draft' WHERE id = ?").run(itemId);
+  return [join(vaultDir, "envelopes", "env_draft.env"), join(vaultDir, "keys", "env_draft.dek")];
+}
+
+function countItems(hub: StudioHub, scope: string): number {
+  const { c } = hub.db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM item i JOIN artifact a ON a.id = i.artifact_id WHERE a.scope = ?",
+    )
+    .get(scope) as { c: number };
+  return c;
 }
 
 async function withStudio<T>(
@@ -617,9 +635,8 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         .prepare(
           `INSERT INTO ingest_job(
              task_id, scope, principal_id, op_id, request_hash, submitted_url, modality,
-             state, progress_pct, stage, retriable, attempts, max_attempts, ssrf_policy_ok,
-             created_at, updated_at, expires_at
-           ) VALUES ('tsk_old','a','owner','retry-v071',?,NULL,'agent_note','queued',5,'accepted',1,1,3,0,?,?,?)`,
+             state, progress_pct, stage, created_at, updated_at, expires_at
+           ) VALUES ('tsk_old','a','owner','retry-v071',?,NULL,'agent_note','queued',5,'accepted',?,?,?)`,
         )
         .run(
           "fc3830d73e89fbc05d69eb307b6865fe9093283cdf87d6ece04a441520fee4d8",
@@ -744,31 +761,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         canonicalKey: "yt:abc",
         canonicalUrl: "https://example.invalid/v",
         title: "Video",
-        extractorUsed: "yt_dlp_vtt",
-        ssrfPolicyOk: true,
-        items: [
-          {
-            itemKind: "video_transcript",
-            text: "externo",
-            contextHeader: "Video",
-            spans: [
-              {
-                ordinal: 0,
-                startOffset: 0,
-                endOffset: 7,
-                text: "externo",
-                contextHeader: "Video",
-                textHash: "h",
-                sectionPath: "Video",
-                timeStartMs: 61_000,
-                timeEndMs: 65_000,
-                pageNumber: null,
-                filePath: null,
-                symbolName: null,
-              },
-            ],
-          },
-        ],
+        items: [{ itemKind: "video_transcript", text: "externo" }],
       });
       expect(() =>
         hub.rollbackArtifactRevision(owner, {
@@ -920,7 +913,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
           opId: "cap-d-20",
         }),
       ).toThrow(RangeError);
-      expect(hub.getOpenDraftOverview(owner).count).toBe(21); // 20 on cap.md + 1 dupDraft on trust.md
+      expect(hub.listDocumentDrafts(owner)).toHaveLength(21); // 20 on cap.md + 1 dupDraft on trust.md
 
       // SP2: scope/path collision, case collision, file/dir conflict, and >500 pagination
       await runner.submitAndWait(owner, {
@@ -1001,13 +994,8 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         whySaved: why,
         opId: "r2-orphan-1",
       });
-      const envId = (
-        hub.db
-          .prepare("SELECT envelope_id AS e FROM item WHERE id = ?")
-          .get(orphan.draft.itemId) as {
-          e: string;
-        }
-      ).e;
+      const sealed = sealAsBefore(hub, vaultDir, orphan.draft.itemId);
+      expect(sealed.map((file) => existsSync(file))).toEqual([true, true]);
       hub.discardDocumentDraft(owner, orphan.draft.itemId);
       expect(
         (
@@ -1018,11 +1006,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
           }
         ).c,
       ).toBe(0);
-      const envRow = hub.db
-        .prepare("SELECT vault_path, shredded_at FROM vault_envelope WHERE id = ?")
-        .get(envId) as { vault_path: string; shredded_at: number | null };
-      expect(envRow.shredded_at).not.toBeNull();
-      expect(existsSync(join(vaultDir, envRow.vault_path))).toBe(false);
+      expect(sealed.map((file) => existsSync(file))).toEqual([false, false]);
 
       // Re-creating the same path and purging works with zero residual old text
       const recreated = await runner.submitAndWait(owner, {
@@ -1284,17 +1268,8 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         whySaved: why,
         opId: "v081-orphan-1",
       });
-      const orphanEnvId = (
-        hub.db.prepare("SELECT envelope_id FROM item WHERE id = ?").get(orphan.draft.itemId) as {
-          envelope_id: string;
-        }
-      ).envelope_id;
+      sealAsBefore(hub, vaultDir, orphan.draft.itemId);
       hub.discardDocumentDraft(owner, orphan.draft.itemId);
-      const envRow = hub.db
-        .prepare("SELECT vault_path, shredded_at FROM vault_envelope WHERE id = ?")
-        .get(orphanEnvId) as { vault_path: string; shredded_at: number | null };
-      expect(envRow.shredded_at).not.toBeNull();
-      expect(existsSync(join(vaultDir, envRow.vault_path))).toBe(false);
       // NV-03: verify immediate post-discard canary absence in DB and WAL without manual checkpoint
       expect(readFileSync(dbPath).includes(Buffer.from(canary))).toBe(false);
       const walPath = `${dbPath}-wal`;
@@ -1322,30 +1297,6 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
       expect(orphanSec?.outcome).toBe("shredded");
       expect(orphanSec?.detail).not.toContain(canary);
 
-      // Verify pre-discard vault envelope actually existed before discarding an orphan draft
-      const canary2 = "CANARY_DISCARD_VAULT_EXIST_V081";
-      const orphan2 = hub.proposeDocumentDraft(agent, {
-        scope: "exp-full",
-        docPath: "orphan-audit-2.md",
-        title: `Title ${canary2}`,
-        text: `Secret body ${canary2}`,
-        whySaved: why,
-        opId: "v081-orphan-2",
-      });
-      const env2Id = (
-        hub.db.prepare("SELECT envelope_id FROM item WHERE id = ?").get(orphan2.draft.itemId) as {
-          envelope_id: string;
-        }
-      ).envelope_id;
-      const env2Path = (
-        hub.db.prepare("SELECT vault_path FROM vault_envelope WHERE id = ?").get(env2Id) as {
-          vault_path: string;
-        }
-      ).vault_path;
-      expect(existsSync(join(vaultDir, env2Path))).toBe(true);
-      hub.discardDocumentDraft(owner, orphan2.draft.itemId);
-      expect(existsSync(join(vaultDir, env2Path))).toBe(false);
-
       const nonOrphan = hub.proposeDocumentDraft(agent, {
         scope: "exp-full",
         docPath: "guia/inicio.md",
@@ -1372,32 +1323,8 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         modality: "local_doc",
         canonicalKey: "doc:tag-test.md",
         title: "Tag Test",
-        extractorUsed: "manual_text",
-        ssrfPolicyOk: false,
         tags: ["normal", secretCanary],
-        items: [
-          {
-            itemKind: "project_doc",
-            text: "texto limpo",
-            contextHeader: "Tag Test",
-            spans: [
-              {
-                ordinal: 0,
-                startOffset: 0,
-                endOffset: 11,
-                text: "texto limpo",
-                contextHeader: "Tag Test",
-                textHash: "clean",
-                sectionPath: "Tag Test",
-                timeStartMs: null,
-                timeEndMs: null,
-                pageNumber: null,
-                filePath: null,
-                symbolName: null,
-              },
-            ],
-          },
-        ],
+        items: [{ itemKind: "project_doc", text: "texto limpo" }],
       });
       expect(ingWithSecretTag.secretsBlocked).toBeGreaterThanOrEqual(1);
       const ingTags = (
@@ -1489,10 +1416,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
       expect(statSync(join(looseDir, "docs")).mode & 0o777).toBe(0o700);
 
       // SEC-18 mid-write failure: lock the second document in export order so write #1 succeeds and write #2 fails mid-loop
-      const orderedDocs = hub.listLivingDocumentsPage(owner, {
-        scopes: ["p-sec"],
-        limit: 10,
-      }).documents;
+      const orderedDocs = hub.listLivingDocuments(owner, { scopes: ["p-sec"] });
       expect(orderedDocs.length).toBe(2);
       const partialDir = join(dir, "exp-partial");
       const firstFile = join(partialDir, "docs", "p-sec", orderedDocs[0]?.path as string);
@@ -1598,13 +1522,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
           },
         },
       ];
-      const beforeItems = Number(
-        (
-          hub.db
-            .prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-sec' AND deleted_at IS NULL")
-            .get() as { c: number }
-        ).c,
-      );
+      const beforeItems = countItems(hub, "p-sec");
       for (let i = 0; i < badCalls.length; i++) {
         const res = (await dispatcher.dispatch(
           {
@@ -1617,14 +1535,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         )) as JsonRpcResponse;
         expect((res.result as { isError?: boolean }).isError).toBe(true);
       }
-      const afterItems = Number(
-        (
-          hub.db
-            .prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-sec' AND deleted_at IS NULL")
-            .get() as { c: number }
-        ).c,
-      );
-      expect(afterItems).toBe(beforeItems);
+      expect(countItems(hub, "p-sec")).toBe(beforeItems);
 
       // Non-object params.arguments (array) returns JSON-RPC error
       const arrRes = (await dispatcher.dispatch(
@@ -1774,13 +1685,6 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
         });
         expect((badDocList.result as { isError?: boolean }).isError).toBe(true);
 
-        const itemCount = Number(
-          (
-            hub.db.prepare("SELECT COUNT(*) AS c FROM item WHERE scope = 'p-mcp'").get() as {
-              c: number;
-            }
-          ).c,
-        );
         const jobCount = Number(
           (
             hub.db.prepare("SELECT COUNT(*) AS c FROM ingest_job WHERE scope = 'p-mcp'").get() as {
@@ -1788,7 +1692,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
             }
           ).c,
         );
-        expect(itemCount).toBe(0);
+        expect(countItems(hub, "p-mcp")).toBe(0);
         expect(jobCount).toBe(0);
       } finally {
         child.stdin.end();

@@ -104,8 +104,6 @@ test(`company scale: ${MEMBERS} members each see their own unit and never anothe
         scope,
         rawSubmittedRef: `file:///acervo/${slug}.md`,
         whySaved: "Documento sintético do acervo corporativo de escala",
-        extractorUsed: payload.extractorUsed,
-        ssrfPolicyOk: true,
       });
     };
     timed("ingestCorpusMs", () => {

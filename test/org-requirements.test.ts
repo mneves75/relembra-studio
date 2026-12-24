@@ -91,8 +91,6 @@ function seed(hub: StudioHub, owner: StudioPrincipal, scope: string, slug: strin
     scope,
     rawSubmittedRef: `file:///acervo/${slug}.md`,
     whySaved: "Documento de revisão independente",
-    extractorUsed: payload.extractorUsed,
-    ssrfPolicyOk: true,
   });
 }
 
@@ -181,32 +179,8 @@ function videoWithOriginal(hub: StudioHub, owner: StudioPrincipal) {
     rawSubmittedRef: "https://youtu.be/reviewOriginal",
     whySaved: "Legenda para revisar o original",
     title: "Treino",
-    snapshotContent: "ORIGINAL_REVIEW!",
-    snapshotFormat: "markdown",
-    items: [
-      {
-        itemKind: "video_transcript",
-        text: "Slide de treino da unidade",
-        spans: [
-          {
-            ordinal: 0,
-            startOffset: 0,
-            endOffset: 26,
-            text: "Slide de treino da unidade",
-            contextHeader: "Treino | @00:10:slide=1",
-            textHash: "revkf",
-            sectionPath: "@00:10:slide=1",
-            timeStartMs: 10_000,
-            timeEndMs: 12_000,
-            pageNumber: null,
-            filePath: null,
-            symbolName: null,
-          },
-        ],
-      },
-    ],
-    extractorUsed: "yt_dlp",
-    ssrfPolicyOk: true,
+    original: { content: "ORIGINAL_REVIEW!", shows: String },
+    items: [{ itemKind: "video_transcript", text: "Slide de treino da unidade" }],
   });
 }
 
