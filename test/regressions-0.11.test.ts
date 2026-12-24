@@ -246,6 +246,11 @@ test("revalidating a video never compares its transcript with the web page", () 
     expect(await revalidate(200)).toMatchObject({ freshnessStatus: "fresh" });
   }));
 
+const refuseWrites = (studioDb: StudioDatabase, change: string) =>
+  studioDb.db.exec(
+    `CREATE TRIGGER refuse_writes BEFORE ${change} BEGIN SELECT RAISE(ABORT, 'write refused'); END`,
+  );
+
 test("a purge that fails after its commit still moves the event number", () =>
   withStudio(async (studio) => {
     const { hub, studioDb } = studio;
@@ -298,12 +303,71 @@ test("a purge whose last cleanup throws is partial everywhere, and so is a resum
     const erasure = hub.listAuditReads(owner).find((row) => row.action === "shred");
     expect(erasure?.detail).toBe(`partially purged ${artifact.canonicalKey}`);
 
+    const outcomes = (type: string) =>
+      studioDb.db
+        .prepare("SELECT outcome FROM security_audit_event WHERE event_type = ? ORDER BY rowid")
+        .all(type)
+        .map((row) => row["outcome"]);
     failSecondCleanup();
     expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(1);
     expect(status()).toBe("partial");
+    expect(outcomes("purge_resumed")).toEqual(["partial"]);
+
+    // A resume that cannot write its own record must stay open for the next one.
+    refuseWrites(studioDb, "INSERT ON security_audit_event");
+    for (const prepare of [failSecondCleanup, () => {}]) {
+      studioDb.walCheckpointTruncate = truncate;
+      prepare();
+      await expect(hub.resumePartialPurges(owner)).rejects.toThrow("write refused");
+      expect(status()).toBe("partial");
+    }
+    studioDb.db.exec("DROP TRIGGER refuse_writes");
     studioDb.walCheckpointTruncate = truncate;
     expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(0);
     expect(status()).toBe("done");
+    expect(outcomes("purge_resumed")).toEqual(["partial", "ok"]);
+
+    studioDb.walCheckpointTruncate = () => {
+      throw new Error("disk full");
+    };
+    const replay = await hub.replayErasures(owner, hub.exportErasureTombstones(owner));
+    expect(replay.walCheck).not.toEqual([0, 0, 0]);
+    expect(outcomes("erasure_replayed")).toEqual(["partial"]);
+    studioDb.walCheckpointTruncate = truncate;
+  }));
+
+test("the purge ledger and the audit history agree when either write is refused", () =>
+  withStudio(async ({ hub, runner, studioDb }) => {
+    const truncate = studioDb.walCheckpointTruncate.bind(studioDb);
+    for (const cleanupFails of [true, false]) {
+      const { artifact } = await runner.submitAndWait(owner, {
+        scope,
+        opId: `agree-${cleanupFails}`,
+        text: `Text to erase ${cleanupFails}`,
+        whySaved,
+      });
+      if (!artifact) throw new Error("expected a note");
+      const { confirmToken } = hub.planPurge(owner, artifact.id);
+      let calls = 0;
+      studioDb.walCheckpointTruncate = () => {
+        calls += 1;
+        return cleanupFails && calls === 2 ? [1, 1, 1] : truncate();
+      };
+      refuseWrites(studioDb, "UPDATE ON audit_read");
+      await hub.executePurge(owner, artifact.id, confirmToken).catch(() => {});
+      studioDb.db.exec("DROP TRIGGER refuse_writes");
+      studioDb.walCheckpointTruncate = truncate;
+      const detail = hub
+        .listAuditReads(owner)
+        .find(
+          (row) => row.action === "shred" && row.detail?.endsWith(artifact.canonicalKey),
+        )?.detail;
+      expect(detail).toBe(`partially purged ${artifact.canonicalKey}`);
+      expect(await hub.resumePartialPurges(owner)).toMatchObject({
+        completed: 1,
+        remainingPartial: 0,
+      });
+    }
   }));
 
 test("event numbers name the server run, and answers that searches change carry none", () =>

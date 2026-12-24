@@ -3371,7 +3371,7 @@ export class StudioHub {
       const memFailed =
         [...memResults.values()].filter((ok) => !ok).length + inFlightPromIds.length;
 
-      // Step 4: VACUUM + initial checkpoint + audit + ledger writes, THEN final truncate checkpoint!
+      // Step 4: VACUUM and checkpoint, record "partial", then let a second clean checkpoint complete it.
       this.db.exec("VACUUM");
       const walCheck1 = this.studioDb.walCheckpointTruncate();
       const integrity = this.studioDb.checkIntegrity();
@@ -3399,55 +3399,43 @@ export class StudioHub {
       };
 
       const finishedAt = this.clock.now();
-      this.db
-        .prepare(
-          `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
-           VALUES (?, ?, 'wal_truncate', 'main_wal', ?, 'wal_checkpoint_truncate', ?, ?)`,
-        )
-        .run(
-          `dt_${randomUUID()}`,
-          ledgerId,
-          walPurged ? "wal_purged" : "failed",
-          JSON.stringify({ walCheck1, integrity, envFailed, memFailed }),
-          finishedAt,
-        );
-
-      this.db
-        .prepare(
-          "UPDATE deletion_ledger SET status = ?, completed_at = ?, proof_json = ? WHERE id = ?",
-        )
-        .run(walPurged ? "done" : "partial", finishedAt, JSON.stringify(purgeProofMeta), ledgerId);
-
-      const partialDetail = `partially purged ${art.canonicalKey}`;
-      const auditId = this.recordAudit({
-        actor: principal.id,
-        action: "shred",
-        scope: art.scope,
-        resultCount: 1,
-        detail: walPurged ? `purged ${art.canonicalKey}` : partialDetail,
-      });
-
-      // Final WAL truncation AFTER all ledger & audit writes so -wal on disk ends strictly at [0,0,0]!
-      const { wal: walFinal, clean: walFinalClean } = this.truncateAndSyncWalScrub(walPurged);
-      const finalOk = walPurged && walFinalClean;
-      if (walPurged && !finalOk) {
-        const failAt = this.clock.now();
+      const auditId = this.runImmediate(() => {
         this.db
           .prepare(
-            "UPDATE deletion_target SET state = 'failed', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+            `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
+             VALUES (?, ?, 'wal_truncate', 'main_wal', 'failed', 'wal_checkpoint_truncate', ?, ?)`,
           )
           .run(
-            JSON.stringify({ walCheck1, walFinal, integrity, envFailed, memFailed }),
-            failAt,
+            `dt_${randomUUID()}`,
             ledgerId,
+            JSON.stringify({ walCheck1, integrity, envFailed, memFailed }),
+            finishedAt,
           );
         this.db
-          .prepare("UPDATE deletion_ledger SET status = 'partial', proof_json = ? WHERE id = ?")
-          .run(JSON.stringify({ ...purgeProofMeta, walFinal }), ledgerId);
+          .prepare(
+            "UPDATE deletion_ledger SET status = 'partial', completed_at = ?, proof_json = ? WHERE id = ?",
+          )
+          .run(finishedAt, JSON.stringify(purgeProofMeta), ledgerId);
+        return this.recordAudit({
+          actor: principal.id,
+          action: "shred",
+          scope: art.scope,
+          resultCount: 1,
+          detail: `partially purged ${art.canonicalKey}`,
+        });
+      });
+
+      const { wal: walFinal, clean: finalOk } = this.finishErasure(walPurged, () => {
+        this.db
+          .prepare(
+            "UPDATE deletion_target SET state = 'wal_purged' WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
+          )
+          .run(ledgerId);
+        this.db.prepare("UPDATE deletion_ledger SET status = 'done' WHERE id = ?").run(ledgerId);
         this.db
           .prepare("UPDATE audit_read SET detail = ? WHERE id = ?")
-          .run(partialDetail, auditId);
-      }
+          .run(`purged ${art.canonicalKey}`, auditId);
+      });
 
       const targets = (
         this.db
@@ -3692,7 +3680,15 @@ export class StudioHub {
           walCheck1[2] === 0 &&
           integrity.dbOk &&
           integrity.ftsOk;
-        if (cleanWal) {
+        const recordResume = (outcome: "ok" | "partial") =>
+          this.recordSecurityEvent({
+            actor: principal.id,
+            eventType: "purge_resumed",
+            scope: row.scope,
+            outcome,
+            detail: `resumed ledger ${row.id}`,
+          });
+        const { clean } = this.finishErasure(cleanWal, () => {
           this.db
             .prepare(
               `INSERT INTO deletion_target(id, ledger_id, target_kind, target_id, state, proof_kind, detail, updated_at)
@@ -3710,27 +3706,10 @@ export class StudioHub {
               "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
             )
             .run(now, JSON.stringify({ ...meta, walCheck1, integrity, resumedAt: now }), row.id);
-          const { wal: walPost, clean: resumeClean } = this.truncateAndSyncWalScrub();
-          this.recordSecurityEvent({
-            actor: principal.id,
-            eventType: "purge_resumed",
-            scope: row.scope,
-            outcome: resumeClean ? "ok" : "partial",
-            detail: `resumed ledger ${row.id}`,
-          });
-          if (resumeClean) {
-            completed += 1;
-          } else {
-            this.db
-              .prepare(
-                "UPDATE deletion_target SET state = 'failed', detail = ?, updated_at = ? WHERE ledger_id = ? AND target_kind = 'wal_truncate'",
-              )
-              .run(JSON.stringify({ resumed: true, walCheck1, walPost }), now, row.id);
-            this.db
-              .prepare("UPDATE deletion_ledger SET status = 'partial' WHERE id = ?")
-              .run(row.id);
-          }
-        }
+          recordResume("ok");
+        });
+        if (clean) completed += 1;
+        else recordResume("partial");
       }
     }
 
@@ -3901,22 +3880,26 @@ export class StudioHub {
       }
     }
 
+    let walCheck: readonly [number, number, number];
     if (tombstones.length > 0) {
       if (artifactsRemoved > 0 || memoriesRedacted > 0) {
         this.db.prepare("UPDATE wal_scrub SET redacted = redacted + 1 WHERE id = 1").run();
       }
       this.db.exec("VACUUM");
-      this.recordSecurityEvent({
-        actor: principal.id,
-        eventType: "erasure_replayed",
-        scope: tombstones[0]?.scope ?? null,
-        outcome: "ok",
-        detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
-      });
+      const recordReplay = (outcome: "ok" | "partial") =>
+        this.recordSecurityEvent({
+          actor: principal.id,
+          eventType: "erasure_replayed",
+          scope: tombstones[0]?.scope ?? null,
+          outcome,
+          detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
+        });
+      const finished = this.finishErasure(true, () => recordReplay("ok"));
+      if (!finished.clean) recordReplay("partial");
+      walCheck = finished.wal;
+    } else {
+      walCheck = this.truncateWal();
     }
-    const { wal: walCheck } = this.truncateAndSyncWalScrub(
-      tombstones.length > 0 && (artifactsRemoved > 0 || memoriesRedacted > 0),
-    );
     return {
       tombstonesProcessed: tombstones.length,
       artifactsRemoved,
@@ -3926,32 +3909,32 @@ export class StudioHub {
     };
   }
 
-  private truncateAndSyncWalScrub(shouldSync = true): {
-    readonly wal: readonly [number, number, number];
-    readonly clean: boolean;
-  } {
-    // The erasure is already committed, so a checkpoint that throws is one more unclean result.
-    const truncate = (): readonly [number, number, number] => {
-      try {
-        return this.studioDb.walCheckpointTruncate();
-      } catch {
-        return [1, -1, -1];
-      }
-    };
-    let wal = truncate();
-    let clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
-    if (clean && shouldSync) {
-      const scrubRow = cachedStmt(
-        this.db,
-        "SELECT redacted, scrubbed FROM wal_scrub WHERE id = 1",
-      ).get() as { redacted: number; scrubbed: number };
-      if (scrubRow.scrubbed < scrubRow.redacted) {
-        cachedStmt(this.db, "UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1").run(
-          scrubRow.redacted,
-        );
-        wal = truncate();
-        clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
-      }
+  /** The erasure is already committed, so a checkpoint that throws is one more unclean result. */
+  private truncateWal(): readonly [number, number, number] {
+    try {
+      return this.studioDb.walCheckpointTruncate();
+    } catch {
+      return [1, -1, -1];
+    }
+  }
+
+  /**
+   * Runs `claim` only after a clean checkpoint, in one transaction with the scrub counter. Until
+   * then the stored records must say "partial": whatever stops this leaves an erasure to resume.
+   */
+  private finishErasure(
+    eligible: boolean,
+    claim: () => void,
+  ): { readonly wal: readonly [number, number, number]; readonly clean: boolean } {
+    const wal = this.truncateWal();
+    const clean = eligible && wal.every((count) => count === 0);
+    if (clean) {
+      this.runImmediate(() => {
+        this.db.exec("UPDATE wal_scrub SET scrubbed = max(scrubbed, redacted) WHERE id = 1");
+        claim();
+      });
+      // Only tidies up: the log now holds the claim itself, never erased content.
+      this.truncateWal();
     }
     return { wal, clean };
   }
