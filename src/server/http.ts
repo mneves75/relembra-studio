@@ -1,7 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import {
@@ -21,8 +19,10 @@ import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
+  isStudioOwner,
   LicenseFirewallError,
   type TokenPolicyStore,
   validateHostAndOrigin,
@@ -35,6 +35,7 @@ import { SseBroker } from "./sse.js";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_ORG_REVALIDATE_MS = 2_000;
+const EXTERNAL_CHANGE_CHECK_MS = 1_000;
 const FORWARDING_HEADERS = [
   "forwarded",
   "x-forwarded-for",
@@ -69,41 +70,43 @@ function parsePublicOrigin(raw: string): { readonly origin: string; readonly hos
   return { origin: url.origin, host: url.host };
 }
 
-function resolveUiDir(): string | null {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [join(here, "..", "ui"), join(here, "..", "..", "src", "ui")];
-  for (const dir of candidates) {
-    if (existsSync(join(dir, "index.html"))) return dir;
-  }
-  return null;
-}
+/** The built pages, also when the server itself runs from source. */
+const UI_DIR = fileURLToPath(new URL("../../dist/ui", import.meta.url));
 
+/** Everything the build writes to dist/ui. Pages carry their own CSS and JS. */
 const STATIC_MIME: Readonly<Record<string, string>> = {
   "/index.html": "text/html; charset=utf-8",
-  "/styles.css": "text/css; charset=utf-8",
-  "/app.js": "application/javascript; charset=utf-8",
+  "/panels.js": "application/javascript; charset=utf-8",
   "/doc-inspector.js": "application/javascript; charset=utf-8",
   "/doc-inspector.css": "text/css; charset=utf-8",
-  "/theme-init.js": "application/javascript; charset=utf-8",
   "/manual.html": "text/html; charset=utf-8",
-  "/manual.css": "text/css; charset=utf-8",
-  "/manual.js": "application/javascript; charset=utf-8",
   "/i18n-en.js": "application/javascript; charset=utf-8",
   "/manual-en.js": "application/javascript; charset=utf-8",
-  "/session-handoff.js": "application/javascript; charset=utf-8",
-  "/fonts/inter-tight.woff2": "font/woff2",
 };
 
-function applySecurityHeaders(res: ServerResponse, isHtmlOrUi = false): void {
+function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
-  if (isHtmlOrUi) {
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
-    );
-  }
+}
+
+const WRITE_TOOLS = new Set(
+  STUDIO_TOOL_MANIFEST.filter((tool) => !tool.annotations.readOnlyHint).map((tool) => tool.name),
+);
+/** What a write tool can also do without writing. */
+const READ_ACTIONS = new Set(["get", "list", "history", "diff", "list_drafts"]);
+
+/** A refused call counts too, because an approval can fail after it has written. */
+function mayWrite(body: unknown): boolean {
+  const { method, params } = (body ?? {}) as {
+    method?: unknown;
+    params?: { name?: unknown; arguments?: { action?: unknown } | null };
+  };
+  return (
+    method === "tools/call" &&
+    WRITE_TOOLS.has(String(params?.name)) &&
+    !READ_ACTIONS.has(String(params?.arguments?.action))
+  );
 }
 
 function decodePathSegment(raw: string): string {
@@ -129,9 +132,7 @@ function trimmedString(body: Record<string, unknown>, key: string): string | und
 }
 
 function requireOwner(principal: StudioPrincipal): void {
-  if (principal.actorKind !== "human" || principal.trustCeiling !== "owner") {
-    throw new ScopeDeniedError("own");
-  }
+  if (!isStudioOwner(principal)) throw new ScopeDeniedError("own");
 }
 
 function memoryStats(hub: StudioHub, principal: StudioPrincipal) {
@@ -357,28 +358,28 @@ export async function startStudioHttpServer(
   const servePublicUi = options.publicUi === true;
   const org = options.orgDirectory;
 
-  // Member access can change at any time, from this process or from the CLI in another one.
-  // The directory generation says when: open streams are then re-resolved, so an offboarded
-  // member's stream ends and a narrowed grant stops delivering events.
-  let orgGeneration = org?.generation();
+  // Member access can change at any time, from this process or from the CLI in another one, and
+  // tokens expire on their own. Open streams are then re-resolved, so an offboarded member's
+  // stream ends and a narrowed grant stops delivering events.
   const syncOrgAccess = (): void => {
-    if (!org || sse.clientCount() === 0) return;
-    let current: number | undefined;
-    try {
-      current = org.generation();
-    } catch {
-      current = undefined;
-    }
-    if (current !== undefined && current !== orgGeneration) {
-      orgGeneration = current;
-    }
-    sse.revalidate();
+    if (org && sse.clientCount() > 0) sse.revalidate();
   };
   const sse: SseBroker = new SseBroker({ beforePublish: syncOrgAccess });
   const orgTimer = org
     ? setInterval(syncOrgAccess, Math.max(10, options.orgRevalidateMs ?? DEFAULT_ORG_REVALIDATE_MS))
     : undefined;
   orgTimer?.unref();
+  // Agents on stdio and the CLI write to the same database from other processes. SQLite counts
+  // their commits, so an open page hears about them too.
+  let seenVersion = options.hub.externalVersion();
+  const externalTimer = setInterval(() => {
+    if (sse.clientCount() === 0) return;
+    const current = options.hub.externalVersion();
+    if (current === seenVersion) return;
+    seenVersion = current;
+    sse.announce();
+  }, EXTERNAL_CHANGE_CHECK_MS);
+  externalTimer.unref();
   const launchCodes = new Map<
     string,
     { readonly bearerToken: string; readonly expiresAt: number }
@@ -442,18 +443,14 @@ export async function startStudioHttpServer(
     return { hosts, origins };
   };
 
-  const uiDir = resolveUiDir();
-  const sendAsset = uiDir && createAssetSender(uiDir);
+  const sendAsset = createAssetSender(UI_DIR);
   const server = createServer(async (req, res) => {
     const replyJson = (
       status: number,
       body: unknown,
       extraHeaders?: Readonly<Record<string, string>>,
     ) => sendJson(res, status, body, extraHeaders, req.headers["accept-encoding"]);
-    const replySnapshotJson = (load: () => unknown) => {
-      const snapshotSeq = sse.currentSeq();
-      replyJson(200, load(), { "X-Event-Seq": String(snapshotSeq) });
-    };
+    let ownerWrite = false;
     try {
       const rawHost = req.headers["host"];
       const viaPublic =
@@ -508,14 +505,7 @@ export async function startStudioHttpServer(
           return;
         }
         const assetPath = pathname === "/" ? "/index.html" : pathname;
-        applySecurityHeaders(res, true);
-        if (!sendAsset) {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(
-            "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Relembra Studio</title></head><body><h1>Relembra Studio</h1></body></html>",
-          );
-          return;
-        }
+        applySecurityHeaders(res);
         if (!sendAsset(req, res, assetPath, STATIC_MIME[assetPath] ?? "application/octet-stream")) {
           replyJson(404, { error: "not_found" });
         }
@@ -610,6 +600,12 @@ export async function startStudioHttpServer(
         res.end(JSON.stringify({ error: "unauthorized" }));
         return;
       }
+      ownerWrite = method !== "GET" && isStudioOwner(principal);
+      const replySnapshotJson = (load: () => unknown) => {
+        // Taken before the read, so a write in between makes the page read again.
+        const seq = sse.seqFor(principal);
+        replyJson(200, load(), seq === undefined ? undefined : { "X-Event-Seq": seq });
+      };
 
       if (method === "POST" && pathname === "/mcp") {
         const headerProto = req.headers["mcp-protocol-version"];
@@ -628,6 +624,7 @@ export async function startStudioHttpServer(
         }
         const body = await readJsonBody(req);
         const rpcResp = await dispatcher.dispatch(body, principal);
+        if (mayWrite(body)) sse.announce();
         if (rpcResp === null) {
           applySecurityHeaders(res);
           res.writeHead(202, { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION });
@@ -1150,6 +1147,7 @@ export async function startStudioHttpServer(
       if (method === "POST" && pathname.startsWith("/api/facts/") && pathname.endsWith("/reject")) {
         const factId = segmentBetween(pathname, "/api/facts/", "/reject");
         options.hub.rejectFactCandidate(principal, factId);
+        sse.announce();
         replyJson(200, { rejected: factId });
         return;
       }
@@ -1185,10 +1183,11 @@ export async function startStudioHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        replySnapshotJson(() => ({
+        // Reads add audit rows and publish no event, so this answer never counts as current.
+        replyJson(200, {
           audit: options.hub.listAuditReads(principal, 100),
           securityEvents: options.hub.listSecurityEvents(principal, 100),
-        }));
+        });
         return;
       }
 
@@ -1218,15 +1217,17 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/purge/resume") {
         const result = await options.hub.resumePartialPurges(principal);
+        sse.announce();
         replyJson(200, { resume: result });
         return;
       }
 
       if (method === "GET" && pathname === "/api/cemetery") {
-        replySnapshotJson(() => ({
+        // Searches change these counts and publish no event, as with the audit above.
+        replyJson(200, {
           stats: options.hub.getCemeteryStats(principal),
           purgeTrail: options.hub.getDerivedPurgeTrail(principal),
-        }));
+        });
         return;
       }
 
@@ -1241,6 +1242,7 @@ export async function startStudioHttpServer(
         requireOwner(principal);
         const runnerFn = options.evalHandlers?.runEvalSuite ?? runStudioEvalSuite;
         const report = await runnerFn(options.hub, principal);
+        sse.announce();
         replyJson(200, { report });
         return;
       }
@@ -1327,6 +1329,8 @@ export async function startStudioHttpServer(
 
       replyJson(404, { error: "not_found" });
     } catch (err) {
+      // Purges and promotions commit in steps, so a failed write may have changed something.
+      if (ownerWrite) sse.announce();
       const status =
         err instanceof ScopeDeniedError ||
         err instanceof LicenseFirewallError ||
@@ -1372,9 +1376,11 @@ export async function startStudioHttpServer(
     issueLaunchCode,
     async close() {
       if (orgTimer) clearInterval(orgTimer);
+      clearInterval(externalTimer);
       launchCodes.clear();
       sse.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await runner.drain();
     },
   };
 }

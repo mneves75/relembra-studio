@@ -658,7 +658,9 @@ async function main(): Promise<void> {
           return;
         }
         const receipt = await hub.executePurge(owner, artifactId, confirm);
-        console.log(JSON.stringify({ mode: "purged", receipt }, null, 2));
+        const purged = receipt.stateReached === "wal_purged";
+        console.log(JSON.stringify({ mode: purged ? "purged" : "partial", receipt }, null, 2));
+        if (!purged) process.exitCode = 1;
         return;
       }
 
@@ -681,6 +683,7 @@ async function main(): Promise<void> {
             onClose: () => resolveDone(),
           });
         });
+        await runner.drain();
         return;
       }
 

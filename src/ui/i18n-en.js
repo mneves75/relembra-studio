@@ -1,4 +1,6 @@
-const EXACT = new Map([
+import { applyLang } from "./translate.js";
+
+export const TEXT = new Map([
   ["Segundo cérebro local", "Local second brain"],
   ["Abrir menu de áreas", "Open areas menu"],
   ["Acervo", "Library"],
@@ -46,7 +48,7 @@ const EXACT = new Map([
   ["Membro da empresa", "Company member"],
   ["Agente MCP", "MCP agent"],
   ["Ao vivo", "Live"],
-  ["Conectando", "Connecting"],
+  ["Sem sinal", "No signal"],
   ["Offline", "Offline"],
   ["Entrar", "Sign in"],
   ["Atualizar", "Refresh"],
@@ -57,6 +59,92 @@ const EXACT = new Map([
   ["Buscar", "Search"],
   ["Publicar", "Publish"],
   ["Descartar", "Discard"],
+  ["Ir para o conteúdo principal", "Skip to main content"],
+  [
+    "Cole o token que recebeu. Na máquina do Studio,",
+    "Paste the token you received. On the Studio machine,",
+  ],
+  ["já abre esta página conectada.", "opens this page already signed in."],
+  ["Token de acesso", "Access token"],
+  ["Conectar", "Connect"],
+  ["Não tem token? Veja", "No token? See"],
+  ["Primeiro acesso", "First access"],
+  ["no manual.", "in the manual."],
+  ["Atualizar visão geral", "Refresh overview"],
+  ["Artefatos", "Artifacts"],
+  ["Tarefas", "Jobs"],
+  ["Memórias", "Memories"],
+  ["Abrir Captura", "Open Capture"],
+  ["Escopo", "Scope"],
+  ["Tipo", "Type"],
+  ["Automático", "Automatic"],
+  ["Nota de agente", "Agent note"],
+  ["Artigo web", "Web article"],
+  ["Vídeo ou YouTube", "Video or YouTube"],
+  ["Repositório GitHub", "GitHub repository"],
+  ["Documento local", "Local document"],
+  ["URL pública", "Public URL"],
+  ["Deixe vazio para salvar só uma nota.", "Leave empty to save only a note."],
+  ["Caminho do documento", "Document path"],
+  ["Mesmo caminho cria nova revisão.", "The same path creates a new revision."],
+  ["Título", "Title"],
+  ["Texto ou Markdown", "Text or Markdown"],
+  ["Por que salvar", "Why save it"],
+  [
+    "Pelo menos 12 caracteres: o motivo volta junto em toda busca.",
+    "At least 12 characters: every search returns the reason too.",
+  ],
+  ["Propor como rascunho", "Propose as draft"],
+  [
+    "Sua conta só tem leitura nos escopos concedidos. Para capturar, peça acesso de escrita a quem administra o Studio.",
+    "Your account can only read its scopes. To capture, ask whoever runs this Studio for write access.",
+  ],
+  ["Tarefa", "Job"],
+  ["Estado", "State"],
+  ["Etapa", "Stage"],
+  ["Chave", "Key"],
+  ["Licença", "License"],
+  ["Frescor", "Freshness"],
+  ["Ações", "Actions"],
+  ["Caminho", "Path"],
+  ["Autor", "Author"],
+  ["Mudança", "Change"],
+  ["Todos os escopos", "All scopes"],
+  ["Modo", "Mode"],
+  ["Híbrido (RRF)", "Hybrid (RRF)"],
+  ["Semântico", "Semantic"],
+  ["Todos", "All"],
+  ["Só atualizados", "Up to date only"],
+  ["Pesquisar", "Search"],
+  ["Recarregar prévia do wake", "Reload wake preview"],
+  ["Busca externa", "External fetch"],
+  ["APIs externas", "External APIs"],
+  ["Licenças", "Licenses"],
+  ["Ação", "Action"],
+  ["Quem", "Who"],
+  ["Resultados", "Results"],
+  ["Detalhe", "Detail"],
+  ["Perguntas", "Questions"],
+  ["Acerto do Hub", "Hub accuracy"],
+  ["Baseline grep", "Grep baseline"],
+  ["Precisão de citação", "Citation precision"],
+  ["Abstenção F1", "Abstention F1"],
+  ["Injeções executadas", "Injections executed"],
+  ["Vazamentos clean-room", "Clean-room leaks"],
+  ["Execução", "Run"],
+  ["Reutilizados", "Reused"],
+  ["Taxa de reuso", "Reuse rate"],
+  ["Código de confirmação", "Confirmation code"],
+  ["Apagar definitivamente", "Purge permanently"],
+  ["Relembra Studio", "Relembra Studio"],
+  ["PT", "PT"],
+  ["EN", "EN"],
+  ["Link", "Link"],
+  ["Total", "Total"],
+  ["Hub BM25", "Hub BM25"],
+  ["McNemar p", "McNemar p"],
+  ["Lexical (BM25)", "Lexical (BM25)"],
+  ["relembra-studio serve --open", "relembra-studio serve --open"],
 ]);
 
 const ATTRS = [
@@ -81,51 +169,9 @@ const ATTRS = [
   ],
 ];
 
-const originals = new WeakMap();
-const attrOriginals = new WeakMap();
-
-function swapTextNode(node, isEn) {
-  const raw = node.nodeValue;
-  const trimmed = raw?.trim();
-  if (!trimmed) return;
-  if (!isEn) {
-    if (!originals.has(node)) return;
-    node.nodeValue = originals.get(node);
-    originals.delete(node);
-    return;
-  }
-  const hit = EXACT.get(trimmed);
-  if (!hit || originals.has(node)) return;
-  originals.set(node, raw);
-  node.nodeValue = raw.replace(trimmed, hit);
-}
-
-function swapElementAttr(el, attr, map, isEn) {
-  let saved = attrOriginals.get(el);
-  if (!isEn) {
-    if (!saved?.has(attr)) return;
-    el.setAttribute(attr, saved.get(attr));
-    saved.delete(attr);
-    return;
-  }
-  const cur = el.getAttribute(attr) || "";
-  const hit = map.get(cur);
-  if (!hit || saved?.has(attr)) return;
-  if (!saved) {
-    saved = new Map();
-    attrOriginals.set(el, saved);
-  }
-  saved.set(attr, cur);
-  el.setAttribute(attr, hit);
-}
-
-export function applyConsoleLang(lang) {
-  const isEn = lang === "en";
-  document.documentElement.lang = isEn ? "en" : "pt-BR";
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) swapTextNode(node, isEn);
-  for (const [attr, map] of ATTRS) {
-    for (const el of document.querySelectorAll(`[${attr}]`)) swapElementAttr(el, attr, map, isEn);
-  }
-  document.title = isEn ? "Relembra Studio · Local Second Brain" : "Relembra Studio";
-}
+export const applyConsoleLang = (lang) =>
+  applyLang(lang, {
+    text: TEXT,
+    attrs: ATTRS,
+    title: ["Relembra Studio", "Relembra Studio · Local Second Brain"],
+  });

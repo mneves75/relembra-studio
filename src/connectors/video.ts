@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import {
   chunkVideoKeyframes,
   chunkVideoTranscript,
@@ -14,9 +12,8 @@ import type { SubItemInput } from "../db/hub.js";
 import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
 import { buildMinimalSubprocessEnv } from "../security/policy.js";
 import { resolveAndPin, startSsrfPinningProxy } from "../security/ssrf.js";
-import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
-
-const execFileAsync = promisify(execFile);
+import { createCliRunner } from "./subprocess.js";
+import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 export const VISION_OCR_TIMEOUT_MS = 120_000;
 const ALLOWED_VIDEO_HOSTS = new Set([
@@ -29,24 +26,11 @@ const ALLOWED_VIDEO_HOSTS = new Set([
   "player.vimeo.com",
 ]);
 
-const defaultCliRunner: CliRunner = async (cmd, args, options) => {
-  try {
-    const out = await execFileAsync(cmd, [...args], {
-      cwd: options?.cwd,
-      timeout: options?.timeoutMs ?? VISION_OCR_TIMEOUT_MS,
-      maxBuffer: 24 * 1024 * 1024,
-      env: buildMinimalSubprocessEnv(options?.env),
-    });
-    return { code: 0, stdout: out.stdout, stderr: out.stderr };
-  } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-    return {
-      code: typeof e.code === "number" ? e.code : 1,
-      stdout: e.stdout ?? "",
-      stderr: e.stderr ?? e.message ?? "",
-    };
-  }
-};
+const defaultCliRunner = createCliRunner({
+  timeoutMs: VISION_OCR_TIMEOUT_MS,
+  maxBuffer: 24 * 1024 * 1024,
+  env: buildMinimalSubprocessEnv,
+});
 
 function parseVttTimestampMs(ts: string): number {
   const clean = ts.trim().replace(",", ".");
@@ -107,21 +91,6 @@ export function parseWebVtt(vttText: string): VideoCueInput[] {
     }
   }
   return cues;
-}
-
-export function buildFfmpegKeyframeArgs(videoPath: string, outPattern: string): string[] {
-  return [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-i",
-    videoPath,
-    "-vf",
-    "select='gt(scene,0.28)',showinfo",
-    "-fps_mode",
-    "vfr",
-    outPattern,
-  ];
 }
 
 export async function extractVideoArtifact(input: {

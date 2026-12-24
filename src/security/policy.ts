@@ -234,10 +234,6 @@ function parseSpdxExpression(expr: string): SpdxEval | null {
   return result;
 }
 
-export function validateSpdxExpression(expr: string): boolean {
-  return parseSpdxExpression(expr) !== null;
-}
-
 function minRankForSpdx(expr: string): SpdxEval {
   return parseSpdxExpression(expr) ?? { rank: 3, tier: "unknown" };
 }
@@ -303,6 +299,11 @@ export function isCleanRoomVisible(
   if (tier === "permissive" || tier === "owner_authored") return true;
   if (tier === "unlicensed" || tier === "proprietary" || tier === "unknown") return false;
   return itemKind === "github_release";
+}
+
+/** The person who runs this Studio, as opposed to an agent or a directory member. */
+export function isStudioOwner(principal: StudioPrincipal): boolean {
+  return principal.actorKind === "human" && principal.trustCeiling === "owner";
 }
 
 export function canPrincipalViewJob(

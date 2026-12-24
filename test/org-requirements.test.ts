@@ -491,9 +491,8 @@ describe("company mode requirements (written by an independent review)", () => {
         for (const p of [
           "/",
           "/index.html",
-          "/app.js",
-          "/styles.css",
-          "/theme-init.js",
+          "/panels.js",
+          "/doc-inspector.css",
           "/auth/launch?code=x",
         ]) {
           expect((await raw(srv.port, "GET", p, { Host: PUBLIC_HOST })).status).toBe(404);

@@ -13,6 +13,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { ScopeDeniedError } from "relembra";
 import type { IngestJobRunner } from "../connectors/runner.js";
 import { sha256Hex } from "../db/chunker.js";
+import { cachedStmt } from "../db/database.js";
 import { assertValidWhySaved, type StudioHub } from "../db/hub.js";
 import { scanAndRedactSecrets } from "../security/secrets.js";
 import type { DirectoryImportResult, MarkdownExportResult, StudioPrincipal } from "../types.js";
@@ -223,11 +224,19 @@ export function exportWorkspaceMarkdown(
     file: string;
   }[] = [];
 
+  // The list above holds only documents whose current text this principal may read.
+  const readHead = cachedStmt(
+    hub.db,
+    `SELECT i.revision, i.text, i.text_hash AS textHash
+     FROM artifact a JOIN item i ON i.id = a.current_item_id
+     WHERE a.id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
+  );
   for (const doc of docs) {
     if (doc.currentRevision === 0) continue;
-    const revInfo = hub.listArtifactRevisions(principal, { artifactId: doc.artifactId });
-    const head = revInfo.revisions.find((r) => r.branchStatus === "canonical");
-    if (!head || head.text === null) continue;
+    const head = readHead.get(doc.artifactId) as
+      | { revision: number; text: string | null; textHash: string }
+      | undefined;
+    if (typeof head?.text !== "string") continue;
     const normPath = normalizeDocPath(doc.path);
     const relOut = `docs/${scopeDirMap.get(doc.scope) as string}/${normPath}`;
     plannedWrites.push({ rel: relOut, content: head.text });
@@ -525,6 +534,8 @@ export async function importDirectoryToStudio(
   let updated = 0;
   let unchanged = 0;
 
+  // Checked before any write: the second file would replace the first as a new revision.
+  const sources = new Map<string, string>();
   for (const full of candidates) {
     const rel = relative(rootReal, full).split(sep).join("/");
     let docPath: string;
@@ -538,7 +549,26 @@ export async function importDirectoryToStudio(
       });
       continue;
     }
+    const other = sources.get(docPath);
+    if (other !== undefined) {
+      throw new RangeError(
+        `"${relative(rootReal, other)}" and "${rel}" both import as "${docPath}"`,
+      );
+    }
+    sources.set(docPath, full);
+  }
 
+  const readHead = (canonicalKey: string) =>
+    cachedStmt(
+      hub.db,
+      `SELECT i.revision, i.text_hash
+       FROM artifact a
+       JOIN item i ON i.id = a.current_item_id
+       WHERE a.scope = ? AND a.canonical_key = ? AND a.deleted_at IS NULL
+         AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
+    ).get(options.scope, canonicalKey) as { revision: number; text_hash: string } | undefined;
+
+  for (const [docPath, full] of sources) {
     const rawBuf = readFileSync(full);
     if (rawBuf.includes(0)) {
       results.push({ path: docPath, status: "skipped", reason: "binary_content" });
@@ -552,15 +582,7 @@ export async function importDirectoryToStudio(
 
     const redactedHash = sha256Hex(scanAndRedactSecrets(text).redactedText);
     const canonicalKey = docCanonicalKey(docPath);
-    const liveRow = hub.db
-      .prepare(
-        `SELECT i.revision, i.text_hash
-         FROM artifact a
-         JOIN item i ON i.id = a.current_item_id
-         WHERE a.scope = ? AND a.canonical_key = ? AND a.deleted_at IS NULL
-           AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
-      )
-      .get(options.scope, canonicalKey) as { revision: number; text_hash: string } | undefined;
+    const liveRow = readHead(canonicalKey);
 
     if (liveRow && liveRow.text_hash === redactedHash) {
       unchanged += 1;
@@ -569,12 +591,13 @@ export async function importDirectoryToStudio(
     }
 
     if (options.dryRun) {
+      const revision = hub.nextRevision(`${options.scope}::${canonicalKey}::project_doc`);
       if (liveRow) {
         updated += 1;
-        results.push({ path: docPath, status: "updated", revision: liveRow.revision + 1 });
+        results.push({ path: docPath, status: "updated", revision });
       } else {
         imported += 1;
-        results.push({ path: docPath, status: "imported", revision: 1 });
+        results.push({ path: docPath, status: "imported", revision });
       }
       continue;
     }
@@ -596,15 +619,7 @@ export async function importDirectoryToStudio(
         `import failed for ${docPath}: job ended in state ${submitted.job.state}${submitted.job.errorDetail ? ` (${submitted.job.errorDetail})` : ""}`,
       );
     }
-    const nextRow = hub.db
-      .prepare(
-        `SELECT i.revision, i.text_hash
-         FROM artifact a
-         JOIN item i ON i.id = a.current_item_id
-         WHERE a.scope = ? AND a.canonical_key = ? AND a.deleted_at IS NULL
-           AND i.deleted_at IS NULL AND i.branch_status = 'canonical'`,
-      )
-      .get(options.scope, canonicalKey) as { revision: number; text_hash: string } | undefined;
+    const nextRow = readHead(canonicalKey);
     if (!nextRow || nextRow.text_hash !== redactedHash || nextRow.revision <= expectedRev) {
       throw new Error(
         `import verification failed for ${docPath}: head did not advance as expected`,

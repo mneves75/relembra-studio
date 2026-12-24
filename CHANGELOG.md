@@ -2,14 +2,57 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-24
+
+The console starts from one document, keeps its live updates after a dropped connection, and does not move while it loads. Numbers and causes are in [docs/performance.md](docs/performance.md).
+
+### Breaking
+
+- The package entry no longer exports `createEncryptedSparsebundle`, `attachEncryptedSparsebundle`, `detachSparsebundle`, `runGitleaksDirScan`, `buildFfmpegKeyframeArgs` and `validateSpdxExpression`. Nothing in Studio called them. `createEncryptedSparsebundle` never passed the password it asked for.
+- `X-Event-Seq` and the ids of the live stream are now `<run>.<number>`, for example `3f9c2ab1.42`, instead of a plain number. The run changes when the server restarts. Compare only numbers of the same run.
+- A capture that combines `url` with the text of a note or a local document is refused. Such a job stored the text and could never finish.
+- The server serves only the built pages in `dist/ui`. `/app.js`, `/styles.css`, `/theme-init.js`, `/manual.css` and `/manual.js` no longer exist, because each page carries its own CSS and JS.
+
+### Added
+
+- `docs/formal/LiveStream.tla` models the stream between server and page, for the owner and for everyone else. Its four controls each bring back one way of losing an update.
+- The build inlines each page's CSS and JS. The Content Security Policy allows those exact bytes by SHA-256 hash and still has no `unsafe-inline`.
+- Browser checks now cover reconnection, writes missed before the subscription, writes by another process, sign-in tokens off loopback, a token revoked during sign-in, and pages that arrive in pieces.
 
 ### Changed
 
-- The MCP instructions and tool descriptions now say what each tool returns, its default limits, and when to use the memory tools or the `kb_*` tools. `AGENTS.md` states the same rules without capitals for emphasis.
+- The first render needs 4 requests instead of 7 and 21% fewer bytes. Panel code loads after it. For the connected owner, Overview, Capture and Dossiers open again without a request when nothing changed.
+- Pages reconnect to the live stream on their own and read only what they missed.
+- Every pressed control answers, with reduced motion too. Tabs and the manual index switch at once, and dialogs close faster than they open.
+- CI runs tests, console and guide as three jobs.
+- A search saves its usage and audit rows in one transaction instead of up to 16. A Markdown export reads the current text of each document instead of its whole history.
+- The English console translates every fixed text. Text that arrives with your data stays in Portuguese.
+- On the console, the manual and the guide only position, scale and opacity are animated, and only when the system allows motion.
+- The MCP instructions and tool descriptions say what each tool returns, its default limits, and when to use the memory tools or the `kb_*` tools.
+- `bun run dev` builds before it starts.
 
 ### Fixed
 
+- The live stream never reconnected after a drop. A write between the first read and the subscription, by another process, or over MCP never reached an open page. The owner's page now hears of writes by another process or over MCP. Other pages find them when an area opens.
+- `X-Event-Seq` and the stream's event numbers counted every scope, so an agent or a member could tell from the gaps that others were active. Only the owner receives them now.
+- A capture whose operation id had already proposed a draft was reported as saved, and its text was lost. It is now a conflict.
+- A capture cancelled at the last moment could be stored anyway. The job and what it captured are now saved together.
+- `relembra-studio mcp` could exit before the captures it had accepted were stored.
+- Citations of a PDF counted text blocks and skipped blank pages, so they could name the wrong page. References captured before this version keep the old numbers until you capture the PDF again.
+- Revalidating a video compared its transcript with the web page and always called it out of date.
+- `import-dir` let a file replace another one when both names led to the same document path. It now stops before writing. Its dry run predicts the revision that the import creates.
+- A purge that could not clean every copy on disk was reported as done. The console and the command line now say it is incomplete, and the manual explains how to finish it.
+- The audit history called a purge complete even when it was not. It now says `partially purged`, and only changes to `purged`, together with the purge record, after the last cleanup is confirmed. A resumed purge or a replay after a backup restore that cannot finish the cleanup is recorded as `partial`.
+- A replay after a backup restore called itself complete when an encrypted copy could not be destroyed. It now counts these in `envelopesFailed`, and running it again finishes the work.
+- Text typed in the capture or search form and never sent stayed there after signing out. Every form is now emptied when a session ends.
+- A web server that kept sending a few bytes at a time could hold a capture open for ever, and with it the shutdown. A whole fetch, redirects included, now ends after 2 minutes.
+- A purge or an approval that failed after its first write left the open page with old data.
+- Text typed after sending a capture, while the page was still loading its code, was sent instead of what was submitted.
+- An older search could replace the results of a newer one, and results kept quoting a purged reference.
+- A page read that was waiting for its code when someone signed out ran in the next session.
+- Submitting the capture form twice in a row stored the capture twice.
+- `main` could shift the top bar when Chrome painted a page that was still arriving. English readers saw the Portuguese page first.
+- Evidence cards ran up to 234 px off a phone screen. Counts of one read as plurals. The queue showed raw error class names.
 - `note`, `supersede`, `kb_doc` and `kb_promote_candidate` no longer claim to be idempotent. In the first three `opId` is optional, and without one a repeated `note` or `kb_doc` `put` writes again. Every `propose` adds a new candidate.
 - `kb_compare` and `kb_dossier` now say that `upsert` and `compile` replace the whole matrix or dossier, so whatever the caller leaves out is deleted.
 

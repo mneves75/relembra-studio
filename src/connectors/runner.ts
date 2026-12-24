@@ -4,7 +4,7 @@ import { sep } from "node:path";
 import { OpConflictError, ScopeDeniedError } from "relembra";
 import { sha256Hex } from "../db/chunker.js";
 import { cachedStmt } from "../db/database.js";
-import type { StudioHub } from "../db/hub.js";
+import { type StudioHub, toIngestJob } from "../db/hub.js";
 import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
@@ -104,6 +104,7 @@ export class IngestJobRunner {
   private readonly reservedSlots = new Map<string, string>();
   private activeJobsTotal = 0;
   private readonly activeJobsByPrincipal = new Map<string, number>();
+  private readonly running = new Set<Promise<unknown>>();
 
   constructor(options: {
     readonly hub: StudioHub;
@@ -126,6 +127,15 @@ export class IngestJobRunner {
     this.maxConcurrentJobs = options.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS;
     this.maxConcurrentJobsPerPrincipal =
       options.maxConcurrentJobsPerPrincipal ?? DEFAULT_MAX_CONCURRENT_JOBS_PER_PRINCIPAL;
+  }
+
+  /** Waits for every accepted capture. Closing the database earlier would leave them unfinished. */
+  async drain(): Promise<void> {
+    while (this.running.size > 0) await Promise.all(this.running);
+  }
+
+  private announceJob(scope: string, id: string, principalId: string): void {
+    this.onEvent?.({ kind: "job_upsert", scope, id, principalId });
   }
 
   private reserveJobSlot(taskId: string, principalId: string): void {
@@ -165,7 +175,7 @@ export class IngestJobRunner {
     if (!canPrincipalViewJob(principal, scope, authorId)) {
       return undefined;
     }
-    return this.mapJob(row);
+    return toIngestJob(row);
   }
 
   cancelJob(principal: StudioPrincipal, taskId: string): IngestJob {
@@ -193,12 +203,7 @@ export class IngestJobRunner {
        WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
     ).run(now, taskId);
     if (cancelled.changes === 1) {
-      this.onEvent?.({
-        kind: "job_upsert",
-        scope: existing.scope,
-        id: taskId,
-        principalId: existing.principalId,
-      });
+      this.announceJob(existing.scope, taskId, existing.principalId);
     }
     return this.getJob(principal, taskId) as IngestJob;
   }
@@ -247,7 +252,8 @@ export class IngestJobRunner {
           });
         });
       },
-    );
+    ).finally(() => this.running.delete(done));
+    this.running.add(done);
 
     return { job: queued.job, done };
   }
@@ -274,11 +280,17 @@ export class IngestJobRunner {
       assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
     }
     const modality = inferModality(req);
+    const hasExternalUrl = typeof req.url === "string" && req.url.trim() !== "";
+    // Such a job would store the text and never fetch the page it names.
+    if (
+      hasExternalUrl &&
+      (modality === "agent_note" ||
+        (modality === "local_doc" &&
+          (req.text ?? req.rawBytesBase64 ?? req.filePath) !== undefined))
+    ) {
+      throw new RangeError(`url cannot be combined with the content of a ${modality}`);
+    }
     if (req.rawBytesBase64 !== undefined) {
-      const approx = Math.ceil((req.rawBytesBase64.length * 3) / 4);
-      if (approx > MAX_UPLOAD_BYTES) {
-        throw new RangeError("uploaded payload exceeds 4 MiB limit");
-      }
       const decoded = Buffer.from(req.rawBytesBase64, "base64");
       if (decoded.length === 0 || decoded.length > MAX_UPLOAD_BYTES) {
         throw new RangeError("uploaded payload must be non-empty and within 4 MiB limit");
@@ -319,11 +331,20 @@ export class IngestJobRunner {
     if (existingOpJob) {
       // Older jobs lack the input needed to establish that a retry is identical.
       if (existingOpJob["request_hash"] !== requestHash) throw new OpConflictError();
-      return { job: this.mapJob(existingOpJob), alreadyExisted: true };
+      return { job: toIngestJob(existingOpJob), alreadyExisted: true };
+    }
+    // Drafts and rollbacks use the same ids without a job. Answering with their record would
+    // report this capture as saved.
+    if (
+      cachedStmt(
+        this.hub.db,
+        "SELECT 1 FROM capture_event WHERE principal_id = ? AND op_id = ?",
+      ).get(principal.id, req.opId)
+    ) {
+      throw new OpConflictError();
     }
 
     const scopePolicy = this.hub.getScopePolicy(principal, req.scope);
-    const hasExternalUrl = typeof req.url === "string" && req.url.trim() !== "";
     if (hasExternalUrl && (req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch)) {
       throw new ExternalFetchBlockedError(
         `external fetch is blocked in scope "${req.scope}" (client/* or allow_external_fetch=0)`,
@@ -365,7 +386,7 @@ export class IngestJobRunner {
       this.releaseJobSlot(taskId);
       throw err;
     }
-    this.onEvent?.({ kind: "job_upsert", scope: req.scope, id: taskId, principalId: principal.id });
+    this.announceJob(req.scope, taskId, principal.id);
     return { job: this.getJob(principal, taskId) as IngestJob, alreadyExisted: false };
   }
 
@@ -398,6 +419,7 @@ export class IngestJobRunner {
         ) {
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
+        this.announceJob(req.scope, taskId, principal.id);
 
         const effectiveCleanRoom = strictestCleanRoomMode([
           principal.cleanRoomMode,
@@ -507,12 +529,7 @@ export class IngestJobRunner {
               taskId,
             );
           if (paused.changes === 1) {
-            this.onEvent?.({
-              kind: "job_upsert",
-              scope: req.scope,
-              id: taskId,
-              principalId: principal.id,
-            });
+            this.announceJob(req.scope, taskId, principal.id);
           }
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
@@ -533,12 +550,7 @@ export class IngestJobRunner {
               taskId,
             );
           if (refreshed.changes === 1) {
-            this.onEvent?.({
-              kind: "job_upsert",
-              scope: req.scope,
-              id: taskId,
-              principalId: principal.id,
-            });
+            this.announceJob(req.scope, taskId, principal.id);
           }
           return { job: this.getJob(principal, taskId) as IngestJob };
         }
@@ -554,72 +566,59 @@ export class IngestJobRunner {
 
         const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
         if (!committer) throw new ScopeDeniedError("write");
-        const latestBeforeCommit = cachedStmt(
-          this.hub.db,
-          "SELECT state FROM ingest_job WHERE task_id = ?",
-        ).get(taskId) as { state: JobState } | undefined;
-        if (controller.signal.aborted || latestBeforeCommit?.state !== "working") {
-          return { job: this.getJob(principal, taskId) as IngestJob };
-        }
-        const ingested = this.hub.ingestExtractedArtifact(committer, {
-          ...extracted.data,
-          ...(extraMeta ? { metadata: extraMeta } : {}),
-          opId: req.opId,
-          scope: req.scope,
-          whySaved: req.whySaved,
-          rawSubmittedRef: rawRef,
-          taskContext: req.taskContext,
-          tags: req.tags,
-          expectedRevision: req.expectedRevision,
-          extractorUsed: extracted.extractorUsed,
-          ssrfPolicyOk: extracted.ssrfPolicyOk,
-        });
-
-        const completed = cachedStmt(
-          this.hub.db,
-          `UPDATE ingest_job
-           SET state = 'completed', progress_pct = 100, stage = 'indexed',
-               artifact_id = ?, capture_event_id = ?, extractor_used = ?,
-               ssrf_policy_ok = ?, result_json = ?, updated_at = ?
-           WHERE task_id = ? AND state = 'working'`,
-        ).run(
-          ingested.artifact.id,
-          ingested.captureEvent.id,
-          extracted.extractorUsed,
-          extracted.ssrfPolicyOk ? 1 : 0,
-          JSON.stringify({
-            artifactId: ingested.artifact.id,
-            canonicalKey: ingested.artifact.canonicalKey,
-            spanCount: ingested.spanCount,
-            secretsBlocked: ingested.secretsBlocked,
-          }),
-          Date.now(),
-          taskId,
+        const { artifact } = this.hub.ingestExtractedArtifact(
+          committer,
+          {
+            ...extracted.data,
+            ...(extraMeta ? { metadata: extraMeta } : {}),
+            opId: req.opId,
+            scope: req.scope,
+            whySaved: req.whySaved,
+            rawSubmittedRef: rawRef,
+            taskContext: req.taskContext,
+            tags: req.tags,
+            expectedRevision: req.expectedRevision,
+            extractorUsed: extracted.extractorUsed,
+            ssrfPolicyOk: extracted.ssrfPolicyOk,
+          },
+          (stored) => {
+            const completed = cachedStmt(
+              this.hub.db,
+              `UPDATE ingest_job
+               SET state = 'completed', progress_pct = 100, stage = 'indexed',
+                   artifact_id = ?, capture_event_id = ?, extractor_used = ?,
+                   ssrf_policy_ok = ?, result_json = ?, updated_at = ?
+               WHERE task_id = ? AND state = 'working'`,
+            ).run(
+              stored.artifact.id,
+              stored.captureEvent.id,
+              extracted.extractorUsed,
+              extracted.ssrfPolicyOk ? 1 : 0,
+              JSON.stringify({
+                artifactId: stored.artifact.id,
+                canonicalKey: stored.artifact.canonicalKey,
+                spanCount: stored.spanCount,
+                secretsBlocked: stored.secretsBlocked,
+              }),
+              Date.now(),
+              taskId,
+            );
+            if (completed.changes !== 1) throw new Error("the job was cancelled");
+          },
         );
 
-        if (completed.changes === 1) {
-          this.onEvent?.({
-            kind: "artifact_upsert",
-            scope: req.scope,
-            id: ingested.artifact.id,
-            principalId: principal.id,
-          });
-          this.onEvent?.({
-            kind: "job_upsert",
-            scope: req.scope,
-            id: taskId,
-            principalId: principal.id,
-          });
-        }
-
-        const finalJob = this.getJob(principal, taskId) as IngestJob;
-        return {
-          job: finalJob,
-          ...(finalJob.state === "completed" ? { artifact: ingested.artifact } : {}),
-        };
+        this.onEvent?.({
+          kind: "artifact_upsert",
+          scope: req.scope,
+          id: artifact.id,
+          principalId: principal.id,
+        });
+        this.announceJob(req.scope, taskId, principal.id);
+        return { job: this.getJob(principal, taskId) as IngestJob, artifact };
       } catch (err) {
         const current = this.getJob(principal, taskId);
-        if (current && current.state !== "cancelled" && current.state !== "completed") {
+        if (current?.state === "cancelled") return { job: current };
+        if (current && current.state !== "completed") {
           const message = sanitizeErrorDetail(err instanceof Error ? err.message : String(err));
           const code =
             err instanceof LicenseFirewallError
@@ -640,12 +639,7 @@ export class IngestJobRunner {
             )
             .run(code, message, Date.now(), taskId);
           if (failed.changes === 1) {
-            this.onEvent?.({
-              kind: "job_upsert",
-              scope: req.scope,
-              id: taskId,
-              principalId: principal.id,
-            });
+            this.announceJob(req.scope, taskId, principal.id);
           }
         }
         throw err;
@@ -699,32 +693,5 @@ export class IngestJobRunner {
       "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
     ).run(state, pct, stage, Date.now(), taskId);
     return res.changes === 1;
-  }
-
-  private mapJob(r: Record<string, unknown>): IngestJob {
-    return {
-      taskId: r["task_id"] as string,
-      scope: r["scope"] as string,
-      principalId: r["principal_id"] as string,
-      opId: r["op_id"] as string,
-      artifactId: (r["artifact_id"] as string | null) ?? null,
-      captureEventId: (r["capture_event_id"] as string | null) ?? null,
-      submittedUrl: (r["submitted_url"] as string | null) ?? null,
-      modality: r["modality"] as IngestJob["modality"],
-      state: r["state"] as IngestJob["state"],
-      progressPct: r["progress_pct"] as number,
-      stage: (r["stage"] as string | null) ?? null,
-      retriable: r["retriable"] === 1,
-      attempts: r["attempts"] as number,
-      maxAttempts: r["max_attempts"] as number,
-      extractorUsed: (r["extractor_used"] as string | null) ?? null,
-      ssrfPolicyOk: r["ssrf_policy_ok"] === 1,
-      errorCode: (r["error_code"] as string | null) ?? null,
-      errorDetail: (r["error_detail"] as string | null) ?? null,
-      resultJson: (r["result_json"] as string | null) ?? null,
-      createdAt: r["created_at"] as number,
-      updatedAt: r["updated_at"] as number,
-      expiresAt: r["expires_at"] as number,
-    };
   }
 }

@@ -305,9 +305,6 @@ p {
   text-decoration: none;
   cursor: pointer;
   -webkit-touch-callout: none;
-  transition:
-    background-color 160ms var(--ease-out),
-    box-shadow 160ms var(--ease-out);
 }
 
 .tablist [role="tab"][aria-selected="true"] {
@@ -349,8 +346,9 @@ p {
   background: var(--surface);
 }
 
+/* Keep the space, so signing in or out never moves the manual link above it. */
 .session-card[hidden] {
-  display: none;
+  visibility: hidden;
 }
 
 .avatar {
@@ -471,11 +469,6 @@ p {
   font-weight: 520;
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background-color 160ms var(--ease-out),
-    border-color 160ms var(--ease-out),
-    color 160ms var(--ease-out),
-    transform 100ms var(--ease-out);
 }
 
 .btn-primary {
@@ -524,9 +517,6 @@ button[aria-busy="true"] {
   background: var(--surface);
   color: var(--ink);
   cursor: pointer;
-  transition:
-    background-color 160ms var(--ease-out),
-    transform 100ms var(--ease-out);
 }
 
 .search-trigger {
@@ -545,8 +535,9 @@ button[aria-busy="true"] {
   cursor: pointer;
 }
 
+/* Wide enough for either language, so switching moves nothing. */
 #btn-capture-shortcut {
-  min-inline-size: 7.75rem;
+  min-inline-size: 8.5rem;
 }
 
 .search-trigger-label {
@@ -705,9 +696,6 @@ textarea {
   color: var(--ink);
   font: inherit;
   font-size: 0.9375rem;
-  transition:
-    border-color 160ms var(--ease-out),
-    box-shadow 160ms var(--ease-out);
 }
 
 select {
@@ -820,6 +808,7 @@ input[type="search"]::-webkit-search-cancel-button {
 .stage-head h2 {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 1.0625rem;
   font-weight: 520;
   letter-spacing: -0.01em;
@@ -1094,6 +1083,7 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .evidence-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
   padding: 16px 18px;
@@ -1110,6 +1100,12 @@ input[type="search"]::-webkit-search-cancel-button {
   font-size: 0.8125rem;
   color: var(--ink-soft);
   overflow-wrap: anywhere;
+}
+
+/* A scope or subject name can be longer than a phone is wide. */
+.evidence-meta .chip {
+  flex-shrink: 1;
+  white-space: normal;
 }
 
 .evidence-title {
@@ -1169,7 +1165,6 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 14px;
   border-radius: 7px;
   background: var(--line);
-  animation: pulse 1.4s ease-in-out infinite alternate;
 }
 
 .skeleton + .skeleton {
@@ -1233,6 +1228,11 @@ input[type="search"]::-webkit-search-cancel-button {
   border-top: 1px solid var(--line);
 }
 
+/* The tap flash is off, so every control answers the press itself, with or without motion. */
+:is(button, .nav-link, .check-label, .toc a, .path-card):active {
+  box-shadow: inset 0 0 0 100vmax color-mix(in srgb, currentColor 12%, transparent);
+}
+
 @media (hover: hover) and (pointer: fine) {
   a:hover {
     color: var(--accent-strong);
@@ -1289,8 +1289,15 @@ input[type="search"]::-webkit-search-cancel-button {
   overflow-wrap: anywhere;
 }
 
-.data-table td .actions-row {
-  flex-wrap: wrap;
+/* Keep the three actions of a row on one line and give the names what the short columns leave. */
+@container (width >= 900px) {
+  .data-table .col-short {
+    inline-size: 7.5rem;
+  }
+
+  .data-table .col-actions {
+    inline-size: 19rem;
+  }
 }
 
 @container (width < 620px) {
@@ -1337,10 +1344,6 @@ input[type="search"]::-webkit-search-cancel-button {
 
   .data-table td > * {
     justify-self: start;
-  }
-
-  .data-table td .actions-row {
-    flex-wrap: wrap;
   }
 
   .data-table td.cell-mono {
@@ -1485,20 +1488,23 @@ input[type="search"]::-webkit-search-cancel-button {
   color: var(--ink-soft);
 }
 
+html[data-translating] body {
+  visibility: hidden;
+}
+
 body[data-session="online"] .connect,
 html[data-restoring] .connect {
   display: none;
 }
 
-html:not([data-restoring])
-  body[data-session="offline"]
-  :is(.workspace-panel, .tablist, #btn-search-shortcut) {
+html:not([data-restoring]) body[data-session="offline"] :is(.workspace-panel, .tablist) {
   display: none;
 }
 
-html[data-restoring] .session-card[hidden],
-html[data-restoring] #btn-capture-shortcut[hidden] {
-  display: flex;
+/* These two lead their group, so an empty slot is invisible and signing out moves nothing. */
+#btn-capture-shortcut[hidden],
+html:not([data-restoring]) body[data-session="offline"] #btn-search-shortcut {
+  display: inline-flex;
   visibility: hidden;
 }
 
@@ -1539,45 +1545,11 @@ dialog {
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-float);
-  opacity: 0;
-  transform: translateY(8px) scale(0.96);
-  transition:
-    opacity 180ms var(--ease-out),
-    transform 180ms var(--ease-out),
-    display 180ms allow-discrete,
-    overlay 180ms allow-discrete;
-}
-
-dialog[open] {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-}
-
-@starting-style {
-  dialog[open] {
-    opacity: 0;
-    transform: translateY(8px) scale(0.96);
-  }
 }
 
 dialog::backdrop {
   background: rgb(11 13 18 / 0.42);
   backdrop-filter: blur(3px);
-  opacity: 0;
-  transition:
-    opacity 180ms var(--ease-out),
-    display 180ms allow-discrete,
-    overlay 180ms allow-discrete;
-}
-
-dialog[open]::backdrop {
-  opacity: 1;
-}
-
-@starting-style {
-  dialog[open]::backdrop {
-    opacity: 0;
-  }
 }
 
 .dialog-head {
@@ -1708,6 +1680,10 @@ dialog[open]::backdrop {
 }
 
 @media (max-width: 560px) {
+  .search-bar .field:not(.grow) {
+    flex-basis: 100%;
+  }
+
   .topbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -1822,6 +1798,18 @@ dialog[open]::backdrop {
     transition: transform 160ms var(--ease-out);
   }
 
+  .skeleton {
+    animation: pulse 1.4s ease-in-out infinite alternate;
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .btn-danger,
+  .btn-ghost,
+  .icon-btn {
+    transition: transform 100ms var(--ease-out);
+  }
+
   .btn-primary:active,
   .btn-secondary:active,
   .btn-danger:active,
@@ -1830,19 +1818,34 @@ dialog[open]::backdrop {
   .theme-switch button:active {
     transform: scale(0.97);
   }
-}
 
-@media (prefers-reduced-motion: reduce) {
-  .skeleton {
-    animation: none;
-  }
-
+  /* A dialog leaves faster than it arrives. */
   dialog,
   dialog::backdrop {
+    opacity: 0;
+    transition: 120ms var(--ease-out) allow-discrete;
+    transition-property: opacity, transform, display, overlay;
+  }
+
+  dialog {
+    transform: translateY(8px) scale(0.96);
+  }
+
+  dialog[open],
+  dialog[open]::backdrop {
+    opacity: 1;
     transform: none;
-    transition:
-      opacity 120ms linear,
-      display 120ms allow-discrete,
-      overlay 120ms allow-discrete;
+    transition-duration: 180ms;
+  }
+
+  @starting-style {
+    dialog[open],
+    dialog[open]::backdrop {
+      opacity: 0;
+    }
+
+    dialog[open] {
+      transform: translateY(8px) scale(0.96);
+    }
   }
 }

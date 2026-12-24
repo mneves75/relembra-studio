@@ -25,8 +25,29 @@ export function encodingFor(accept = "") {
   return (weights.get("identity") ?? any) === 0 ? null : "identity";
 }
 
+/**
+ * The build inlines each page's CSS and JS. Only those exact bytes run, matched by hash; there is
+ * no `unsafe-inline`, so an injected script or style still does nothing.
+ */
+function contentSecurityPolicy(html: string): string {
+  const hashes = (tag: "script" | "style") =>
+    [...html.matchAll(new RegExp(`<${tag}(?![^>]* src=)[^>]*>([\\s\\S]*?)</${tag}>`, "g"))]
+      .map(([, text = ""]) => ` 'sha256-${createHash("sha256").update(text).digest("base64")}'`)
+      .join("");
+  return [
+    "default-src 'self'",
+    `script-src 'self'${hashes("script")}`,
+    `style-src 'self'${hashes("style")}`,
+    "img-src 'self' blob: data:",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+  ].join("; ");
+}
+
 interface Asset {
   identity: Buffer;
+  policy: string;
   br?: Buffer;
   gzip?: Buffer;
   tag: string;
@@ -42,9 +63,11 @@ export function createAssetSender(dir: string) {
       if (!existsSync(file)) return false;
       const identity = readFileSync(file);
       const tag = `"${createHash("sha256").update(identity).digest("base64url")}"`;
-      asset = { identity, tag };
+      const policy = contentSecurityPolicy(path.endsWith(".html") ? identity.toString() : "");
+      asset = { identity, policy, tag };
       assets.set(path, asset);
     }
+    res.setHeader("Content-Security-Policy", asset.policy);
     res.setHeader("Vary", "Accept-Encoding");
     const coding = encodingFor(req.headers["accept-encoding"]);
     if (!coding) {

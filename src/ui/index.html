@@ -8,8 +8,9 @@
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
     <title>Relembra Studio</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
+    <!-- A half-parsed top bar moves when the rest arrives. Paint once the first screen is complete. -->
+    <link rel="expect" href="#panel-overview" blocking="render" />
     <link rel="stylesheet" href="/styles.css" />
-    <link rel="modulepreload" href="/app.js" />
     <script src="/theme-init.js"></script>
   </head>
   <body data-session="offline" data-role="none">
@@ -130,6 +131,10 @@
             <span class="chip chip-quiet" id="today-chip"></span>
           </div>
           <div class="topbar-end">
+            <button type="button" class="btn-primary" id="btn-capture-shortcut" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+              <span>Capturar</span>
+            </button>
             <button type="button" class="search-trigger" id="btn-search-shortcut" aria-label="Pesquisar no acervo (atalho: barra)" aria-keyshortcuts="/">
               <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
               <span class="search-trigger-label">Pesquisar no acervo</span>
@@ -155,10 +160,6 @@
                 <span class="sr-only">Tema escuro</span>
               </button>
             </fieldset>
-            <button type="button" class="btn-primary" id="btn-capture-shortcut" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
-              <span>Capturar</span>
-            </button>
           </div>
         </header>
 
@@ -301,7 +302,7 @@
                     <div class="field">
                       <label for="ingest-modality">Tipo</label>
                       <select id="ingest-modality" name="modality">
-                        <option value="">Detectar automaticamente</option>
+                        <option value="">Automático</option>
                         <option value="agent_note">Nota de agente</option>
                         <option value="web_article">Artigo web</option>
                         <option value="link">Link</option>
@@ -409,10 +410,10 @@
                     <tr>
                       <th scope="col">Título</th>
                       <th scope="col">Chave</th>
-                      <th scope="col">Tipo</th>
-                      <th scope="col">Licença</th>
-                      <th scope="col">Frescor</th>
-                      <th scope="col"><span class="sr-only">Ações</span></th>
+                      <th scope="col" class="col-short">Tipo</th>
+                      <th scope="col" class="col-short">Licença</th>
+                      <th scope="col" class="col-short">Frescor</th>
+                      <th scope="col" class="col-actions"><span class="sr-only">Ações</span></th>
                     </tr>
                   </thead>
                   <tbody id="artifacts-tbody"></tbody>
@@ -630,7 +631,16 @@
                 <h2 id="h-eval">Suíte de avaliação</h2>
                 <button type="button" class="btn-primary" id="btn-run-eval">Executar avaliação</button>
               </div>
-              <div id="eval-summary" class="metrics-strip"></div>
+              <div id="eval-summary" class="metrics-strip">
+                <div class="metric-box"><span class="metric-label">Perguntas</span><span class="metric-value" data-metric="totalQuestions">–</span></div>
+                <div class="metric-box"><span class="metric-label">Acerto do Hub</span><span class="metric-value" data-metric="bm25Accuracy">–</span></div>
+                <div class="metric-box"><span class="metric-label">Baseline grep</span><span class="metric-value" data-metric="grepAccuracy">–</span></div>
+                <div class="metric-box"><span class="metric-label">Precisão de citação</span><span class="metric-value" data-metric="citationPrecision">–</span></div>
+                <div class="metric-box"><span class="metric-label">Abstenção F1</span><span class="metric-value" data-metric="abstentionF1">–</span></div>
+                <div class="metric-box"><span class="metric-label">Injeções executadas</span><span class="metric-value" data-metric="camelInjectionsExecuted">–</span></div>
+                <div class="metric-box"><span class="metric-label">Vazamentos clean-room</span><span class="metric-value" data-metric="cleanRoomLeaks">–</span></div>
+                <div class="metric-box"><span class="metric-label">McNemar p</span><span class="metric-value" data-metric="mcnemarPValue">–</span></div>
+              </div>
               <div class="card table-wrap">
                 <table class="data-table">
                   <thead>

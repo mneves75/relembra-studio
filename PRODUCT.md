@@ -34,7 +34,7 @@ Segundo cérebro local-first e clean-room: um hub de pesquisa que guarda o que i
 
 - Áreas: captura (URL, nota, vídeo, repositório, documento e documentos vivos por caminho com rascunhos revisáveis), fila de tarefas, artefatos (com inspetor sob demanda de diff, histórico e restauração), pesquisa (lexical BM25, híbrida RRF, semântica) com memórias da Camada 3, dossiês e matrizes, promoção de fatos, governança (políticas e auditoria), avaliação e cemitério de links.
 - Portabilidade local (somente CLI): `export` e `import-dir` em Markdown puro com `manifest.json` e proteção contra symlinks e colisões.
-- Zero dependências npm de runtime; a interface é HTML, CSS e JS estáticos servidos pelo próprio Studio sob CSP estrita (sem script ou estilo inline, só `'self'`). Todo arquivo estático novo precisa entrar na lista branca do servidor.
+- Zero dependências npm de runtime; a interface é HTML, CSS e JS estáticos servidos pelo próprio Studio sob CSP estrita (só `'self'` e o CSS e JS embutidos na página, liberados um a um por hash SHA-256). Todo arquivo estático novo precisa entrar na lista branca do servidor.
 - O console do dono, `/auth/launch` e tokens de dono ou agente ficam só no loopback. A interface na origem pública é opt-in, desligada por padrão, e só aceita tokens de membro.
 - Ações exclusivas do dono: publicar rascunhos, restaurar revisões anteriores de documentos vivos (`rollback`), políticas, purga, aprovar ou rejeitar fatos, retratar ou substituir (`supersede`) memória, rodar a avaliação, fixar nota.
 - Texto da interface em pt-BR.

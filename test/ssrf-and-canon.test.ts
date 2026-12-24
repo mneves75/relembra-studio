@@ -15,7 +15,6 @@ import {
   resolveSpdxAndTier,
   TokenPolicyStore,
   validateHostAndOrigin,
-  validateSpdxExpression,
 } from "../src/security/policy.js";
 import { scanAndRedactSecrets } from "../src/security/secrets.js";
 import {
@@ -129,6 +128,28 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
       expect(res.status).toBe(200);
       expect(res.body.toString("utf8")).toBe("pinned-ok");
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("a server that never stops sending cannot hold a fetch open", async () => {
+    // Each byte resets the idle timeout, so only a limit on the whole fetch ends this.
+    const server = http.createServer((_req, res) => {
+      const drip = setInterval(() => res.write("."), 20);
+      res.on("close", () => clearInterval(drip));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      await expect(
+        resolveAndPinFetch(`http://127.0.0.1:${port}/`, {
+          allowedPorts: [port],
+          allowLoopbackForTests: true,
+          maxWallClockMs: 200,
+        }),
+      ).rejects.toThrow("pinned fetch exceeded 200ms");
+    } finally {
+      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -409,19 +430,16 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
 
   test("regression F-01 (CWE-1333): SPDX parser enforces length, depth, and token caps in linear O(n) time", () => {
     const hostileWhitespace = `MIT${" ".repeat(1_000_000)}X`;
-    const t0 = performance.now();
-    expect(validateSpdxExpression(hostileWhitespace)).toBe(false);
+    const cpu = process.cpuUsage(); // Other work on the machine does not count.
     expect(resolveSpdxAndTier(hostileWhitespace).cleanRoomTier).toBe("unknown");
     expect(() => resolveSpdxAndTier(hostileWhitespace, "permissive")).toThrow(LicenseFirewallError);
-    const hostileSpacesMs = performance.now() - t0;
+    const hostileSpacesMs = process.cpuUsage(cpu).user / 1000;
     expect(hostileSpacesMs).toBeLessThan(50);
 
     const deepParens = `${"(".repeat(100)}MIT${")".repeat(100)}`;
-    expect(validateSpdxExpression(deepParens)).toBe(false);
     expect(resolveSpdxAndTier(deepParens).cleanRoomTier).toBe("unknown");
 
     const tooManyTokens = Array.from({ length: 70 }, () => "MIT").join(" OR ");
-    expect(validateSpdxExpression(tooManyTokens)).toBe(false);
     expect(resolveSpdxAndTier(tooManyTokens).cleanRoomTier).toBe("unknown");
 
     expect(resolveSpdxAndTier("ALL RIGHTS RESERVED").cleanRoomTier).toBe("unlicensed");

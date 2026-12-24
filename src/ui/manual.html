@@ -8,10 +8,10 @@
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
     <title>Manual do usuário · Relembra Studio</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2315181e' width='16' height='16' rx='4'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='white'/%3E%3Ccircle cx='12' cy='8' r='2' fill='%23e0606c'/%3E%3C/svg%3E" />
+    <link rel="expect" href="#conteudo" blocking="render" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/manual.css" />
     <script src="/theme-init.js"></script>
-    <script type="module" src="/manual.js"></script>
   </head>
   <body class="manual">
     <svg class="icon-sprite" aria-hidden="true" focusable="false">
@@ -258,7 +258,7 @@
                 </thead>
                 <tbody>
                   <tr><td data-label="Campo">Escopo</td><td data-label="O que informar">Onde o conteúdo vai morar. A lista mostra só os escopos em que você pode escrever.</td></tr>
-                  <tr><td data-label="Campo">Tipo</td><td data-label="O que informar">Deixe em “Detectar automaticamente” ou escolha: nota de agente, artigo web, link, vídeo ou YouTube, repositório GitHub, documento local.</td></tr>
+                  <tr><td data-label="Campo">Tipo</td><td data-label="O que informar">Deixe em “Automático” ou escolha: nota de agente, artigo web, link, vídeo ou YouTube, repositório GitHub, documento local.</td></tr>
                   <tr><td data-label="Campo">URL pública</td><td data-label="O que informar">Endereço <code>http</code> ou <code>https</code> público. Vazio salva só a nota.</td></tr>
                   <tr><td data-label="Campo">Título</td><td data-label="O que informar">Opcional, até 300 caracteres.</td></tr>
                   <tr><td data-label="Campo">Texto ou Markdown</td><td data-label="O que informar">Obrigatório quando não há URL; opcional quando há.</td></tr>
@@ -421,8 +421,14 @@
             <p>
               O Studio percorre quatro estados: remove e compacta o banco (<code>VACUUM</code>), redige o que estava na memória
               curada, destrói o conteúdo no cofre e trunca o registro de escrita (WAL). O recibo final mostra o estado alcançado.
-              Se o processo for interrompido, ele retoma de onde parou.
             </p>
+            <h3 id="apagamento-incompleto">Apagamento incompleto</h3>
+            <p>
+              Se outro programa segurar o banco ou o processo parar no meio, o artefato sai do acervo, mas ainda pode haver
+              cópia no disco. Feche os outros programas que usam o banco e, com o <code>serve</code> no ar, retome:
+            </p>
+            <pre><code>curl -X POST -H "Authorization: Bearer TOKEN_DO_DONO" http://127.0.0.1:4318/api/purge/resume</code></pre>
+            <p>Terminou quando a resposta traz <code>"remainingPartial":0</code>.</p>
           </section>
 
           <section id="papeis" class="doc-section">
@@ -657,5 +663,6 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
         </main>
       </div>
     </div>
+    <script type="module" src="/manual.js"></script>
   </body>
 </html>

@@ -54,9 +54,9 @@ test("static UI negotiates smaller, byte-equivalent bodies and revalidates on lo
     try {
       let raw = 0,
         compressed = 0;
-      for (const path of ["/", "/app.js", "/styles.css", "/theme-init.js"]) {
+      for (const path of ["/", "/panels.js", "/doc-inspector.css"]) {
         const source = readFileSync(
-          new URL(`../src/ui${path === "/" ? "/index.html" : path}`, import.meta.url),
+          new URL(`../dist/ui${path === "/" ? "/index.html" : path}`, import.meta.url),
         );
         const plain = await download(url + path, "br;q=0, gzip;q=0");
         expect(plain.status).toBe(200);
@@ -211,7 +211,7 @@ test("JSON responses >= 256 B negotiate br/gzip while preserving small /api/heal
 
       const overviewRes = await download(`${url}/api/overview`, "br, gzip", undefined, { token });
       expect(overviewRes.status).toBe(200);
-      expect(overviewRes.headers["x-event-seq"]).toBe("0");
+      expect(overviewRes.headers["x-event-seq"]).toMatch(/^\w+\.\d+$/);
     } finally {
       await close();
     }
@@ -278,7 +278,11 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
 
       const snap0 = await download(`${url}/api/overview`, "identity", undefined, { token: tokenA });
       expect(snap0.status).toBe(200);
-      expect(snap0.headers["x-event-seq"]).toBe("0");
+      const eventNumber = (res: typeof snap0) => {
+        const [run, seq] = String(res.headers["x-event-seq"]).split(".");
+        return { run, seq: Number(seq) };
+      };
+      const { run, seq: seqAtStart } = eventNumber(snap0);
 
       const postA = await download(`${url}/api/ingest`, "identity", undefined, {
         method: "POST",
@@ -296,9 +300,9 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
 
       const snapA = await download(`${url}/api/inbox`, "identity", undefined, { token: tokenA });
       expect(snapA.status).toBe(200);
-      const seqAfterA = Number(snapA.headers["x-event-seq"]);
-      expect(seqAfterA).toBeGreaterThanOrEqual(1);
-      await readUntil((t) => t.includes(`id: ${seqAfterA}\nevent: upsert\ndata: null\n\n`));
+      const { seq: seqAfterA } = eventNumber(snapA);
+      expect(seqAfterA).toBeGreaterThan(seqAtStart);
+      await readUntil((t) => t.includes(`id: ${run}.${seqAfterA}\nevent: upsert\ndata: null\n\n`));
 
       // Concurrent write from Session B advances SSE id past Session A's snapshot watermark.
       const postB = await download(`${url}/api/ingest`, "identity", undefined, {
@@ -316,7 +320,7 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
       expect(postB.status).toBe(201);
 
       const seqAfterB = seqAfterA + 1;
-      await readUntil((t) => t.includes(`id: ${seqAfterB}\nevent: upsert\ndata: null\n\n`));
+      await readUntil((t) => t.includes(`id: ${run}.${seqAfterB}\nevent: upsert\ndata: null\n\n`));
       const snapFinal = await download(`${url}/api/inbox`, "identity", undefined, {
         token: tokenA,
       });
@@ -325,7 +329,32 @@ test("SSE signals emit monotonic id watermarks matching X-Event-Seq across concu
       };
       expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session A note");
       expect(inboxFinal.artifacts.map((a) => a.title)).toContain("Session B concurrent note");
-      expect(Number(snapFinal.headers["x-event-seq"])).toBeGreaterThanOrEqual(seqAfterB);
+      expect(eventNumber(snapFinal).seq).toBeGreaterThanOrEqual(seqAfterB);
+
+      // Over MCP, a write moves the number and a read through the same tool does not.
+      const callDoc = async (args: Record<string, unknown>) => {
+        await download(`${url}/mcp`, "identity", undefined, {
+          method: "POST",
+          token: tokenA,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "kb_doc", arguments: args },
+          }),
+        });
+        const after = await download(`${url}/api/inbox`, "identity", undefined, { token: tokenA });
+        return eventNumber(after).seq;
+      };
+      const seqAfterList = await callDoc({ action: "list" });
+      expect(seqAfterList).toBe(eventNumber(snapFinal).seq);
+      const draft = {
+        scope: scopes[0],
+        docPath: "guide.md",
+        text: "Draft",
+        whySaved: "Sequence check",
+      };
+      expect(await callDoc({ action: "propose_draft", ...draft })).toBeGreaterThan(seqAfterList);
 
       sseController.abort();
       await reader.cancel().catch(() => {});

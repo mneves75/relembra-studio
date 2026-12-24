@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { StudioHub } from "../db/hub.js";
-import { canPrincipalViewJob } from "../security/policy.js";
+import { canPrincipalViewJob, isStudioOwner } from "../security/policy.js";
 import type { StudioPrincipal } from "../types.js";
 
 export interface SseEventMessage {
@@ -22,6 +22,7 @@ interface SseClient {
   readonly res: ServerResponse;
   principal: StudioPrincipal;
   readonly resolve: SsePrincipalResolver | undefined;
+  frames: number;
 }
 
 export interface SseBrokerOptions {
@@ -33,10 +34,20 @@ export class SseBroker {
   private readonly clients = new Map<string, SseClient>();
   private readonly heartbeat: ReturnType<typeof setInterval>;
   private readonly beforePublish: (() => void) | undefined;
-  private seq = 0;
+  /**
+   * Counts events since this server started. Numbers of two runs say nothing about each other, so
+   * each one is sent with its run and a page compares only numbers of the same run. See LiveStream
+   * in docs/formal/README.md.
+   *
+   * It counts every scope, so only the owner sees it. Anyone else could tell from the gaps that
+   * others were active: their streams number their own frames, and their reads carry no number.
+   */
+  private seq = 1;
+  private readonly run = randomUUID().slice(0, 8);
 
-  currentSeq(): number {
-    return this.seq;
+  /** The number a read may carry. A page without one never takes an earlier read for current. */
+  seqFor(principal: StudioPrincipal): string | undefined {
+    return isStudioOwner(principal) ? `${this.run}.${this.seq}` : undefined;
   }
 
   constructor(options: SseBrokerOptions = {}) {
@@ -72,7 +83,7 @@ export class SseBroker {
       "X-Accel-Buffering": "no",
     });
 
-    const client: SseClient = { id, res, principal, resolve, view };
+    const client: SseClient = { id, res, principal, resolve, view, frames: 0 };
     this.clients.set(id, client);
 
     const snapshot =
@@ -86,6 +97,7 @@ export class SseBroker {
             facts: hub.listProposedFacts(principal),
             policies: hub.listScopePolicies(principal),
           };
+    // The number tells the client which earlier events this stream will never send.
     this.sendRaw(client, "snapshot", snapshot);
 
     res.on("close", () => {
@@ -121,7 +133,7 @@ export class SseBroker {
 
   publish(msg: SseEventMessage): void {
     this.beforePublish?.();
-    const seq = ++this.seq;
+    this.seq++;
     for (const client of this.clients.values()) {
       let allowed = false;
       if (msg.ownerOnly === true) {
@@ -145,16 +157,29 @@ export class SseBroker {
                 entityKind: msg.entityKind,
                 data: msg.data,
               },
-          seq,
         );
       }
     }
   }
 
-  private sendRaw(client: SseClient, event: string, data: unknown, seq?: number): void {
+  /**
+   * Something changed that has no event of its own, such as a write by another process. Its scope
+   * is unknown, so only the owner's page hears about it.
+   */
+  announce(): void {
+    this.beforePublish?.();
+    this.seq++;
+    for (const client of this.clients.values()) {
+      if (client.view === "signals" && isStudioOwner(client.principal))
+        this.sendRaw(client, "upsert", null);
+    }
+  }
+
+  private sendRaw(client: SseClient, event: string, data: unknown): void {
+    client.frames++;
+    const id = this.seqFor(client.principal) ?? `${this.run}.${client.frames}`;
     try {
-      const prefix = seq !== undefined ? `id: ${seq}\n` : "";
-      client.res.write(`${prefix}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      client.res.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     } catch {
       this.clients.delete(client.id);
     }

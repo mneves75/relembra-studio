@@ -1,65 +1,58 @@
-let purgeBound = false;
-let purgeCtx = null;
+import { setFieldError, whileBusy } from "./dom.js";
 
-export function openPurgeDialog(out, artifactId, ctx) {
-  purgeCtx = ctx;
-  const { purgeDialog, purgeSummary, purgeTokenInput, errPurgeToken } = ctx;
-  if (!purgeBound) {
-    purgeBound = true;
-    document.getElementById("purge-form")?.addEventListener("submit", async (ev) => {
+let purge = null;
+
+async function executePurge() {
+  const { app, artifactId } = purge;
+  const input = document.getElementById("purge-token-input");
+  const confirmToken = input.value.trim();
+  if (!confirmToken) {
+    setFieldError(input.id, "err-purge-token", "Digite o código de confirmação mostrado acima.");
+    input.focus();
+    return;
+  }
+  const epoch = app.epoch();
+  try {
+    const { receipt } = await app.apiFetch("/api/purge/execute", {
+      method: "POST",
+      body: JSON.stringify({ artifactId, confirmToken }),
+    });
+    if (!app.isSessionCurrent(epoch)) return;
+    document.getElementById("purge-dialog").close();
+    // Results already on the page may quote what was erased.
+    app.clearSearch();
+    if (receipt.stateReached === "wal_purged") {
+      app.announceStatus(
+        `Apagamento concluído (checkpoint do WAL ${JSON.stringify(receipt.walCheckpoint)}).`,
+      );
+    } else {
+      app.announceStatus(
+        "Apagamento incompleto: o artefato saiu do acervo, mas ainda pode haver cópia no disco. Siga “Apagamento incompleto” no manual.",
+        "error",
+      );
+    }
+    await app.refreshVisible();
+  } catch (err) {
+    if (!app.isSessionCurrent(epoch)) return;
+    setFieldError(input.id, "err-purge-token", `Código inválido ou erro: ${err.message}`);
+    input.focus();
+  }
+}
+
+export function openPurgeDialog(plan, artifactId, app) {
+  if (!purge) {
+    const form = document.getElementById("purge-form");
+    form.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      const cur = purgeCtx;
-      if (!cur) return;
-      const tokenVal = cur.purgeTokenInput?.value.trim() || "";
-      if (!tokenVal) {
-        if (cur.purgeTokenInput) cur.purgeTokenInput.setAttribute("aria-invalid", "true");
-        if (cur.errPurgeToken) {
-          cur.errPurgeToken.textContent = "Digite o código de confirmação mostrado acima.";
-          cur.errPurgeToken.hidden = false;
-        }
-        cur.purgeTokenInput?.focus();
-        return;
-      }
-      const epoch = cur.getSessionEpoch();
-      try {
-        const res = await cur.apiFetch("/api/purge/execute", {
-          method: "POST",
-          body: JSON.stringify({
-            artifactId: cur.getPendingPurgeArtifactId(),
-            confirmToken: tokenVal,
-          }),
-        });
-        if (!cur.isSessionCurrent(epoch)) return;
-        cur.purgeDialog?.close();
-        cur.announceStatus(
-          `Apagamento concluído (estado ${res.receipt.stateReached}; checkpoint do WAL ${JSON.stringify(res.receipt.walCheckpoint)}).`,
-        );
-        await cur.refreshVisible();
-      } catch (err) {
-        if (!cur.isSessionCurrent(epoch)) return;
-        if (cur.purgeTokenInput) cur.purgeTokenInput.setAttribute("aria-invalid", "true");
-        if (cur.errPurgeToken) {
-          cur.errPurgeToken.textContent = `Código inválido ou erro: ${err.message}`;
-          cur.errPurgeToken.hidden = false;
-        }
-        cur.purgeTokenInput?.focus();
-      }
+      void whileBusy(form.querySelector("[type=submit]"), executePurge);
     });
   }
-  const plan = out.plan;
-  ctx.setPendingPurgeArtifactId(artifactId);
-  if (purgeSummary) {
-    purgeSummary.textContent = `Vai apagar ${plan.canonicalKey}: ${plan.itemsCount} itens, ${plan.spansCount} trechos e ${plan.envelopesCount} envelopes cifrados. Não há como desfazer. Para confirmar, digite: ${plan.confirmToken}`;
-  }
-  if (purgeTokenInput) {
-    purgeTokenInput.value = "";
-    purgeTokenInput.removeAttribute("aria-invalid");
-  }
-  if (errPurgeToken) {
-    errPurgeToken.textContent = "";
-    errPurgeToken.hidden = true;
-  }
-  purgeDialog?.showModal();
+  purge = { app, artifactId };
+  document.getElementById("purge-plan-summary").textContent =
+    `Vai apagar ${plan.canonicalKey}: ${plan.itemsCount} itens, ${plan.spansCount} trechos e ${plan.envelopesCount} envelopes cifrados. Não há como desfazer. Para confirmar, digite: ${plan.confirmToken}`;
+  document.getElementById("purge-token-input").value = "";
+  setFieldError("purge-token-input", "err-purge-token", null);
+  document.getElementById("purge-dialog").showModal();
 }
 
 export function renderDraftRows(tbody, drafts, { el, td, chip, makeButton, openZoom }) {

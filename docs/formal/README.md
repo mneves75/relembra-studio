@@ -2,11 +2,11 @@
 
 ## What was checked
 
-Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.13 from the repository root.
+Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.14 from the repository root.
 Each normal config must exit 0. Negative controls must exit 12 for an invariant or 13 for an action property.
 
 ```sh
-for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess SnapshotCoverage DocumentWorkflow SitePreferences SiteSimulator; do
+for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle MemberAccess SnapshotCoverage DocumentWorkflow SitePreferences SiteSimulator LiveStream; do
   file="docs/formal/$model"
   everystate -workers 1 -config "$file.cfg" "$file.tla" || exit 1
   for control in "$file"-*.cfg; do
@@ -14,11 +14,12 @@ for model in FactReview PanelRefresh ItemRevision IngestJob PurgeLifecycle Membe
     everystate -workers 1 -config "$control" "$file.tla" || result=$?
     expected=12
     case "$control" in
-      docs/formal/SnapshotCoverage-stale.cfg|docs/formal/SitePreferences-retroactive-clear.cfg|docs/formal/SiteSimulator-agent-promote.cfg) expected=13 ;;
+      docs/formal/SnapshotCoverage-stale.cfg|docs/formal/SitePreferences-retroactive-clear.cfg|docs/formal/SiteSimulator-agent-promote.cfg|docs/formal/LiveStream-old-count.cfg|docs/formal/LiveStream-member-numbered.cfg) expected=13 ;;
     esac
     test "$result" = "$expected" || exit 1
   done
 done
+everystate -workers 1 -config docs/formal/LiveStreamMember.cfg docs/formal/LiveStream.tla || exit 1
 env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 ```
 
@@ -32,8 +33,15 @@ env -u NODE_OPTIONS bun test test/properties-hub.test.ts
 | PurgeLifecycle | One artifact purge lifecycle: plan, redact, delete, shred, VACUUM+truncate, wal_scrub | 22 / 12 | 7 | Shred before SQLite delete (`DeleteBeforeShred`); advance `wal_scrub.scrubbed` before `[0,0,0]` WAL truncate (`ScrubAfterTruncate`) |
 | MemberAccess | Active/disabled/removed member lifecycle, bearer token, ticket, grant, in-flight job refresh | 132 / 32 | 8 | Disable/remove without dropping credentials (`DisabledOrRemovedHasNoCreds`); commit without re-checking member/grant (`NoCommitAfterRevoke`) |
 | DocumentWorkflow | One living document path, direct puts, draft proposals, owner publish/discard, forward rollback | 48 / 31 | 6 | Draft visible in search (`DraftNeverInSearch`); double publish (`NoDoublePublish`); stale-base publish (`NoSilentStaleOverwrite`) |
-| SitePreferences | Two-state theme pin vs OS shifts + query > storage > browser language precedence (`src/site/logic.ts`) | 540 / 108 | 3 | Buggy OS handler clears explicit pin (`NoUnexpectedClear`, exit 13); click desyncs `htmlLang` from query/storage (`LangMatchesPrecedence`, exit 12) |
+| SitePreferences | Two-state theme pin vs OS shifts + query > storage > browser language precedence (`src/site/logic.ts`, `site/assets/boot.js`, `src/ui/theme-init.js`) | 540 / 108 | 3 | Buggy OS handler clears explicit pin (`NoUnexpectedClear`, exit 13); click desyncs `htmlLang` from query/storage (`LangMatchesPrecedence`, exit 12) |
 | SiteSimulator | Client-side second-brain simulator capture, draft isolation, agent scope boundary & owner-only actions (`src/site/logic.ts`) | 204 / 40 | 6 | Agent promotes candidate (`NoAgentPromote`, exit 13); draft leaks into keyword search (`DraftNeverInSearch`, exit 12) |
+| LiveStream | One resource, three writes, two faults: a dropped stream, a failed read, or a restart that counts from one again while an old answer is still on its way | 579,577 / 138,787 | 21 | Ignore the snapshot number, or compare numbers of two runs: the page stays stale (`NoLostUpdate`). Trust the last number while disconnected: an area opens without asking (`OfflineShowReads`, exit 13) |
+| LiveStream, not the owner | The same page for an agent or a member, who is not told about writes of unknown scope | 1,053,806 / 234,524 | 20 | Give its reads a number: an area opens without asking (`OpenReads`, exit 13) |
+
+[TLA-ts](https://tla-ts.com/llms.txt) 0.0.21 is a second, independent checker. It gave the same
+verdict for all 11 models and their controls. It also explored the TypeScript of the theme toggle
+(14 states), the guide's simulator (24) and the diff (225) without a violation, and found each of
+three defects planted there. It is not a project dependency.
 
 The console stores each resource’s lowest response sequence when its loader succeeds.
 For event 2, a badge response at 2 and an inbox at 1 require only the inbox again.
@@ -43,6 +51,8 @@ exercise a second writer after the first inbox response and before the badge res
 
 These are exhaustive safety checks of the finite models. They do not prove liveness, TypeScript
 conformance, or correctness during process crashes, recovery, database corruption or network failure.
+LiveStream does cover dropped connections, failed reads, server restarts and answers that arrive
+from an earlier run.
 The panel model counts shared navigation badges as visible. The fact model abstracts orphan
 redaction as one atomic recovery step and ends before physical deletion.
 The other flows below have implementation checks or tests only.
@@ -108,9 +118,10 @@ references for both earlier and newer bridges. The HTTP regression in
 | Member lifetime | Issued → active → idle-expired, absolute-expired or revoked | At either deadline the member token is inactive. Passive stream checks never renew the idle deadline. |
 | Temporary grants | Issued → consumed or expired | Launch codes in `src/server/http.ts` and attachment tickets in `StudioHub` are one-use, with separate deadlines. |
 | Capture envelopes | Sealed → committed or discarded on rollback → shredded on purge | `ingestExtractedArtifact` tracks newly created envelope IDs so rollback only shreds files from that failed transaction. |
-| Stream | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. |
+| Stream, server | Subscribe → revalidate and publish → close | `src/server/sse.ts` refreshes revocable clients and drops unresolved clients before delivery. A change of unknown scope calls `announce()`, which only the owner hears. The global number goes to the owner alone. Other streams number their own frames, and their reads carry no number. |
+| Stream, page | Connecting → live → waiting → connecting, or refused | `src/ui/live-stream.ts` retries with backoff and treats 45 s of silence as a dead connection. A refused token ends the session, also during sign-in. |
 | MCP input | Accumulating → dispatch or discard until newline → resume, EOF → drain | `src/mcp/stdio.ts` bounds frames and tracks outstanding requests. Notifications have no response. |
-| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. The overview supplies hidden-panel counters. The visible panel owns its badge during refresh. |
+| UI | Disconnected → connecting → connected. Session change invalidates readers and clears views | `src/ui/app.js` uses a session epoch and abort controllers. Each resource goes idle → loading → dirty if another refresh arrives. Success or failure runs the queued read if the session is still current. An area is read again only when its last read is older than the last event number. An action that waits for its code is dropped if the session changes. The visible panel owns its badge during refresh. |
 | Evaluation | Started → results → finished | `src/eval/suite.ts`, `eval_run` and `eval_result` keep the corpus and per-question records tied to a run. |
 | Living documents | Direct put → canonical head; draft → published (owner) or discarded (orphan hard-delete + envelope shred); `doc:*` rollback → new forward head | `src/docs/{path,diff,sync}.ts` and `StudioHub.commitCanonicalRevision` enforce single `project_doc` head, zero-span draft isolation, open draft caps (`20`/doc, `100`/scope), pre-seal `opId` conflict checks, and preserved title/trust on rollback. |
 

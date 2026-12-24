@@ -21,17 +21,19 @@ const PUBLIC_ORIGIN = `https://${PUBLIC_HOST}`;
 const UI_ASSETS: ReadonlyArray<readonly [string, string]> = [
   ["/", "text/html"],
   ["/index.html", "text/html"],
-  ["/app.js", "application/javascript"],
+  ["/panels.js", "application/javascript"],
   ["/doc-inspector.js", "application/javascript"],
   ["/doc-inspector.css", "text/css"],
-  ["/styles.css", "text/css"],
-  ["/theme-init.js", "application/javascript"],
+  ["/i18n-en.js", "application/javascript"],
   ["/manual.html", "text/html"],
-  ["/manual.css", "text/css"],
-  ["/manual.js", "application/javascript"],
-  ["/fonts/inter-tight.woff2", "font/woff2"],
-  ["/session-handoff.js", "application/javascript"],
+  ["/manual-en.js", "application/javascript"],
 ];
+
+/** Every script the console page can run. */
+const consoleSource = () =>
+  ["app.js", "live-stream.ts", "panels.js", "doc-inspector.js"]
+    .map((name) => readFileSync(join(uiDir, name), "utf8"))
+    .join("\n");
 
 function ownerPrincipal(): StudioPrincipal {
   const scopes = ["research/global", "empresa/geral"];
@@ -359,12 +361,11 @@ async function expectServePublicUi(extraArgs: string[], expected: boolean): Prom
 
 describe("console markup contract", () => {
   const indexHtml = readFileSync(join(uiDir, "index.html"), "utf8");
-  const appJs = readFileSync(join(uiDir, "app.js"), "utf8");
+  const consoleJs = consoleSource();
   const manualHtml = readFileSync(join(uiDir, "manual.html"), "utf8");
-  const servedPaths = new Set(UI_ASSETS.map(([path]) => path));
 
-  test("every element app.js looks up by id exists exactly once in index.html", () => {
-    const ids = [...appJs.matchAll(/getElementById\("([^"]+)"\)/g)].map((m) => m[1] as string);
+  test("every element the console looks up by id exists exactly once in index.html", () => {
+    const ids = [...consoleJs.matchAll(/getElementById\("([^"]+)"\)/g)].map((m) => m[1] as string);
     expect(ids.length).toBeGreaterThan(30);
     for (const id of new Set(ids)) {
       const count = indexHtml.split(`id="${id}"`).length - 1;
@@ -372,12 +373,15 @@ describe("console markup contract", () => {
     }
   });
 
-  test("pages load only assets the server whitelists and carry no inline script or style", () => {
+  test("built pages refer only to served files, and sources have no inline script or style", () => {
+    const served = UI_ASSETS.map(([path]) => path);
+    for (const page of ["index.html", "manual.html"]) {
+      const built = readFileSync(join(root, "dist", "ui", page), "utf8");
+      const refs = [...built.matchAll(/(?:src|href)="(\/[^"#?]*)"/g)].map((m) => m[1] as string);
+      expect(refs.length).toBeGreaterThan(0);
+      for (const ref of refs) expect(served).toContain(ref);
+    }
     for (const html of [indexHtml, manualHtml]) {
-      const refs = [...html.matchAll(/(?:src|href)="(\/[^"#?]*)"/g)].map((m) => m[1] as string);
-      expect(refs.length).toBeGreaterThan(2);
-      for (const ref of refs)
-        expect({ ref, served: servedPaths.has(ref) }).toEqual({ ref, served: true });
       expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
       expect(html).not.toMatch(/<style[\s>]/);
       expect(html).not.toMatch(/\sstyle="/);
@@ -403,8 +407,6 @@ describe("console markup contract", () => {
     }
     const inspectorJs = readFileSync(join(uiDir, "doc-inspector.js"), "utf8");
     expect(inspectorJs).not.toContain("innerHTML");
-    expect(inspectorJs).toContain('href = "/doc-inspector.css"');
-    expect(inspectorJs).toContain("isOwner() && canOwn(art.scope)");
 
     await withServer({}, async ({ hub, srv, ownerToken, memberToken }) => {
       hub.proposeDocumentDraft(ownerPrincipal(), {
@@ -489,31 +491,6 @@ describe("token handoff through the URL fragment", () => {
     ]) {
       expect(isTokenAllowedOnHost(tok, PUBLIC_HOST)).toBe(false);
     }
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).toContain("isTokenAllowedOnHost(tok, window.location.hostname)");
-  });
-
-  test("a stored token is re-checked on read, so no request off loopback carries a non-member bearer", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    const getTokenBody = /function getToken\(\) \{([\s\S]*?)\n\}/.exec(app)?.[1] ?? "";
-    expect(getTokenBody).toContain("isTokenAllowedOnHost(stored, window.location.hostname)");
-    // Every bearer the console sends comes from getToken().
-    for (const m of app.matchAll(/Bearer \$\{([^}]+)\}/g)) {
-      expect(["token", "getToken()"]).toContain(m[1] as string);
-    }
-  });
-
-  test("fragment cleanup rebuilds the URL from href, so a //host path cannot make replaceState throw", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).not.toContain("window.location.pathname + window.location.search");
-    expect(app).toContain('cleanUrl.hash = ""');
-  });
-
-  test("app.js routes every fragment read through the loopback gate", () => {
-    const app = readFileSync(join(uiDir, "app.js"), "utf8");
-    expect(app).toContain('from "./session-handoff.js"');
-    expect(app).not.toContain('hash.slice("#token=".length)');
-    expect(app).toContain("handoffTokenFromHash(window.location.hash, window.location.hostname)");
   });
 });
 

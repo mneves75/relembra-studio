@@ -1,4 +1,6 @@
-const EXACT = new Map([
+import { applyLang } from "./translate.js";
+
+const TEXT = new Map([
   ["Manual do usuário", "User manual"],
   ["Ir para o conteúdo", "Skip to content"],
   ["Sumário", "Contents"],
@@ -63,29 +65,11 @@ const EXACT = new Map([
   ["Conferir e desligar", "Verify and offboard"],
   ["Acesso remoto (origem pública)", "Remote access (public origin)"],
   ["Confira o proxy antes de divulgar", "Check the proxy before sharing"],
+  ["Apagamento incompleto", "Incomplete purge"],
 ]);
 
-const originals = new WeakMap();
-
-export function applyManualLang(lang) {
-  const isEn = lang === "en";
-  document.documentElement.lang = isEn ? "en" : "pt-BR";
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const raw = node.nodeValue;
-    if (!raw) continue;
-    const trimmed = raw.trim().replace(/\s+/g, " ");
-    if (!trimmed) continue;
-    if (isEn) {
-      const hit = EXACT.get(trimmed);
-      if (hit && !originals.has(node)) {
-        originals.set(node, raw);
-        node.nodeValue = hit;
-      }
-    } else if (originals.has(node)) {
-      node.nodeValue = originals.get(node);
-      originals.delete(node);
-    }
-  }
-  document.title = isEn ? "User manual · Relembra Studio" : "Manual do usuário · Relembra Studio";
-}
+export const applyManualLang = (lang) =>
+  applyLang(lang, {
+    text: TEXT,
+    title: ["Manual do usuário · Relembra Studio", "User manual · Relembra Studio"],
+  });

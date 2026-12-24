@@ -1,5 +1,69 @@
 # Studio performance and layout stability
 
+## 0.11.0 console
+
+Both builds were measured in uncached Chrome with 400 ms round trips, 500 kbit/s down and
+250 kbit/s up. Bytes count HTTP/1.1 socket traffic in both directions on the hosted CI runner,
+with 100 sources.
+
+| | 0.10.0 | 0.11.0 | Change |
+| --- | ---: | ---: | ---: |
+| First render, requests | 7 | 4 | -3 |
+| First render, bytes | 32,542 | 25,716 | -21% |
+| Panel code after the first render, bytes | 0 | 6,240 | |
+| Every area once, requests | 26 | 22 | -4 |
+| Every area once, bytes | 66,962 | 62,019 | -7% |
+| Reopening Overview, Capture or Dossiers when nothing changed, requests | 1 or more | 0 | |
+| Manual, requests | 5 | 1 | -4 |
+| Manual, bytes | 24,405 | 19,663 | -19% |
+
+Time comes from 12 alternating pairs of both builds on one machine, because separate runs on a
+shared host differ more than the builds do. The new build was faster in all 12.
+
+| Median | 0.10.0 | 0.11.0 | Change |
+| --- | ---: | ---: | ---: |
+| First contentful paint | 1,144 ms | 616 ms | -46% |
+| Overview data visible | 2,140 ms | 1,252 ms | -41% |
+
+These numbers are for the owner. An agent or a member is not told about writes of unknown scope, so
+their page asks each time an area opens and reads the overview once more after the stream opens.
+
+The goal was to halve the bytes. The full walk did not get there: most of what is left is the
+document itself, compressed once, and the API responses.
+
+`scripts/measure-ui.mjs` fails above 4 requests or 27,000 bytes for the first render, 60,000 bytes
+for the walk on an empty workspace, or 85,000 with 100 sources. It also fails on any layout shift,
+horizontal overflow, page error, or request from an idle page. The panel code is held back until the
+first render is measured.
+
+### What moved, and why
+
+| What moved | Cause | Fix |
+| --- | --- | --- |
+| Top bar, score 0.0083 | Chrome painted while the HTML was still arriving | The first paint waits for the complete top bar (`<link rel="expect" blocking="render">`) |
+| Capture button and session card, 0.0162 | A stored token was refused, and both disappeared | Hidden controls keep their space |
+| The whole page in English | Portuguese text was painted, then translated | The page stays hidden until the language is applied |
+| Content below a guide question | The answer animated its height | The answer opens at once |
+
+`rel="expect"` works in Chromium 124 and later. Other browsers ignore it and can still paint a page
+that is arriving in pieces. The check stops the HTML at 56 points across pages and widths, and
+none of them moves the page afterwards. A control without the fix must still move it.
+
+Text rendered after the page loads stays in Portuguese in the English console.
+
+### Work on the server
+
+One search that returns 15 references, and one export of 30 documents with 20 revisions each, on
+the same machine and data:
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Search | 10.3 ms | 7.8 ms |
+| Markdown export | 28.4 ms | 15.5 ms |
+
+A search committed up to 16 times, and each commit waits for the disk. An export read every old
+revision to use the latest.
+
 ## 0.10.0 console, public guide & complexity
 
 After the five sequential polish passes (`/break-ui`, `/fix-layout-shift`, `/mobile-native`,

@@ -208,8 +208,13 @@ async function checkViewport(browser, baseUrl, options) {
 
     // Theme toggle round-trip
     await page.click("#theme-toggle");
-    const afterToggle = await page.getAttribute('meta[name="color-scheme"]', "content");
-    assert(afterToggle === "dark" || afterToggle === "light", `${label}: theme toggle failed`);
+    // The system changing its own theme never clears an explicit choice.
+    const chosen = await page.getAttribute('meta[name="color-scheme"]', "content");
+    assert(chosen === "dark" || chosen === "light", `${label}: theme toggle failed`);
+    for (const scheme of [colorScheme === "dark" ? "light" : "dark", colorScheme]) {
+      await page.emulateMedia({ colorScheme: scheme });
+      assert.equal(await page.getAttribute('meta[name="color-scheme"]', "content"), chosen);
+    }
     await page.click("#theme-toggle");
     const afterReset = await page.getAttribute('meta[name="color-scheme"]', "content");
     assert.equal(afterReset, "light dark", `${label}: theme toggle revert failed`);
@@ -328,82 +333,33 @@ async function checkViewport(browser, baseUrl, options) {
   };
 }
 
+const desktop = { width: 1440, height: 900 };
+const mobile = { width: 375, height: 812 };
 const server = await startStaticServer();
+const fileUrl = pathToFileURL(join(siteDir, "index.html")).href;
+/** label, address, window, locale, theme, slow network, flows, screenshot */
+const CASES = [
+  ["http-desktop-light-pt", server.url, desktop, "pt-BR", "light", true, true, "desktop-pt.png"],
+  ["http-desktop-light-en", server.url, desktop, "en-US", "light", true, true, "desktop-en.png"],
+  ["http-desktop-dark-pt", server.url, desktop, "pt-BR", "dark", false, false, "desktop-dark.png"],
+  ["http-mobile-light-pt", server.url, mobile, "pt-BR", "light", true, true, "mobile-pt.png"],
+  ["http-mobile-light-en", server.url, mobile, "en-US", "light", true, false, "mobile-en.png"],
+  ["file-desktop-light-pt", fileUrl, desktop, "pt-BR", "light", false, true, ""],
+];
 const browser = await chromium.launch({ channel: "chrome" });
 try {
-  const results = [];
-  results.push(
-    await checkViewport(browser, server.url, {
-      width: 1440,
-      height: 900,
-      colorScheme: "light",
-      locale: "pt-BR",
-      label: "http-desktop-light-pt",
-      runFlows: true,
-      slowNetwork: true,
-      screenshotName: "desktop-pt.png",
-    }),
-  );
-  results.push(
-    await checkViewport(browser, server.url, {
-      width: 1440,
-      height: 900,
-      colorScheme: "light",
-      locale: "en-US",
-      label: "http-desktop-light-en",
-      runFlows: true,
-      slowNetwork: true,
-      screenshotName: "desktop-en.png",
-    }),
-  );
-  results.push(
-    await checkViewport(browser, server.url, {
-      width: 1440,
-      height: 900,
-      colorScheme: "dark",
-      locale: "pt-BR",
-      label: "http-desktop-dark-pt",
-      runFlows: false,
-      slowNetwork: false,
-      screenshotName: "desktop-dark.png",
-    }),
-  );
-  results.push(
-    await checkViewport(browser, server.url, {
-      width: 375,
-      height: 812,
-      colorScheme: "light",
-      locale: "pt-BR",
-      label: "http-mobile-light-pt",
-      runFlows: true,
-      slowNetwork: true,
-      screenshotName: "mobile-pt.png",
-    }),
-  );
-  results.push(
-    await checkViewport(browser, server.url, {
-      width: 375,
-      height: 812,
-      colorScheme: "light",
-      locale: "en-US",
-      label: "http-mobile-light-en",
-      runFlows: false,
-      slowNetwork: true,
-      screenshotName: "mobile-en.png",
-    }),
-  );
-  const fileUrl = pathToFileURL(join(siteDir, "index.html")).href;
-  results.push(
-    await checkViewport(browser, fileUrl, {
-      width: 1440,
-      height: 900,
-      colorScheme: "light",
-      locale: "pt-BR",
-      label: "file-desktop-light-pt",
-      runFlows: true,
-      slowNetwork: false,
-      screenshotName: "",
-    }),
+  const results = await Promise.all(
+    CASES.map(([label, url, size, locale, colorScheme, slowNetwork, runFlows, screenshotName]) =>
+      checkViewport(browser, url, {
+        ...size,
+        label,
+        locale,
+        colorScheme,
+        slowNetwork,
+        runFlows,
+        screenshotName,
+      }),
+    ),
   );
   console.log(JSON.stringify({ ok: true, results }));
 } finally {

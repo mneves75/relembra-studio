@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { expect, jest, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,16 +19,12 @@ import {
   applyOwnerAction,
   evaluateCapture,
   type Principal,
-  resolveInitialLang,
   type SimRecord,
-  type StoredTheme,
-  type ThemeScheme,
-  toggleTheme,
   visibleSimRecords,
 } from "../src/site/logic.js";
 import type { StudioPrincipal } from "../src/types.js";
+import { startLiveStream } from "../src/ui/live-stream.js";
 import { handoffTokenFromHash, isTokenAllowedOnHost } from "../src/ui/session-handoff.js";
-
 import { loadSnapshot } from "../src/ui/snapshot.js";
 
 function samples(seed: number) {
@@ -807,6 +803,8 @@ test("a panel covers exactly the events included by every successful read", asyn
   for (let i = 0; i < 128; i++) {
     const revisions = Array.from({ length: 1 + pick(4) }, () => pick(10));
     const event = 1 + pick(9);
+    // A server can restart between two reads of one panel.
+    const runs = revisions.map(() => (pick(8) ? "a" : "b"));
     const covered = await loadSnapshot(
       async (read) => {
         const bodies = await Promise.all(revisions.map((_, k) => read(String(k))));
@@ -815,10 +813,11 @@ test("a panel covers exactly the events included by every successful read", asyn
       async (path) => {
         const seq = revisions[Number(path)] ?? 0;
         if (pick(2)) await Promise.resolve();
-        return { seq, body: seq };
+        return { mark: { run: runs[Number(path)] ?? "", seq }, body: seq };
       },
     );
-    expect(covered >= event).toBe(revisions.every((seq) => seq >= event));
+    const coversEvent = covered?.run === "a" && covered.seq >= event;
+    expect(coversEvent).toBe(revisions.every((seq, k) => seq >= event && runs[k] === "a"));
   }
   await expect(
     loadSnapshot(
@@ -827,10 +826,125 @@ test("a panel covers exactly the events included by every successful read", asyn
       },
       async (path) => {
         if (path === "missing") throw new Error("incomplete panel");
-        return { seq: 7, body: null };
+        return { mark: { run: "a", seq: 7 }, body: null };
       },
     ),
   ).rejects.toThrow("incomplete panel");
+});
+
+test("LiveStream: the page learns the last event number across drops, errors and split frames", async () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  for (let seed = 0; seed < 60; seed++) {
+    const next = samples(seed);
+    let run = 1;
+    let seq = 1;
+    let learned = "";
+    let opened = 0;
+    let refuse = false;
+    let wire: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const states: string[] = [];
+    const send = (frame: string) => {
+      const bytes = new TextEncoder().encode(frame);
+      const cut = next(bytes.length);
+      wire?.enqueue(bytes.slice(0, cut));
+      wire?.enqueue(bytes.slice(cut));
+    };
+    const stream = startLiveStream({
+      open: async () => {
+        opened += 1;
+        if (refuse) return new Response(null, { status: 401 });
+        if (next(4) === 0) return new Response(null, { status: 503 });
+        if (next(4) === 0) throw new TypeError("network");
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            wire = controller;
+          },
+        });
+        send(`id: run${run}.${seq}\nevent: snapshot\ndata: null\n\n`);
+        return new Response(body);
+      },
+      onState: (state) => void states.push(state),
+      onProgress(mark) {
+        learned = `${mark.run}.${mark.seq}`;
+      },
+    });
+    const drop = () => {
+      wire?.close();
+      wire = undefined;
+    };
+    const reconnect = async () => {
+      for (let i = 0; i < 200 && states.at(-1) !== "live"; i++) {
+        if (states.at(-1) === "waiting") stream.retryNow();
+        await tick();
+      }
+      expect({ seed, state: states.at(-1) }).toEqual({ seed, state: "live" });
+    };
+    await reconnect();
+    for (let step = 0; step < 12; step++) {
+      const action = next(4);
+      if (action === 0) {
+        drop();
+        if (next(2)) {
+          run += 1;
+          seq = 1;
+        }
+      } else if (action === 1) send(": ping\n\n");
+      else {
+        seq += 1;
+        send(`id: run${run}.${seq}\nevent: upsert\ndata: null\n\n`);
+      }
+      if (next(2)) await tick();
+    }
+    await tick();
+    await reconnect();
+    await tick();
+    expect({ seed, learned }).toEqual({ seed, learned: `run${run}.${seq}` });
+
+    // A refused credential ends the stream: no state after it and no further request.
+    refuse = true;
+    drop();
+    for (let i = 0; i < 50 && states.at(-1) !== "refused"; i++) {
+      stream.retryNow();
+      await tick();
+    }
+    expect(states.at(-1)).toBe("refused");
+    const requests = opened;
+    stream.retryNow();
+    await tick();
+    expect(opened).toBe(requests);
+  }
+});
+
+test("LiveStream: a server that never answers is asked again, and close leaves no timer", async () => {
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  jest.useFakeTimers();
+  try {
+    const attempts: AbortSignal[] = [];
+    const stream = startLiveStream({
+      open(signal) {
+        attempts.push(signal);
+        return new Promise(() => {});
+      },
+      onState() {},
+      onProgress() {},
+    });
+    jest.advanceTimersByTime(45_000);
+    await settle();
+    expect(attempts[0]?.aborted).toBe(true);
+    jest.advanceTimersByTime(1_000);
+    await settle();
+    expect(attempts.length).toBe(2);
+    jest.advanceTimersByTime(45_000);
+    await settle();
+    // Waiting for the next attempt now.
+    expect(jest.getTimerCount()).toBe(1);
+    stream.close();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surface in search, and stale publishes refuse unless forced", () =>
@@ -920,57 +1034,58 @@ test("DocumentWorkflow: living doc revisions stay monotonic, drafts never surfac
     }
   }));
 
-test("SitePreferences keeps query > storage > browser precedence and pins across OS flips", () => {
+/** Runs a page's own boot script against a stub page and returns the language it chose. */
+function bootLang(
+  script: string,
+  input: { query: string | null; stored: string | null; browser: readonly string[] },
+): string {
+  const documentElement = { lang: "", dataset: {}, classList: { add() {} } };
+  const storage = { getItem: (key: string) => (key.endsWith("lang") ? input.stored : null) };
+  const search = input.query === null ? "" : `?lang=${encodeURIComponent(input.query)}`;
+  new Function("document", "location", "localStorage", "sessionStorage", "navigator", script)(
+    { documentElement, querySelector: () => null, querySelectorAll: () => [] },
+    { search, hash: "", pathname: "/" },
+    storage,
+    storage,
+    { languages: input.browser, language: input.browser[0] ?? "" },
+  );
+  return documentElement.lang;
+}
+
+test("SitePreferences keeps query > storage > browser precedence", () => {
   const next = samples(0x517e);
-  const queries = [null, undefined, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
-  const storedLangs = [null, undefined, "", "pt-BR", "en", "de"];
-  const browsers: (readonly string[] | undefined)[] = [
-    undefined,
+  const queries = [null, "", "pt", "pt-BR", "en", "en-US", "fr-FR"];
+  const storedLangs = [null, "", "pt-BR", "en", "de"];
+  const browsers = [
     [],
     ["pt-BR", "en-US"],
     ["en-US", "pt-BR"],
+    ["en-US"],
     ["es-ES"],
     ["fr-FR", "pt"],
   ];
-
-  for (let i = 0; i < 200; i++) {
-    const queryLang = queries[next(queries.length)];
-    const storedLang = storedLangs[next(storedLangs.length)];
-    const browserLanguages = browsers[next(browsers.length)];
-    const got = resolveInitialLang({
-      queryLang,
-      storedLang,
-      browserLanguages,
-      browserLanguage: "en-US",
-    });
-    const norm = (v: string | null | undefined) => {
-      const s = v?.trim().toLowerCase() ?? "";
-      return s.startsWith("pt") ? "pt-BR" : s.startsWith("en") ? "en" : null;
-    };
-    const expectedBrowser =
-      browserLanguages && browserLanguages.length > 0
-        ? (browserLanguages.map((t) => norm(t)).find(Boolean) ?? "en")
-        : "en";
-    expect(got).toBe(norm(queryLang) ?? norm(storedLang) ?? expectedBrowser);
-  }
-
-  let storedTheme: StoredTheme = null;
-  let systemTheme: ThemeScheme = "light";
-  let metaContent: "light dark" | ThemeScheme = "light dark";
-  for (let i = 0; i < 200; i++) {
-    if (next(2) === 0) {
-      const res = toggleTheme(storedTheme, systemTheme);
-      storedTheme = res.storedTheme;
-      metaContent = res.metaContent;
-    } else {
-      const prevStored = storedTheme;
-      systemTheme = systemTheme === "dark" ? "light" : "dark";
-      // OS flips never clear an explicit user pin.
-      expect(storedTheme).toBe(prevStored);
-    }
-    expect(metaContent).toBe(storedTheme ?? "light dark");
-    if (storedTheme !== null) {
-      expect(metaContent).toBe(storedTheme);
+  const asLang = (tag: string | null | undefined) =>
+    tag?.startsWith("pt") ? "pt-BR" : tag?.startsWith("en") ? "en" : null;
+  // The guide takes the first language it has. The console takes Portuguese wherever it is listed.
+  const firstOf = (tags: readonly string[]) => tags.map(asLang).find(Boolean);
+  const portugueseIn = (tags: readonly string[]) =>
+    tags.some((tag) => asLang(tag) === "pt-BR") ? "pt-BR" : undefined;
+  for (const [file, fromBrowser] of [
+    ["site/assets/boot.js", firstOf],
+    ["src/ui/theme-init.js", portugueseIn],
+  ] as const) {
+    const script = readFileSync(file, "utf8");
+    for (let i = 0; i < 200; i++) {
+      const query = queries[next(queries.length)] ?? null;
+      const stored = storedLangs[next(storedLangs.length)] ?? null;
+      const browser = browsers[next(browsers.length)] ?? [];
+      const expected = asLang(query) ?? asLang(stored) ?? fromBrowser(browser) ?? "en";
+      const input = { query, stored, browser };
+      expect({ file, ...input, lang: bootLang(script, input) }).toEqual({
+        file,
+        ...input,
+        lang: expected,
+      });
     }
   }
 });

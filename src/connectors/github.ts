@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { ScopeDeniedError } from "relembra";
 import {
   chunkRepoSymbols,
@@ -22,9 +20,8 @@ import {
 } from "../security/policy.js";
 import { resolveAndPin, resolveAndPinFetch, startSsrfPinningProxy } from "../security/ssrf.js";
 import type { CleanRoomMode, CleanRoomTier, StudioPrincipal } from "../types.js";
-import type { CliRunner, ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
-
-const execFileAsync = promisify(execFile);
+import { createCliRunner } from "./subprocess.js";
+import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 const MAX_REPO_FILE_BYTES = 1_048_576; // 1 MiB cap per sparse file
 const MAX_REPO_FILES = 2_000;
@@ -101,24 +98,11 @@ export function buildGitSubcommandArgs(
   ];
 }
 
-const defaultGitRunner: CliRunner = async (cmd, args, options) => {
-  try {
-    const out = await execFileAsync(cmd, [...args], {
-      cwd: options?.cwd,
-      timeout: options?.timeoutMs ?? 60_000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: buildIsolatedGitEnv(options?.env),
-    });
-    return { code: 0, stdout: out.stdout, stderr: out.stderr };
-  } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-    return {
-      code: typeof e.code === "number" ? e.code : 1,
-      stdout: e.stdout ?? "",
-      stderr: e.stderr ?? e.message ?? "",
-    };
-  }
-};
+const defaultGitRunner = createCliRunner({
+  timeoutMs: 60_000,
+  maxBuffer: 16 * 1024 * 1024,
+  env: buildIsolatedGitEnv,
+});
 
 function directoryPriorityBucket(relPath: string): number {
   const norm = relPath.replace(/\\/g, "/").toLowerCase();
@@ -874,6 +858,14 @@ export async function checkArtifactFreshness(
           "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = 'unreachable' WHERE id = ?",
         ).run(now, res.status, art.id);
         return { artifactId: art.id, freshnessStatus: "unreachable", changed: true };
+      }
+      if (art.modality === "video") {
+        // The snapshot is the transcript, so the page behind the link says only that it is there.
+        const freshnessStatus = res.status < 400 ? "fresh" : "unreachable";
+        db.prepare(
+          "UPDATE artifact SET last_checked_at = ?, http_status = ?, freshness_status = ? WHERE id = ?",
+        ).run(now, res.status, freshnessStatus, art.id);
+        return { artifactId: art.id, freshnessStatus, changed: false };
       }
       const nextSha = sha256Hex(res.body);
       const changed = art.snapshotSha256 !== null ? nextSha !== art.snapshotSha256 : true;
