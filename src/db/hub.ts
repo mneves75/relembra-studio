@@ -3930,7 +3930,15 @@ export class StudioHub {
     readonly wal: readonly [number, number, number];
     readonly clean: boolean;
   } {
-    let wal = this.studioDb.walCheckpointTruncate();
+    // The erasure is already committed, so a checkpoint that throws is one more unclean result.
+    const truncate = (): readonly [number, number, number] => {
+      try {
+        return this.studioDb.walCheckpointTruncate();
+      } catch {
+        return [1, -1, -1];
+      }
+    };
+    let wal = truncate();
     let clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
     if (clean && shouldSync) {
       const scrubRow = cachedStmt(
@@ -3941,7 +3949,7 @@ export class StudioHub {
         cachedStmt(this.db, "UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1").run(
           scrubRow.redacted,
         );
-        wal = this.studioDb.walCheckpointTruncate();
+        wal = truncate();
         clean = wal[0] === 0 && wal[1] === 0 && wal[2] === 0;
       }
     }

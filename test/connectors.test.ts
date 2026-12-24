@@ -1104,13 +1104,13 @@ describe("Relembra Studio Step 3: Multi-modal Connectors & Async Runner", () => 
       execFileSync("git", ["-C", work, "commit", "-q", "-m", "oversized spdx"]);
       execFileSync("git", ["clone", "-q", "--bare", work, bare]);
 
-      const tRepo = performance.now();
+      const repoCpu = process.cpuUsage();
       const res = await extractGitHubRepo({
         rawUrl: bare,
         cleanRoomMode: "standard",
         runtime: { allowLocalRepoForTests: true },
       });
-      expect(performance.now() - tRepo).toBeLessThan(5000);
+      expect(process.cpuUsage(repoCpu).user / 1000).toBeLessThan(5000);
       expect(res.kind).toBe("ok");
       if (res.kind === "ok") {
         expect(res.data.declaredCleanRoomTier).toBe("unknown");

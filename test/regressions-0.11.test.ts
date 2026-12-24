@@ -269,6 +269,43 @@ test("a purge that fails after its commit still moves the event number", () =>
     });
   }));
 
+test("a purge whose last cleanup throws is partial everywhere, and so is a resume", () =>
+  withStudio(async ({ hub, runner, studioDb }) => {
+    const { artifact } = await runner.submitAndWait(owner, {
+      scope,
+      opId: "last-cleanup",
+      text: "Text to erase",
+      whySaved,
+    });
+    if (!artifact) throw new Error("expected a note");
+    const truncate = studioDb.walCheckpointTruncate.bind(studioDb);
+    const failSecondCleanup = () => {
+      let calls = 0;
+      studioDb.walCheckpointTruncate = () => {
+        calls += 1;
+        if (calls === 2) throw new Error("disk full");
+        return truncate();
+      };
+    };
+    const { confirmToken } = hub.planPurge(owner, artifact.id);
+    failSecondCleanup();
+    const receipt = await hub.executePurge(owner, artifact.id, confirmToken);
+    expect(receipt.stateReached).toBe("partial");
+    const status = () =>
+      studioDb.db
+        .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
+        .get(receipt.ledgerId)?.["status"];
+    const erasure = hub.listAuditReads(owner).find((row) => row.action === "shred");
+    expect(erasure?.detail).toBe(`partially purged ${artifact.canonicalKey}`);
+
+    failSecondCleanup();
+    expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(1);
+    expect(status()).toBe("partial");
+    studioDb.walCheckpointTruncate = truncate;
+    expect((await hub.resumePartialPurges(owner)).remainingPartial).toBe(0);
+    expect(status()).toBe("done");
+  }));
+
 test("event numbers name the server run, and answers that searches change carry none", () =>
   withStudio(async (studio) => {
     const runs = new Set<string>();
