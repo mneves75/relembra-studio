@@ -3467,7 +3467,9 @@ export class StudioHub {
     } catch (err) {
       try {
         this.db
-          .prepare("UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ?")
+          .prepare(
+            "UPDATE deletion_ledger SET status = 'failed', completed_at = ? WHERE id = ? AND status <> 'done'",
+          )
           .run(this.clock.now(), ledgerId);
       } catch {
         // ignore secondary cleanup failure
@@ -3722,7 +3724,7 @@ export class StudioHub {
     const remainingPartial = remainingRows.filter(
       (r) => !(r.status === "running" && this.inProcessPurges.has(r.id)),
     ).length;
-    const walCheck = this.studioDb.walCheckpointTruncate();
+    const walCheck = this.truncateWal();
     return { resumed, completed, remainingPartial, walCheck };
   }
 
@@ -3806,6 +3808,7 @@ export class StudioHub {
     let artifactsRemoved = 0;
     let memoriesRedacted = 0;
     let envelopesShredded = 0;
+    let envelopesFailed = 0;
     const now = this.clock.now();
 
     for (const tomb of tombstones) {
@@ -3875,7 +3878,8 @@ export class StudioHub {
           this.db.prepare("UPDATE vault_envelope SET shredded_at = ? WHERE id = ?").run(now, eid);
           envelopesShredded += 1;
         } catch {
-          // ignore already shredded or nonexistent vault envelope on restored host
+          // A missing envelope does not throw, so this one may still be on disk.
+          envelopesFailed += 1;
         }
       }
     }
@@ -3892,9 +3896,9 @@ export class StudioHub {
           eventType: "erasure_replayed",
           scope: tombstones[0]?.scope ?? null,
           outcome,
-          detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded}`,
+          detail: `tombstones=${tombstones.length} artifacts=${artifactsRemoved} memories=${memoriesRedacted} envelopes=${envelopesShredded} failed=${envelopesFailed}`,
         });
-      const finished = this.finishErasure(true, () => recordReplay("ok"));
+      const finished = this.finishErasure(envelopesFailed === 0, () => recordReplay("ok"));
       if (!finished.clean) recordReplay("partial");
       walCheck = finished.wal;
     } else {
@@ -3905,6 +3909,7 @@ export class StudioHub {
       artifactsRemoved,
       memoriesRedacted,
       envelopesShredded,
+      envelopesFailed,
       walCheck,
     };
   }
@@ -3926,11 +3931,17 @@ export class StudioHub {
     eligible: boolean,
     claim: () => void,
   ): { readonly wal: readonly [number, number, number]; readonly clean: boolean } {
+    // Read first: another process may erase more before the claim, and this cleanup misses it.
+    const { redacted } = this.db.prepare("SELECT redacted FROM wal_scrub WHERE id = 1").get() as {
+      redacted: number;
+    };
     const wal = this.truncateWal();
     const clean = eligible && wal.every((count) => count === 0);
     if (clean) {
       this.runImmediate(() => {
-        this.db.exec("UPDATE wal_scrub SET scrubbed = max(scrubbed, redacted) WHERE id = 1");
+        this.db
+          .prepare("UPDATE wal_scrub SET scrubbed = max(scrubbed, ?) WHERE id = 1")
+          .run(redacted);
         claim();
       });
       // Only tidies up: the log now holds the claim itself, never erased content.

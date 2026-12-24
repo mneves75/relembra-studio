@@ -334,6 +334,7 @@ export interface BackupErasureReplayResult {
   readonly artifactsRemoved: number;
   readonly memoriesRedacted: number;
   readonly envelopesShredded: number;
+  readonly envelopesFailed: number;
   readonly walCheck: readonly [number, number, number];
 }
 
