@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -17,14 +17,6 @@ const ENVELOPES_DIR = "envelopes";
 const KEYS_DIR = "keys";
 const MASTER_KEY_FILE = "master.key";
 
-export interface SealedEnvelopeMeta {
-  readonly envelopeId: string;
-  readonly keyId: string;
-  readonly vaultPath: string;
-  readonly ciphertextSha256: string;
-  readonly plaintextBytes: number;
-}
-
 export function ensurePrivateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
@@ -37,28 +29,30 @@ export function ensurePrivateDir(dir: string): void {
   }
 }
 
-export function getOrCreateMasterKey(vaultDir: string): {
-  readonly keyId: string;
-  readonly key: Buffer;
-} {
+function getOrCreateMasterKey(vaultDir: string): Buffer {
   ensurePrivateDir(vaultDir);
   ensurePrivateDir(join(vaultDir, ENVELOPES_DIR));
   ensurePrivateDir(join(vaultDir, KEYS_DIR));
 
   const masterPath = join(vaultDir, MASTER_KEY_FILE);
-  let key: Buffer;
-  if (existsSync(masterPath)) {
-    const raw = readFileSync(masterPath, "utf8").trim();
-    key = Buffer.from(raw, "hex");
-    if (key.length !== 32) {
-      throw new Error(`corrupted master key length in ${masterPath}`);
-    }
-  } else {
-    key = randomBytes(32);
+  if (!existsSync(masterPath)) {
+    const key = randomBytes(32);
     writeFileSync(masterPath, `${key.toString("hex")}\n`, { mode: 0o600, flag: "wx" });
+    return key;
   }
-  const keyId = `mk_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
-  return { keyId, key };
+  const key = Buffer.from(readFileSync(masterPath, "utf8").trim(), "hex");
+  if (key.length !== 32) throw new Error(`corrupted master key length in ${masterPath}`);
+  return key;
+}
+
+/** What only this vault can compute for a message: it proves that this library issued a token. */
+export function signWithVault(vaultDir: string, message: string): string {
+  const key = getOrCreateMasterKey(vaultDir);
+  try {
+    return createHmac("sha256", key).update(message).digest("hex");
+  } finally {
+    key.fill(0);
+  }
 }
 
 function safeEnvelopeSegment(envelopeId: string): string {
@@ -72,9 +66,9 @@ export function sealEnvelope(
   vaultDir: string,
   envelopeId: string,
   plaintext: Buffer | string,
-): SealedEnvelopeMeta {
+): void {
   const safeId = safeEnvelopeSegment(envelopeId);
-  const { keyId, key: masterKey } = getOrCreateMasterKey(vaultDir);
+  const masterKey = getOrCreateMasterKey(vaultDir);
   const plainBuf = typeof plaintext === "string" ? Buffer.from(plaintext, "utf8") : plaintext;
   const dek = randomBytes(32);
   const dataIv = randomBytes(12);
@@ -91,21 +85,8 @@ export function sealEnvelope(
     const wrapTag = wrapCipher.getAuthTag();
     const dekBlob = Buffer.concat([wrapIv, wrapTag, wrappedDek]);
 
-    const envRelPath = join(ENVELOPES_DIR, `${safeId}.env`);
-    const envFullPath = join(vaultDir, envRelPath);
-    const dekFullPath = join(vaultDir, KEYS_DIR, `${safeId}.dek`);
-
-    writeFileSync(dekFullPath, dekBlob, { mode: 0o600 });
-    writeFileSync(envFullPath, payloadBlob, { mode: 0o600 });
-
-    const ciphertextSha256 = createHash("sha256").update(payloadBlob).digest("hex");
-    return {
-      envelopeId: safeId,
-      keyId,
-      vaultPath: envRelPath,
-      ciphertextSha256,
-      plaintextBytes: plainBuf.length,
-    };
+    writeFileSync(join(vaultDir, KEYS_DIR, `${safeId}.dek`), dekBlob, { mode: 0o600 });
+    writeFileSync(join(vaultDir, ENVELOPES_DIR, `${safeId}.env`), payloadBlob, { mode: 0o600 });
   } finally {
     dek.fill(0);
     masterKey.fill(0);
@@ -114,7 +95,7 @@ export function sealEnvelope(
 
 export function openEnvelope(vaultDir: string, envelopeId: string): Buffer {
   const safeId = safeEnvelopeSegment(envelopeId);
-  const { key: masterKey } = getOrCreateMasterKey(vaultDir);
+  const masterKey = getOrCreateMasterKey(vaultDir);
   const dekFullPath = join(vaultDir, KEYS_DIR, `${safeId}.dek`);
   const envFullPath = join(vaultDir, ENVELOPES_DIR, `${safeId}.env`);
   if (!existsSync(dekFullPath) || !existsSync(envFullPath)) {
@@ -149,7 +130,8 @@ export function openEnvelope(vaultDir: string, envelopeId: string): Buffer {
   }
 }
 
-function zeroOverwriteAndDelete(filePath: string): boolean {
+/** Overwrites a file with zeros before it goes. Returns `false` when there was none. */
+export function zeroOverwriteAndDelete(filePath: string): boolean {
   if (!existsSync(filePath)) return false;
   const size = statSync(filePath).size;
   if (size > 0) {

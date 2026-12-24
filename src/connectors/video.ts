@@ -1,10 +1,11 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { chunkVideoTranscript, sha256Hex, type VideoCueInput } from "../db/chunker.js";
+import { transcriptPassages, type VideoCue } from "../db/passages.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import { buildMinimalSubprocessEnv } from "../security/policy.js";
 import { startSsrfPinningProxy } from "../security/ssrf.js";
+import { sha256Hex } from "../text.js";
 import { createCliRunner } from "./subprocess.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
@@ -42,9 +43,9 @@ function parseVttTimestampMs(ts: string): number {
   return 0;
 }
 
-export function parseWebVtt(vttText: string): VideoCueInput[] {
+export function parseWebVtt(vttText: string): VideoCue[] {
   const lines = vttText.replace(/\r\n?/g, "\n").split("\n");
-  const cues: VideoCueInput[] = [];
+  const cues: VideoCue[] = [];
   let i = 0;
   let lastText = "";
 
@@ -65,7 +66,7 @@ export function parseWebVtt(vttText: string): VideoCueInput[] {
       while (i < lines.length && (lines[i] ?? "").trim() !== "") {
         const cleaned = (lines[i] ?? "")
           .replace(/<\d{2}:\d{2}(?::\d{2})?\.\d{3}>/g, "")
-          .replace(/<\/?[a-zA-Z][^>]*>/g, "")
+          .replace(/<\/?[a-zA-Z][^<>]*>/g, "")
           .replace(/&amp;/g, "&")
           .replace(/&lt;/g, "<")
           .replace(/&gt;/g, ">")
@@ -98,29 +99,23 @@ function fromCaptions(
 ): ConnectorExtractResult {
   const { title, canonicalKey, canonicalUrl, extractorUsed } = source;
   const cues = parseWebVtt(vtt);
-  const spans = chunkVideoTranscript({ title, cues });
-  if (spans.length === 0) throw new Error("the captions of this video hold no words");
+  const passages = transcriptPassages(title, cues);
+  if (passages.length === 0) throw new Error("the captions of this video hold no words");
+  const text = passages.map((passage) => `[${passage.sectionPath}] ${passage.text}`).join("\n");
   return {
     kind: "ok",
     extractorUsed,
-    ssrfPolicyOk: true,
     data: {
       modality: "video",
       canonicalKey,
       canonicalUrl,
       title,
       durationMs: cues.at(-1)?.endMs,
-      snapshotContent: vtt,
-      snapshotFormat: "markdown",
-      items: [
-        {
-          itemKind: "video_transcript",
-          text: spans.map((s) => `[${s.sectionPath ?? ""}] ${s.text}`).join("\n"),
-          contextHeader: title,
-          spans,
-          parserVersion: extractorUsed,
-        },
-      ],
+      original: {
+        content: vtt,
+        shows: (file) => parseWebVtt(file.toString()).map((cue) => cue.text).join("\n"),
+      },
+      items: [{ itemKind: "video_transcript", text, passages }],
     },
   };
 }

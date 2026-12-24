@@ -3,27 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
-
-export function encodingFor(accept = "") {
-  const weights = new Map<string, number>();
-  for (const item of accept.toLowerCase().split(",")) {
-    const [name, parameter] = item.split(";").map((part) => part.trim());
-    if (name)
-      weights.set(
-        name,
-        parameter === undefined
-          ? 1
-          : Number(parameter.match(/^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/)?.[1] ?? 0),
-      );
-  }
-  const any = weights.get("*");
-  const br = weights.get("br") ?? any ?? 0;
-  const gzip = weights.get("gzip") ?? any ?? 0;
-  const identity = weights.get("identity") ?? 0;
-  if (br > 0 && br >= gzip && br >= identity) return "br";
-  if (gzip > 0 && gzip >= identity) return "gzip";
-  return (weights.get("identity") ?? any) === 0 ? null : "identity";
-}
+import { encodingFor } from "./wire.js";
 
 /**
  * The build inlines each page's CSS and JS. Only those exact bytes run, matched by hash; there is

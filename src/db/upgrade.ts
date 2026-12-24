@@ -1,10 +1,24 @@
-import { chmodSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { passageCleaner, REDACTED, scanAndRedactSecrets } from "../security/secrets.js";
 import { createSql, type Sql } from "./sql.js";
 import { refreshIndex } from "./terms.js";
 
 /** The library as it was, kept beside the upgraded one until the first purge. */
 export const oldLibraryCopy = (dbPath: string) => `${dbPath}.schema-3.1.bak`;
+
+/** Every copy an upgrade left beside the library, also one that was cut short. */
+export function oldLibraryCopies(dbPath: string): string[] {
+  const name = basename(dbPath);
+  const isCopy = (file: string) =>
+    file.startsWith(`${name}.`) &&
+    /^(schema-3\.1\.bak|\d+\.tmp)$/.test(file.slice(name.length + 1));
+  const dir = dirname(dbPath);
+  return readdirSync(dir)
+    .filter(isCopy)
+    .map((file) => join(dir, file));
+}
 
 const createSchema = (db: DatabaseSync) =>
   db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
@@ -60,14 +74,14 @@ const READ_ONCE = [
   "memory_citation_bridge",
   "artifact_usage",
   "derived_purge_trail",
-  "deletion_target",
 ];
-/** Kept only what no longer exists: search vectors, evaluation runs, links nobody followed. */
+/** Held what no release reads any more, or what other rows say too. */
 const DROPPED = [
   "source_account",
   "vault_envelope",
   "span_embedding",
   "unresolved_link",
+  "deletion_target",
   "eval_result",
   "eval_run",
   "eval_evidence",
@@ -125,9 +139,18 @@ const CHANGED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   item: {
     branch_status: `CASE WHEN o.branch_status = 'draft' AND o.deleted_at IS NOT NULL
       THEN 'retired_draft' ELSE o.branch_status END`,
+    title: `COALESCE(o.context_header,
+      (SELECT COALESCE(title, canonical_key) FROM old_artifact WHERE id = o.artifact_id))`,
     text: "COALESCE(o.text, '')",
   },
   span: {
+    ...Object.fromEntries(
+      ["text", "section_path", "file_path", "symbol_name"].map((column) => [
+        column,
+        `CASE WHEN o.id IN (SELECT id FROM clean_passage)
+          THEN (SELECT ${column} FROM clean_passage WHERE id = o.id) ELSE o.${column} END`,
+      ]),
+    ),
     context_header: "COALESCE(o.context_header, '')",
     term_count: "1", // refreshIndex counts them
   },
@@ -168,9 +191,7 @@ const CHANGED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
           'promote_' || json_extract(o.proof_json, '$.factId')),
         '$.artifactId', COALESCE(json_extract(o.proof_json, '$.artifactId'),
           (SELECT artifact_id FROM old_item WHERE id = json_extract(o.proof_json, '$.itemId'))))
-      ELSE json_set(o.proof_json, '$.targets', json((SELECT json_group_array(
-          json_object('kind', target_kind, 'id', target_id, 'state', state))
-        FROM old_deletion_target WHERE ledger_id = o.id))) END`,
+      ELSE o.proof_json END`,
   },
 };
 
@@ -212,6 +233,29 @@ function upgradeFrom31(db: DatabaseSync, sql: Sql, dbPath: string): void {
   db.exec("VACUUM");
 }
 
+/**
+ * Up to 0.11, passages were cut before their secrets were removed, so parts of a private key could
+ * stay in them, and nobody looked at the headings and names they are cited by.
+ */
+function cleanPassages(db: DatabaseSync, sql: Sql): void {
+  db.exec(`CREATE TEMP TABLE clean_passage(
+    id TEXT PRIMARY KEY, text TEXT, section_path TEXT, file_path TEXT, symbol_name TEXT)`);
+  const items = "SELECT id, text FROM old_item WHERE instr(text, ?) > 0";
+  const spans =
+    "SELECT id, text, section_path, file_path, symbol_name FROM old_span WHERE item_id = ?";
+  type Passage = { readonly id: string; readonly text: string } & Record<string, string | null>;
+  for (const item of sql.all<{ id: string; text: string }>(items, REDACTED)) {
+    const clean = passageCleaner(item.text);
+    for (const { id, text, ...names } of sql.all<Passage>(spans, item.id)) {
+      const cleanNames = Object.entries(names).map(([column, name]) => [
+        column,
+        name && scanAndRedactSecrets(name).redactedText,
+      ]);
+      sql.insert("clean_passage", { id, text: clean(text), ...Object.fromEntries(cleanNames) });
+    }
+  }
+}
+
 function rebuild(db: DatabaseSync, sql: Sql): void {
   const hasRequestHash =
     "SELECT 1 FROM pragma_table_info('ingest_job') WHERE name = 'request_hash'";
@@ -229,6 +273,7 @@ function rebuild(db: DatabaseSync, sql: Sql): void {
     SELECT id, dossier_id FROM old_dossier_claim c
     WHERE id IN (SELECT derived_id FROM old_derived_purge_trail WHERE derived_kind = 'dossier_claim')
        OR NOT EXISTS (SELECT 1 FROM old_dossier_claim_source WHERE claim_id = c.id)`);
+  cleanPassages(db, sql);
   for (const table of COPIED) {
     const columns = sql
       .all<{ name: string }>("SELECT name FROM pragma_table_info(?)", table)
@@ -237,7 +282,7 @@ function rebuild(db: DatabaseSync, sql: Sql): void {
     db.exec(`INSERT INTO ${table}(${columns.join(", ")})
       SELECT ${values.join(", ")} FROM old_${table} o WHERE ${KEPT[table] ?? "TRUE"} ORDER BY o.rowid`);
   }
-  db.exec("DROP TABLE lost_claim");
+  db.exec("DROP TABLE lost_claim; DROP TABLE clean_passage");
 
   for (const table of old) db.exec(`DROP TABLE old_${table}`);
   for (const table of [...DROPPED, ...ALWAYS_EMPTY]) db.exec(`DROP TABLE ${table}`);

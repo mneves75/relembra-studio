@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import { chunkStructuredMarkdown } from "../db/chunker.js";
+import { sha256Hex } from "../text.js";
 import type { ConnectorExtractResult } from "./types.js";
 
 export function buildLocalNotePayload(input: {
@@ -8,41 +7,23 @@ export function buildLocalNotePayload(input: {
   readonly text: string;
   readonly authorOrChannel?: string | undefined;
   readonly canonicalKey?: string | undefined;
-}): ConnectorExtractResult {
-  const cleanText = input.text.trim();
-  if (cleanText === "") {
-    throw new RangeError(`${input.modality} text cannot be empty`);
-  }
-  const digest = createHash("sha256")
-    .update(`${input.modality}:${input.title}:${cleanText}`)
-    .digest("hex")
-    .slice(0, 24);
-  const canonicalKey = input.canonicalKey ?? `${input.modality}:${digest}`;
+}): Extract<ConnectorExtractResult, { readonly kind: "ok" }> {
+  const { modality, title } = input;
+  const text = input.text.trim();
+  if (text === "") throw new RangeError(`${modality} text cannot be empty`);
+  const isNote = modality === "agent_note";
+  const digest = sha256Hex(`${modality}:${title}:${text}`).slice(0, 24);
   return {
     kind: "ok",
-    extractorUsed: input.modality === "agent_note" ? "inline_note" : "manual_upload",
-    ssrfPolicyOk: false,
+    extractorUsed: isNote ? "inline_note" : "manual_upload",
     data: {
-      modality: input.modality,
-      canonicalKey,
+      modality,
+      canonicalKey: input.canonicalKey ?? `${modality}:${digest}`,
       canonicalUrl: null,
-      title: input.title,
-      ...(input.authorOrChannel ? { authorOrChannel: input.authorOrChannel } : {}),
-      snapshotContent: cleanText,
-      snapshotFormat: "markdown",
+      title,
+      authorOrChannel: input.authorOrChannel,
       declaredCleanRoomTier: "owner_authored",
-      items: [
-        {
-          itemKind:
-            canonicalKey.startsWith("doc:") || input.modality === "local_doc"
-              ? "project_doc"
-              : "agent_note",
-          text: cleanText,
-          contextHeader: input.title,
-          spans: chunkStructuredMarkdown({ title: input.title, text: cleanText }),
-          parserVersion: input.modality === "agent_note" ? "inline_note" : "manual_upload",
-        },
-      ],
+      items: [{ itemKind: isNote ? "agent_note" : "project_doc", text }],
     },
   };
 }

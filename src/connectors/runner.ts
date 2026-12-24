@@ -1,16 +1,19 @@
-import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { sep } from "node:path";
-import { OpConflictError, ScopeDeniedError } from "relembra";
-import { sha256Hex } from "../db/chunker.js";
-import { cachedStmt } from "../db/database.js";
-import { type StudioHub, toIngestJob } from "../db/hub.js";
+import { resolve as resolvePath, sep } from "node:path";
+import { ScopeDeniedError } from "relembra";
+import type { StudioHub } from "../db/hub.js";
+import type { JobStep } from "../db/jobs.js";
 import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
-import { canPrincipalViewJob, LicenseFirewallError } from "../security/policy.js";
+import {
+  ExternalFetchBlockedError,
+  LicenseFirewallError,
+  requireWritable,
+} from "../security/policy.js";
 import { sanitizeDiagnosticMessage } from "../security/secrets.js";
+import { sha256Hex } from "../text.js";
 import type { Artifact, IngestJob, JobState, Modality, StudioPrincipal } from "../types.js";
-import { checkArtifactFreshness } from "./freshness.js";
+import { lookAgain } from "./freshness.js";
 import { extractGitHubRepo } from "./github.js";
 import { buildLocalNotePayload } from "./note.js";
 import { extractPdfArtifact, isValidPdfHeader, MAX_PDF_BYTES } from "./pdf.js";
@@ -23,58 +26,45 @@ import type {
 import { extractVideoArtifact } from "./video.js";
 import { extractWebArticle } from "./web.js";
 
-const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_JOBS = 4;
-const DEFAULT_MAX_CONCURRENT_JOBS_PER_PRINCIPAL = 2;
-
-export class ExternalFetchBlockedError extends Error {
-  override readonly name = "ExternalFetchBlockedError";
-}
+const MIB = 1024 * 1024;
 
 export class IngestRateLimitError extends Error {
   override readonly name = "IngestRateLimitError";
 }
 
-function sanitizeErrorDetail(raw: string): string {
-  return sanitizeDiagnosticMessage(raw, 300);
-}
+const isWithin = (file: string, dir: string) =>
+  file === dir || file.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`);
 
-function assertAllowedImportPath(
-  filePath: string,
-  allowedDirs: readonly string[] | undefined,
-): string {
-  if (!allowedDirs || allowedDirs.length === 0) {
+/** The real path of a file to import. It must be in an allowed folder, also behind a link. */
+function allowedImportPath(filePath: string, allowedDirs: readonly string[] = []): string {
+  let file: string;
+  try {
+    file = realpathSync(filePath);
+  } catch (err) {
+    // Whether a file exists anywhere else is not the caller's to know.
+    if (allowedDirs.some((dir) => isWithin(resolvePath(filePath), resolvePath(dir)))) throw err;
     throw new ScopeDeniedError("read");
   }
-  const realFile = realpathSync(filePath);
-  for (const dir of allowedDirs) {
+  const isAllowed = allowedDirs.some((dir) => {
     try {
-      const realDir = realpathSync(dir);
-      if (
-        realFile === realDir ||
-        realFile.startsWith(realDir.endsWith(sep) ? realDir : `${realDir}${sep}`)
-      ) {
-        return realFile;
-      }
+      return isWithin(file, realpathSync(dir));
     } catch {
-      // skip nonexistent allowedDir
+      return false; // a folder that does not exist
     }
-  }
-  throw new ScopeDeniedError("read");
+  });
+  if (!isAllowed) throw new ScopeDeniedError("read");
+  return file;
 }
 
 function inferModality(req: IngestRequest): Modality {
-  if (req.url && !req.url.startsWith("file://") && !req.url.startsWith("/")) {
+  if (req.url && !/^(?:file:\/\/|\/)/.test(req.url)) {
     try {
-      const canon = canonicalizeRef(req.url);
-      if (canon.modality === "github_repo") {
-        // Never allow explicit web_article/link/etc. overrides to bypass SPDX firewall on GitHub repos.
-        return "github_repo";
-      }
-      if (!req.modality) return canon.modality;
-    } catch {
-      if (!req.modality) return canonicalizeRef(req.url).modality;
+      // A repository passes its licence checks whatever the caller calls it.
+      const { modality } = canonicalizeRef(req.url);
+      if (modality === "github_repo" || !req.modality) return modality;
+    } catch (err) {
+      if (!req.modality) throw err;
     }
   }
   if (req.modality) return req.modality;
@@ -86,25 +76,151 @@ function inferModality(req: IngestRequest): Modality {
   return req.rawBytesBase64 ? "pdf_paper" : "agent_note";
 }
 
+function decodeUpload(base64: string, modality: Modality): Buffer {
+  const bytes = Buffer.from(base64, "base64");
+  if (bytes.length === 0 || bytes.length > MAX_UPLOAD_BYTES) {
+    throw new RangeError("uploaded payload must be non-empty and within 4 MiB limit");
+  }
+  if (modality === "pdf_paper" && !isValidPdfHeader(bytes)) {
+    throw new RangeError("invalid PDF payload: missing %PDF- header");
+  }
+  if (modality === "local_doc" && bytes.includes(0)) {
+    throw new RangeError("invalid local_doc upload: binary content rejected");
+  }
+  return bytes;
+}
+
+/** What a request asks for, once its parts are known to fit together. */
+function readRequest(req: IngestRequest, runtime: ConnectorRuntimeOptions) {
+  const docPath = req.docPath === undefined ? undefined : normalizeDocPath(req.docPath);
+  const url = req.url?.trim() ? req.url : undefined;
+  if (docPath !== undefined && url) throw new RangeError("docPath cannot be combined with url");
+  const { expectedRevision } = req;
+  if (expectedRevision !== undefined && !(Number.isInteger(expectedRevision) && expectedRevision >= 0)) {
+    throw new RangeError("expectedRevision must be a non-negative integer");
+  }
+  const filePath = req.filePath?.trim()
+    ? allowedImportPath(req.filePath.trim(), runtime.allowedImportDirs)
+    : undefined;
+  const modality = inferModality(req);
+  const isText = modality === "agent_note" || modality === "local_doc";
+  const hasContent = (req.text ?? req.rawBytesBase64 ?? req.filePath) !== undefined;
+  // Such a job would store the text and never fetch the page it names.
+  if (url && isText && (modality === "agent_note" || hasContent)) {
+    throw new RangeError(`url cannot be combined with the content of a ${modality}`);
+  }
+  const upload =
+    req.rawBytesBase64 === undefined ? undefined : decodeUpload(req.rawBytesBase64, modality);
+  return { modality, docPath, url, filePath, upload, isOwnText: isText && !url };
+}
+
+type Submission = ReturnType<typeof readRequest>;
+
+/** Tells a retry from another request that reuses its id. Released jobs were saved with it. */
+function hashOf(req: IngestRequest, { modality, docPath }: Submission): string {
+  // These 13 fields in this order since 0.7.1. What came later counts only where it is used.
+  const fields: unknown[] = [
+    req.scope,
+    modality,
+    req.url,
+    req.filePath,
+    req.rawBytesBase64,
+    req.title,
+    req.text,
+    req.authorOrChannel,
+    req.whySaved,
+    req.taskContext,
+    req.tags,
+    req.expectedEtag,
+    req.expectedLastModified,
+  ];
+  if (docPath !== undefined || req.expectedRevision !== undefined) {
+    fields.push(docPath, req.expectedRevision);
+  }
+  return sha256Hex(JSON.stringify(fields));
+}
+
+function readTextFile(filePath: string): string {
+  const bytes = readFileSync(filePath);
+  if (bytes.includes(0)) {
+    throw new RangeError("invalid local_doc upload: binary content rejected");
+  }
+  return bytes.toString("utf8");
+}
+
+/** Reads the source with the connector for its kind. */
+async function extract(
+  req: IngestRequest,
+  { modality, docPath, url, filePath, upload, isOwnText }: Submission,
+  runtime: ConnectorRuntimeOptions,
+): Promise<ConnectorExtractResult> {
+  if (filePath) {
+    const { size } = statSync(filePath);
+    const limit = modality === "pdf_paper" ? MAX_PDF_BYTES : MAX_UPLOAD_BYTES;
+    if (size === 0 || size > limit) {
+      throw new RangeError(`imported file must be non-empty and within ${limit / MIB} MiB limit`);
+    }
+  }
+  if (isOwnText) {
+    return buildLocalNotePayload({
+      modality: modality === "local_doc" ? "local_doc" : "agent_note",
+      title: req.title ?? docPath ?? `Note ${req.opId}`,
+      text: req.text ?? upload?.toString("utf8") ?? (filePath ? readTextFile(filePath) : ""),
+      authorOrChannel: req.authorOrChannel,
+      canonicalKey: docPath && docCanonicalKey(docPath),
+    });
+  }
+  const options = { titleOverride: req.title, runtime };
+  if (modality === "pdf_paper") {
+    return extractPdfArtifact({
+      ...options,
+      filePath,
+      rawBytes: upload,
+      text: req.text,
+      sourceUrl: url,
+    });
+  }
+  if (modality === "video") {
+    return extractVideoArtifact({ ...options, rawUrl: url, localVttPath: filePath });
+  }
+  if (!url) throw new Error(`${modality} ingestion requires url`);
+  if (modality === "github_repo") return extractGitHubRepo({ ...options, rawUrl: url });
+  return extractWebArticle({
+    ...options,
+    rawUrl: url,
+    modality: modality === "link" ? "link" : "web_article",
+    ifNoneMatch: req.expectedEtag,
+    ifModifiedSince: req.expectedLastModified,
+  });
+}
+
+function errorCodeOf(err: unknown): string {
+  if (err instanceof LicenseFirewallError) return "license_firewall";
+  if (err instanceof ExternalFetchBlockedError) return "external_fetch_blocked";
+  return err instanceof Error ? err.name : "ingest_error";
+}
+
+export interface IngestOutcome {
+  readonly job: IngestJob;
+  readonly artifact?: Artifact | undefined;
+}
+
+/** Turns requests into captures. Each is a job that the caller can wait for, follow or cancel. */
 export class IngestJobRunner {
   private readonly hub: StudioHub;
   private readonly defaultRuntime: ConnectorRuntimeOptions;
-  private readonly onEvent?: ((ev: JobEventNotification) => void) | undefined;
+  private readonly onEvent: ((event: JobEventNotification) => void) | undefined;
   private readonly maxConcurrentJobs: number;
   private readonly maxConcurrentJobsPerPrincipal: number;
-  private readonly refreshPrincipal:
-    | ((principal: StudioPrincipal) => StudioPrincipal | undefined)
-    | undefined;
-  private readonly activeControllers = new Map<string, AbortController>();
-  private readonly reservedSlots = new Map<string, string>();
-  private activeJobsTotal = 0;
-  private readonly activeJobsByPrincipal = new Map<string, number>();
+  private readonly refreshPrincipal: (principal: StudioPrincipal) => StudioPrincipal | undefined;
+  /** Whoever is using a slot, by slot. */
+  private readonly slots = new Map<symbol, string>();
   private readonly running = new Set<Promise<unknown>>();
 
   constructor(options: {
     readonly hub: StudioHub;
     readonly defaultRuntime?: ConnectorRuntimeOptions | undefined;
-    readonly onEvent?: ((ev: JobEventNotification) => void) | undefined;
+    readonly onEvent?: ((event: JobEventNotification) => void) | undefined;
     readonly maxConcurrentJobs?: number | undefined;
     readonly maxConcurrentJobsPerPrincipal?: number | undefined;
     /**
@@ -115,13 +231,12 @@ export class IngestJobRunner {
       | ((principal: StudioPrincipal) => StudioPrincipal | undefined)
       | undefined;
   }) {
-    this.refreshPrincipal = options.refreshPrincipal;
     this.hub = options.hub;
     this.defaultRuntime = options.defaultRuntime ?? {};
     this.onEvent = options.onEvent;
-    this.maxConcurrentJobs = options.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS;
-    this.maxConcurrentJobsPerPrincipal =
-      options.maxConcurrentJobsPerPrincipal ?? DEFAULT_MAX_CONCURRENT_JOBS_PER_PRINCIPAL;
+    this.maxConcurrentJobs = options.maxConcurrentJobs ?? 4;
+    this.maxConcurrentJobsPerPrincipal = options.maxConcurrentJobsPerPrincipal ?? 2;
+    this.refreshPrincipal = options.refreshPrincipal ?? ((principal) => principal);
   }
 
   /** Waits for every accepted capture. Closing the database earlier would leave them unfinished. */
@@ -129,549 +244,199 @@ export class IngestJobRunner {
     while (this.running.size > 0) await Promise.all(this.running);
   }
 
-  private announceJob(scope: string, id: string, principalId: string): void {
-    this.onEvent?.({ kind: "job_upsert", scope, id, principalId });
+  async submitAndWait(
+    principal: StudioPrincipal,
+    req: IngestRequest,
+    runtime?: ConnectorRuntimeOptions,
+  ): Promise<IngestOutcome> {
+    return this.accept(principal, req, runtime).run();
   }
 
-  private reserveJobSlot(taskId: string, principalId: string): void {
-    const byPrincipal = this.activeJobsByPrincipal.get(principalId) ?? 0;
-    if (this.activeJobsTotal >= this.maxConcurrentJobs) {
+  /** `done` never fails: it tells how the job ended. */
+  submitAsync(
+    principal: StudioPrincipal,
+    req: IngestRequest,
+    runtime?: ConnectorRuntimeOptions,
+  ): { readonly job: IngestJob; readonly done: Promise<IngestOutcome> } {
+    const { job, run } = this.accept(principal, req, runtime);
+    const done = new Promise<IngestOutcome>((settle) => {
+      setImmediate(() => run().then(settle, () => settle(this.outcomeOf(principal, job))));
+    }).finally(() => this.running.delete(done));
+    this.running.add(done);
+    return { job, done };
+  }
+
+  /** Stops a job that has not ended. One that has stays as it is. */
+  cancelJob(principal: StudioPrincipal, taskId: string): IngestJob {
+    const job = this.hub.getJob(principal, taskId);
+    if (!job) throw new Error(`job ${taskId} not found`);
+    this.move(job, "cancelled", { stage: "cancelled_by_principal", errorCode: "cancelled" });
+    return this.outcomeOf(principal, job).job;
+  }
+
+  /** Looks at a source again and notes whether it still says what was saved. */
+  async refreshArtifact(
+    principal: StudioPrincipal,
+    artifactId: string,
+    runtime?: ConnectorRuntimeOptions,
+  ): Promise<{
+    readonly artifactId: string;
+    readonly freshnessStatus: string;
+    readonly changed: boolean;
+    readonly newCommitSha?: string | undefined;
+  }> {
+    const { artifact, head } = this.hub.readCurrent(principal, { artifactId });
+    const { id, scope, canonicalUrl } = artifact;
+    requireWritable(principal, scope);
+    if (canonicalUrl === null) {
+      return { artifactId: id, freshnessStatus: artifact.freshnessStatus, changed: false };
+    }
+    this.hub.requireFetchAllowed(principal, scope);
+    const release = this.takeSlot(principal);
+    try {
+      const { status, newCommitSha } = await lookAgain(
+        { artifact, text: head?.text ?? "" },
+        canonicalUrl,
+        { ...this.defaultRuntime, ...runtime },
+      );
+      this.hub.recordCheck(principal, id, status);
+      this.onEvent?.({ kind: "refresh_done", scope, id, principalId: principal.id });
+      return { artifactId: id, freshnessStatus: status, changed: status === "stale", newCommitSha };
+    } finally {
+      release();
+    }
+  }
+
+  private takeSlot(principal: StudioPrincipal): () => void {
+    if (this.slots.size >= this.maxConcurrentJobs) {
       throw new IngestRateLimitError(
         `global concurrent ingest limit reached (${this.maxConcurrentJobs})`,
       );
     }
-    if (byPrincipal >= this.maxConcurrentJobsPerPrincipal) {
+    const own = [...this.slots.values()].filter((id) => id === principal.id).length;
+    if (own >= this.maxConcurrentJobsPerPrincipal) {
       throw new IngestRateLimitError(
         `principal concurrent ingest limit reached (${this.maxConcurrentJobsPerPrincipal})`,
       );
     }
-    this.activeJobsTotal += 1;
-    this.activeJobsByPrincipal.set(principalId, byPrincipal + 1);
-    this.reservedSlots.set(taskId, principalId);
+    const slot = Symbol(principal.id);
+    this.slots.set(slot, principal.id);
+    return () => this.slots.delete(slot);
   }
 
-  private releaseJobSlot(taskId: string): void {
-    const principalId = this.reservedSlots.get(taskId);
-    if (!principalId) return;
-    this.reservedSlots.delete(taskId);
-    this.activeJobsTotal = Math.max(0, this.activeJobsTotal - 1);
-    const next = Math.max(0, (this.activeJobsByPrincipal.get(principalId) ?? 0) - 1);
-    if (next === 0) this.activeJobsByPrincipal.delete(principalId);
-    else this.activeJobsByPrincipal.set(principalId, next);
+  private announce({ scope, taskId, principalId }: IngestJob): void {
+    this.onEvent?.({ kind: "job_upsert", scope, id: taskId, principalId });
   }
 
-  getJob(principal: StudioPrincipal, taskId: string): IngestJob | undefined {
-    const row = cachedStmt(this.hub.db, "SELECT * FROM ingest_job WHERE task_id = ?").get(taskId) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-    const scope = row["scope"] as string;
-    const authorId = row["principal_id"] as string;
-    if (!canPrincipalViewJob(principal, scope, authorId)) {
-      return undefined;
-    }
-    return toIngestJob(row);
+  private move(job: IngestJob, to: JobState, step: JobStep): boolean {
+    const hasMoved = this.hub.moveJob(job.taskId, to, step);
+    if (hasMoved) this.announce(job);
+    return hasMoved;
   }
 
-  cancelJob(principal: StudioPrincipal, taskId: string): IngestJob {
-    const existing = this.getJob(principal, taskId);
-    if (!existing) throw new Error(`job ${taskId} not found`);
-    if (existing.principalId !== principal.id && !principal.owned.includes(existing.scope)) {
-      throw new ScopeDeniedError("write");
-    }
-    if (
-      existing.state === "completed" ||
-      existing.state === "failed" ||
-      existing.state === "cancelled"
-    ) {
-      return existing;
-    }
-    this.activeControllers.get(taskId)?.abort();
-    if (!this.activeControllers.has(taskId)) {
-      this.releaseJobSlot(taskId);
-    }
-    const now = Date.now();
-    const cancelled = cachedStmt(
-      this.hub.db,
-      `UPDATE ingest_job
-       SET state = 'cancelled', stage = 'cancelled_by_principal', error_code = 'cancelled', updated_at = ?
-       WHERE task_id = ? AND state IN ('queued', 'working', 'input_required')`,
-    ).run(now, taskId);
-    if (cancelled.changes === 1) {
-      this.announceJob(existing.scope, taskId, existing.principalId);
-    }
-    return this.getJob(principal, taskId) as IngestJob;
+  private outcomeOf(principal: StudioPrincipal, job: IngestJob): IngestOutcome {
+    const latest = this.hub.getJob(principal, job.taskId) ?? job;
+    return { job: latest, artifact: this.hub.artifactForJob(principal, latest) };
   }
 
-  async submitAndWait(
+  /** Creates the job for a request, or finds the one an earlier attempt created. */
+  private accept(
     principal: StudioPrincipal,
     req: IngestRequest,
-    runtimeOverride?: ConnectorRuntimeOptions | undefined,
-  ): Promise<{
-    readonly job: IngestJob;
-    readonly artifact?: Artifact | undefined;
-  }> {
-    const runtime = { ...this.defaultRuntime, ...runtimeOverride };
-    const queued = this.enqueueJob(principal, req, runtime);
-    if (queued.alreadyExisted) {
-      const art = this.hub.artifactForJob(principal, queued.job);
-      return { job: queued.job, ...(art ? { artifact: art } : {}) };
-    }
-    return this.executeJob(principal, queued.job.taskId, req, runtimeOverride);
-  }
+    override: ConnectorRuntimeOptions | undefined,
+  ): { readonly job: IngestJob; readonly run: () => Promise<IngestOutcome> } {
+    requireWritable(principal, req.scope);
+    const runtime = { ...this.defaultRuntime, ...override };
+    const submission = readRequest(req, runtime);
+    const requestHash = hashOf(req, submission);
+    const known = this.hub.jobOfRetry(principal, req.opId, requestHash);
+    if (known) return { job: known, run: async () => this.outcomeOf(principal, known) };
 
-  submitAsync(
-    principal: StudioPrincipal,
-    req: IngestRequest,
-    runtimeOverride?: ConnectorRuntimeOptions | undefined,
-  ): {
-    readonly job: IngestJob;
-    readonly done: Promise<{ readonly job: IngestJob; readonly artifact?: Artifact | undefined }>;
-  } {
-    const runtime = { ...this.defaultRuntime, ...runtimeOverride };
-    const queued = this.enqueueJob(principal, req, runtime);
-    if (queued.alreadyExisted) {
-      const art = this.hub.artifactForJob(principal, queued.job);
-      return {
-        job: queued.job,
-        done: Promise.resolve({ job: queued.job, ...(art ? { artifact: art } : {}) }),
-      };
-    }
-
-    const done = new Promise<{ readonly job: IngestJob; readonly artifact?: Artifact | undefined }>(
-      (resolve) => {
-        setImmediate(() => {
-          this.executeJob(principal, queued.job.taskId, req, runtimeOverride).then(resolve, () => {
-            const latest = this.getJob(principal, queued.job.taskId);
-            resolve({ job: latest ?? queued.job });
-          });
-        });
-      },
-    ).finally(() => this.running.delete(done));
-    this.running.add(done);
-
-    return { job: queued.job, done };
-  }
-
-  private enqueueJob(
-    principal: StudioPrincipal,
-    req: IngestRequest,
-    runtime: ConnectorRuntimeOptions,
-  ): { readonly job: IngestJob; readonly alreadyExisted: boolean } {
-    if (!principal.writable.includes(req.scope)) {
-      throw new ScopeDeniedError("write");
-    }
-    const normalizedDocPath = req.docPath !== undefined ? normalizeDocPath(req.docPath) : undefined;
-    if (normalizedDocPath !== undefined && req.url !== undefined && req.url.trim() !== "") {
-      throw new RangeError("docPath cannot be combined with url");
-    }
-    if (
-      req.expectedRevision !== undefined &&
-      (!Number.isInteger(req.expectedRevision) || req.expectedRevision < 0)
-    ) {
-      throw new RangeError("expectedRevision must be a non-negative integer");
-    }
-    if (typeof req.filePath === "string" && req.filePath.trim() !== "") {
-      assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
-    }
-    const modality = inferModality(req);
-    const hasExternalUrl = typeof req.url === "string" && req.url.trim() !== "";
-    // Such a job would store the text and never fetch the page it names.
-    if (
-      hasExternalUrl &&
-      (modality === "agent_note" ||
-        (modality === "local_doc" &&
-          (req.text ?? req.rawBytesBase64 ?? req.filePath) !== undefined))
-    ) {
-      throw new RangeError(`url cannot be combined with the content of a ${modality}`);
-    }
-    if (req.rawBytesBase64 !== undefined) {
-      const decoded = Buffer.from(req.rawBytesBase64, "base64");
-      if (decoded.length === 0 || decoded.length > MAX_UPLOAD_BYTES) {
-        throw new RangeError("uploaded payload must be non-empty and within 4 MiB limit");
-      }
-      if (modality === "pdf_paper" && !isValidPdfHeader(decoded)) {
-        throw new RangeError("invalid PDF payload: missing %PDF- header");
-      }
-      if (modality === "local_doc" && decoded.includes(0)) {
-        throw new RangeError("invalid local_doc upload: binary content rejected");
-      }
-    }
-
-    // Keep request identity independent of property order and implicit modality.
-    // Preserve the exact v0.7.1 13-element hash when living-doc fields are absent.
-    const requestHashFields: (string | number | readonly string[] | undefined)[] = [
-      req.scope,
-      modality,
-      req.url,
-      req.filePath,
-      req.rawBytesBase64,
-      req.title,
-      req.text,
-      req.authorOrChannel,
-      req.whySaved,
-      req.taskContext,
-      req.tags,
-      req.expectedEtag,
-      req.expectedLastModified,
-    ];
-    if (normalizedDocPath !== undefined || req.expectedRevision !== undefined) {
-      requestHashFields.push(normalizedDocPath, req.expectedRevision);
-    }
-    const requestHash = sha256Hex(JSON.stringify(requestHashFields));
-    const existingOpJob = cachedStmt(
-      this.hub.db,
-      "SELECT * FROM ingest_job WHERE principal_id = ? AND op_id = ?",
-    ).get(principal.id, req.opId) as Record<string, unknown> | undefined;
-    if (existingOpJob) {
-      // Older jobs lack the input needed to establish that a retry is identical.
-      if (existingOpJob["request_hash"] !== requestHash) throw new OpConflictError();
-      return { job: toIngestJob(existingOpJob), alreadyExisted: true };
-    }
-    // Drafts and rollbacks use the same ids without a job. Answering with their record would
-    // report this capture as saved.
-    if (
-      cachedStmt(
-        this.hub.db,
-        "SELECT 1 FROM capture_event WHERE principal_id = ? AND op_id = ?",
-      ).get(principal.id, req.opId)
-    ) {
-      throw new OpConflictError();
-    }
-
-    const scopePolicy = this.hub.getScopePolicy(principal, req.scope);
-    if (hasExternalUrl && (req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch)) {
-      throw new ExternalFetchBlockedError(
-        `external fetch is blocked in scope "${req.scope}" (client/* or allow_external_fetch=0)`,
-      );
-    }
-
-    const taskId = `tsk_${randomUUID()}`;
-    this.reserveJobSlot(taskId, principal.id);
-    const now = Date.now();
-    const submittedUrlForRow =
-      req.scope.startsWith("client/") || !scopePolicy.allowExternalFetch
-        ? null
-        : req.url
-          ? redactUrlSecrets(req.url)
-          : null;
-
+    const { modality, url } = submission;
+    if (url) this.hub.requireFetchAllowed(principal, req.scope);
+    const release = this.takeSlot(principal);
     try {
-      this.hub.db
-        .prepare(
-          `INSERT INTO ingest_job(
-             task_id, scope, principal_id, op_id, request_hash, submitted_url, modality, state,
-             progress_pct, stage, retriable, attempts, max_attempts, ssrf_policy_ok,
-             created_at, updated_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 5, 'accepted', 1, 1, 3, 0, ?, ?, ?)`,
-        )
-        .run(
-          taskId,
-          req.scope,
-          principal.id,
-          req.opId,
-          requestHash,
-          submittedUrlForRow,
-          modality,
-          now,
-          now,
-          now + JOB_TTL_MS,
-        );
+      const { scope, opId } = req;
+      const submittedUrl = url ? redactUrlSecrets(url) : null;
+      const job = this.hub.createJob(principal, {
+        scope,
+        opId,
+        requestHash,
+        submittedUrl,
+        modality,
+      });
+      this.announce(job);
+      return {
+        job,
+        run: () => this.execute(principal, job, req, submission, runtime).finally(release),
+      };
     } catch (err) {
-      this.releaseJobSlot(taskId);
+      release();
       throw err;
     }
-    this.announceJob(req.scope, taskId, principal.id);
-    return { job: this.getJob(principal, taskId) as IngestJob, alreadyExisted: false };
   }
 
-  private async executeJob(
+  private async execute(
     principal: StudioPrincipal,
-    taskId: string,
+    job: IngestJob,
     req: IngestRequest,
-    runtimeOverride?: ConnectorRuntimeOptions | undefined,
-  ): Promise<{
-    readonly job: IngestJob;
-    readonly artifact?: Artifact | undefined;
-  }> {
+    submission: Submission,
+    runtime: ConnectorRuntimeOptions,
+  ): Promise<IngestOutcome> {
     try {
-      const existing = this.getJob(principal, taskId);
-      if (!existing) throw new Error(`job ${taskId} missing`);
-      if (existing.state === "cancelled" || existing.state === "completed") {
-        return { job: existing };
-      }
-
-      const modality = inferModality(req);
-      const runtime = { ...this.defaultRuntime, ...runtimeOverride };
-      const controller = new AbortController();
-      this.activeControllers.set(taskId, controller);
-
-      try {
-        if (
-          !this.updateProgress(taskId, "working", 25, "extracting") ||
-          controller.signal.aborted
-        ) {
-          return { job: this.getJob(principal, taskId) as IngestJob };
-        }
-        this.announceJob(req.scope, taskId, principal.id);
-
-        const effectiveFilePath =
-          typeof req.filePath === "string" && req.filePath.trim() !== ""
-            ? assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs)
-            : undefined;
-        if (effectiveFilePath && (modality === "local_doc" || modality === "pdf_paper")) {
-          const { size } = statSync(effectiveFilePath);
-          const limit = modality === "pdf_paper" ? MAX_PDF_BYTES : MAX_UPLOAD_BYTES;
-          if (size === 0 || size > limit) {
-            throw new RangeError(
-              `imported file must be non-empty and within ${limit / 1024 / 1024} MiB limit`,
-            );
-          }
-        }
-        const uploadedBytes =
-          typeof req.rawBytesBase64 === "string" && req.rawBytesBase64.length > 0
-            ? Buffer.from(req.rawBytesBase64, "base64")
-            : undefined;
-
-        const normalizedDocPath =
-          req.docPath !== undefined ? normalizeDocPath(req.docPath) : undefined;
-        let extracted: ConnectorExtractResult;
-        if (
-          modality === "agent_note" ||
-          (modality === "local_doc" &&
-            (req.text !== undefined ||
-              uploadedBytes !== undefined ||
-              effectiveFilePath !== undefined))
-        ) {
-          let docText: string;
-          if (req.text !== undefined) {
-            docText = req.text;
-          } else if (uploadedBytes !== undefined) {
-            docText = uploadedBytes.toString("utf8");
-          } else {
-            const fileBuf = readFileSync(effectiveFilePath as string);
-            if (fileBuf.includes(0)) {
-              throw new RangeError("invalid local_doc upload: binary content rejected");
-            }
-            docText = fileBuf.toString("utf8");
-          }
-          extracted = buildLocalNotePayload({
-            modality: modality === "local_doc" ? "local_doc" : "agent_note",
-            title: req.title ?? normalizedDocPath ?? `Note ${req.opId}`,
-            text: docText,
-            authorOrChannel: req.authorOrChannel,
-            canonicalKey: normalizedDocPath ? docCanonicalKey(normalizedDocPath) : undefined,
-          });
-        } else if (modality === "pdf_paper") {
-          extracted = await extractPdfArtifact({
-            filePath: effectiveFilePath,
-            rawBytes: uploadedBytes,
-            text: req.text,
-            titleOverride: req.title,
-            sourceUrl: req.url,
-            runtime,
-          });
-        } else if (modality === "video") {
-          extracted = await extractVideoArtifact({
-            rawUrl: req.url,
-            localVttPath: effectiveFilePath,
-            titleOverride: req.title,
-            runtime,
-          });
-        } else if (modality === "github_repo") {
-          if (!req.url) throw new Error("github_repo ingestion requires url");
-          extracted = await extractGitHubRepo({
-            rawUrl: req.url,
-            titleOverride: req.title,
-            runtime,
-          });
+      if (this.move(job, "working", { stage: "extracting" })) {
+        const found = await extract(req, submission, runtime);
+        if (found.kind === "ok") {
+          this.store(principal, job, req, submission, found);
+        } else if (found.kind === "input_required") {
+          const { reason, detail } = found;
+          this.move(job, found.kind, { stage: reason, errorCode: reason, errorDetail: detail });
         } else {
-          if (!req.url) throw new Error(`${modality} ingestion requires url`);
-          extracted = await extractWebArticle({
-            rawUrl: req.url,
-            modality: modality === "link" ? "link" : "web_article",
-            titleOverride: req.title,
-            ifNoneMatch: req.expectedEtag,
-            ifModifiedSince: req.expectedLastModified,
-            runtime,
+          this.move(job, "completed", {
+            stage: "not_modified_304",
+            extractorUsed: "local_refresh",
+            result: { status: 304, notModified: true },
           });
         }
-
-        if (controller.signal.aborted) {
-          return { job: this.getJob(principal, taskId) as IngestJob };
-        }
-
-        if (extracted.kind === "input_required") {
-          const paused = this.hub.db
-            .prepare(
-              `UPDATE ingest_job
-             SET state = 'input_required', progress_pct = 50, stage = ?,
-                 ssrf_policy_ok = ?, error_code = ?, error_detail = ?, updated_at = ?
-             WHERE task_id = ? AND state = 'working'`,
-            )
-            .run(
-              extracted.reason,
-              extracted.ssrfPolicyOk ? 1 : 0,
-              extracted.reason,
-              extracted.detail,
-              Date.now(),
-              taskId,
-            );
-          if (paused.changes === 1) {
-            this.announceJob(req.scope, taskId, principal.id);
-          }
-          return { job: this.getJob(principal, taskId) as IngestJob };
-        }
-
-        if (extracted.kind === "not_modified") {
-          const refreshed = this.hub.db
-            .prepare(
-              `UPDATE ingest_job
-             SET state = 'completed', progress_pct = 100, stage = 'not_modified_304',
-                 extractor_used = 'local_refresh', ssrf_policy_ok = ?,
-                 result_json = ?, updated_at = ?
-             WHERE task_id = ? AND state = 'working'`,
-            )
-            .run(
-              extracted.ssrfPolicyOk ? 1 : 0,
-              JSON.stringify({ status: 304, notModified: true }),
-              Date.now(),
-              taskId,
-            );
-          if (refreshed.changes === 1) {
-            this.announceJob(req.scope, taskId, principal.id);
-          }
-          return { job: this.getJob(principal, taskId) as IngestJob };
-        }
-
-        const rawRef = req.url ?? req.filePath ?? `note:${req.opId}`;
-        const committer = this.refreshPrincipal ? this.refreshPrincipal(principal) : principal;
-        if (!committer) throw new ScopeDeniedError("write");
-        const { artifact } = this.hub.ingestExtractedArtifact(
-          committer,
-          {
-            ...extracted.data,
-            opId: req.opId,
-            scope: req.scope,
-            whySaved: req.whySaved,
-            rawSubmittedRef: rawRef,
-            taskContext: req.taskContext,
-            tags: req.tags,
-            expectedRevision: req.expectedRevision,
-            extractorUsed: extracted.extractorUsed,
-            ssrfPolicyOk: extracted.ssrfPolicyOk,
-          },
-          (stored) => {
-            const completed = cachedStmt(
-              this.hub.db,
-              `UPDATE ingest_job
-               SET state = 'completed', progress_pct = 100, stage = 'indexed',
-                   artifact_id = ?, capture_event_id = ?, extractor_used = ?,
-                   ssrf_policy_ok = ?, result_json = ?, updated_at = ?
-               WHERE task_id = ? AND state = 'working'`,
-            ).run(
-              stored.artifact.id,
-              stored.captureEvent.id,
-              extracted.extractorUsed,
-              extracted.ssrfPolicyOk ? 1 : 0,
-              JSON.stringify({
-                artifactId: stored.artifact.id,
-                canonicalKey: stored.artifact.canonicalKey,
-                spanCount: stored.spanCount,
-                secretsBlocked: stored.secretsBlocked,
-              }),
-              Date.now(),
-              taskId,
-            );
-            if (completed.changes !== 1) throw new Error("the job was cancelled");
-          },
-        );
-
-        this.onEvent?.({
-          kind: "artifact_upsert",
-          scope: req.scope,
-          id: artifact.id,
-          principalId: principal.id,
-        });
-        this.announceJob(req.scope, taskId, principal.id);
-        return { job: this.getJob(principal, taskId) as IngestJob, artifact };
-      } catch (err) {
-        const current = this.getJob(principal, taskId);
-        if (current?.state === "cancelled") return { job: current };
-        if (current && current.state !== "completed") {
-          const message = sanitizeErrorDetail(err instanceof Error ? err.message : String(err));
-          const code =
-            err instanceof LicenseFirewallError
-              ? "license_firewall"
-              : err instanceof ExternalFetchBlockedError
-                ? "external_fetch_blocked"
-                : err instanceof IngestRateLimitError
-                  ? "rate_limited"
-                  : err instanceof Error
-                    ? err.name
-                    : "ingest_error";
-          const failed = this.hub.db
-            .prepare(
-              `UPDATE ingest_job
-             SET state = 'failed', stage = 'error', error_code = ?, error_detail = ?,
-                 retriable = 0, updated_at = ?
-             WHERE task_id = ? AND state IN ('queued', 'working')`,
-            )
-            .run(code, message, Date.now(), taskId);
-          if (failed.changes === 1) {
-            this.announceJob(req.scope, taskId, principal.id);
-          }
-        }
-        throw err;
-      } finally {
-        this.activeControllers.delete(taskId);
-        this.releaseJobSlot(taskId);
       }
-    } finally {
-      this.releaseJobSlot(taskId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const errorDetail = sanitizeDiagnosticMessage(message, 300);
+      this.move(job, "failed", { stage: "error", errorCode: errorCodeOf(err), errorDetail });
+      // Whoever cancelled it does not need to hear what went wrong afterwards.
+      if (this.outcomeOf(principal, job).job.state !== "cancelled") throw err;
     }
+    return this.outcomeOf(principal, job);
   }
 
-  async refreshArtifact(
+  /** Saves what was read and completes the job in one transaction. */
+  private store(
     principal: StudioPrincipal,
-    artifactId: string,
-    runtimeOverride?: ConnectorRuntimeOptions | undefined,
-  ) {
-    const zoom = this.hub.zoomArtifactOrSpan(principal, { artifactId });
-    if (!principal.writable.includes(zoom.artifact.scope)) {
-      throw new ScopeDeniedError("write");
-    }
-    const policy = this.hub.getScopePolicy(principal, zoom.artifact.scope);
-    if (
-      (zoom.artifact.scope.startsWith("client/") || !policy.allowExternalFetch) &&
-      zoom.artifact.canonicalUrl
-    ) {
-      throw new ExternalFetchBlockedError(
-        `external refresh is blocked in scope "${zoom.artifact.scope}"`,
-      );
-    }
-    const slotId = `ref_${randomUUID()}`;
-    this.reserveJobSlot(slotId, principal.id);
-    try {
-      const runtime = { ...this.defaultRuntime, ...runtimeOverride };
-      const result = await checkArtifactFreshness(this.hub, principal, artifactId, runtime);
-      this.onEvent?.({
-        kind: "refresh_done",
-        scope: zoom.artifact.scope,
-        id: artifactId,
-        principalId: principal.id,
-      });
-      return result;
-    } finally {
-      this.releaseJobSlot(slotId);
-    }
-  }
-
-  private updateProgress(taskId: string, state: JobState, pct: number, stage: string): boolean {
-    const res = cachedStmt(
-      this.hub.db,
-      "UPDATE ingest_job SET state = ?, progress_pct = ?, stage = ?, updated_at = ? WHERE task_id = ? AND state IN ('queued', 'working')",
-    ).run(state, pct, stage, Date.now(), taskId);
-    return res.changes === 1;
+    job: IngestJob,
+    req: IngestRequest,
+    { url }: Submission,
+    { data, extractorUsed }: Extract<ConnectorExtractResult, { readonly kind: "ok" }>,
+  ): void {
+    // Access and policy can have changed while the source was read.
+    const current = this.refreshPrincipal(principal);
+    if (!current) throw new ScopeDeniedError("write");
+    if (url) this.hub.requireFetchAllowed(current, req.scope);
+    const { scope, opId, whySaved, taskContext, tags, expectedRevision } = req;
+    const rawSubmittedRef = req.url ?? req.filePath ?? `note:${opId}`;
+    const { artifact } = this.hub.ingestExtractedArtifact(
+      current,
+      { ...data, opId, scope, whySaved, rawSubmittedRef, taskContext, tags, expectedRevision },
+      ({ artifact: { id: artifactId, canonicalKey }, spanCount, secretsBlocked }) => {
+        const isCurrent = this.hub.moveJob(job.taskId, "completed", {
+          stage: "indexed",
+          artifactId,
+          extractorUsed,
+          result: { artifactId, canonicalKey, spanCount, secretsBlocked },
+        });
+        if (!isCurrent) throw new Error("the job was cancelled");
+      },
+    );
+    this.onEvent?.({ kind: "artifact_upsert", scope, id: artifact.id, principalId: principal.id });
+    this.announce(job);
   }
 }

@@ -1,8 +1,8 @@
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chunkRepoSymbols, chunkStructuredMarkdown, type RepoSymbolInput } from "../db/chunker.js";
-import type { SubItemInput } from "../db/hub.js";
+import type { SourceItem } from "../db/capture.js";
+import { type RepoSymbol, symbolPassages } from "../db/passages.js";
 import { canonicalizeRef } from "../security/canonicalize.js";
 import {
   buildMinimalSubprocessEnv,
@@ -184,8 +184,8 @@ function parseGitLsTreeOutput(raw: string): ParsedLsTreePlan {
   return { licensePaths, licenseEvidenceComplete, candidateFiles };
 }
 
-export function extractSymbolsFromSource(relPath: string, content: string): RepoSymbolInput[] {
-  const symbols: RepoSymbolInput[] = [];
+export function extractSymbolsFromSource(relPath: string, content: string): RepoSymbol[] {
+  const symbols: RepoSymbol[] = [];
   const lines = content.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
@@ -580,52 +580,26 @@ export async function extractGitHubRepo(input: {
       combinedSpdx === null ? fallbackTier : undefined,
     );
 
-    const items: SubItemInput[] = [];
-    const title = input.titleOverride ?? repoFullName;
-
-    // Layer 1: github_doc (README / docs / ARCHITECTURE / AGENTS.md)
+    const items: SourceItem[] = [];
     if (docFiles.length > 0) {
-      const combinedDocs = docFiles
-        .map((f) => `# ${f}\n\n${(docContents.get(f) ?? "").trim()}`)
-        .join("\n\n");
-      const docSpans = chunkStructuredMarkdown({
-        title: `${repoFullName} docs`,
-        text: combinedDocs,
-      });
-      if (docSpans.length > 0) {
-        items.push({
-          itemKind: "github_doc",
-          text: combinedDocs,
-          contextHeader: `${repoFullName} docs`,
-          spans: docSpans,
-          parserVersion: "git_sparse",
-        });
-      }
+      const docs = docFiles.map((file) => `# ${file}\n\n${(docContents.get(file) ?? "").trim()}`);
+      const title = `${repoFullName} docs`;
+      items.push({ itemKind: "github_doc", title, text: docs.join("\n\n") });
     }
 
-    // Layer 2: github_ast_map (prioritizing src/, lib/, packages/, crates/, app/ before bench/)
-    const symbols: RepoSymbolInput[] = [];
-    for (const cf of codeFiles) {
-      const content = codeContents.get(cf) ?? "";
-      symbols.push(...extractSymbolsFromSource(cf, content));
-    }
+    // Files that make up the product come before its benchmarks and tests.
+    const symbols = codeFiles.flatMap((file) =>
+      extractSymbolsFromSource(file, codeContents.get(file) ?? ""),
+    );
     if (symbols.length > 0) {
-      const astSpans = chunkRepoSymbols({
-        repoFullName,
-        commitSha,
-        symbols,
-      });
-      const astSummary = astSpans.map((s) => `${s.contextHeader}\n${s.text}`).join("\n\n");
-      items.push({
-        itemKind: "github_ast_map",
-        text: astSummary,
-        contextHeader: `${repoFullName}@${commitSha.slice(0, 7)} AST map`,
-        spans: astSpans,
-        parserVersion: "tree_sitter",
-      });
+      const repoAtCommit = `${repoFullName}@${commitSha.slice(0, 7)}`;
+      const passages = symbolPassages(repoAtCommit, symbols);
+      const text = passages.map((passage) => `${passage.contextHeader}\n${passage.text}`);
+      const title = `${repoAtCommit} AST map`;
+      items.push({ itemKind: "github_ast_map", title, text: text.join("\n\n"), passages });
     }
 
-    // Layer 3: github_release (ONLY genuine annotated git tags — NEVER synthesize fake releases!)
+    // Only annotated tags are releases. A repository without them has none.
     const tagRes = await cli(
       "git",
       buildGitSubcommandArgs([
@@ -649,61 +623,36 @@ export async function extractGitHubRepo(input: {
       .filter((t) => t.objType === "tag" && t.tagName !== "" && t.subject !== "");
 
     if (realReleases.length > 0) {
-      const relMarkdown = realReleases
-        .slice(0, 10)
-        .map((r) => `## Release ${r.tagName}\n\n${r.subject}`)
-        .join("\n\n");
-      const relSpans = chunkStructuredMarkdown({
-        title: `${repoFullName} releases`,
-        text: relMarkdown,
-      });
+      const releases = realReleases.slice(0, 10);
       items.push({
         itemKind: "github_release",
-        text: relMarkdown,
-        contextHeader: `${repoFullName} releases`,
-        spans: relSpans,
-        parserVersion: "git_sparse",
+        title: `${repoFullName} releases`,
+        text: releases.map((r) => `## Release ${r.tagName}\n\n${r.subject}`).join("\n\n"),
       });
     }
 
-    // Ensure at least one github_doc summary item when a repo has neither doc nor parsed symbols
-    if (items.length === 0) {
-      const listing = files.slice(0, 50).join("\n") || "(empty repository)";
-      const fallbackText = `# ${repoFullName}\n\nFiles:\n${listing}`;
-      items.push({
-        itemKind: "github_doc",
-        text: fallbackText,
-        contextHeader: `${repoFullName} summary`,
-        spans: chunkStructuredMarkdown({ title: `${repoFullName} summary`, text: fallbackText }),
-        parserVersion: "git_sparse",
-      });
-    }
-
+    const [first, ...others] = items;
+    const listing = files.slice(0, 50).join("\n") || "(empty repository)";
+    const summary: SourceItem = {
+      itemKind: "github_doc",
+      title: `${repoFullName} summary`,
+      text: `# ${repoFullName}\n\nFiles:\n${listing}`,
+    };
     return {
       kind: "ok",
       extractorUsed: "git_sparse",
-      ssrfPolicyOk: true,
       data: {
         modality: "github_repo",
         canonicalKey,
         canonicalUrl,
-        title,
-        ...(repoFullName.split("/")[0] ? { authorOrChannel: repoFullName.split("/")[0] } : {}),
+        title: input.titleOverride ?? repoFullName,
+        authorOrChannel: repoFullName.split("/")[0],
         repoFullName,
         repoDefaultBranch: defaultBranch,
         repoCommitSha: commitSha,
-        repoArchived: false,
         licenseSpdx: resolvedLicense.licenseSpdx ?? "NOASSERTION",
         declaredCleanRoomTier: resolvedLicense.cleanRoomTier,
-        snapshotContent: items.map((i) => i.text).join("\n\n---\n\n"),
-        snapshotFormat: "markdown",
-        items,
-        metadata: {
-          filesScanned: files.length,
-          symbolsExtracted: symbols.length,
-          releasesFound: realReleases.length,
-          cloneTarget: `${canonicalUrl}.git`,
-        },
+        items: first ? [first, ...others] : [summary],
       },
     };
   } finally {

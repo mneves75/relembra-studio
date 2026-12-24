@@ -1,8 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { documentTerms, MAX_QUERY_TERMS } from "relembra";
 import { sha256Hex } from "../text.js";
-import type { BuiltSpan } from "./chunker.js";
-import type { Sql } from "./sql.js";
+import { cut, type Passage } from "./passages.js";
+import { newId, type Sql } from "./sql.js";
 
 // Words and stems come from relembra, so a search here ranks like a search in its memories. The
 // index keeps each term as often as it occurs, in no particular order: enough to count, not to read.
@@ -43,37 +42,39 @@ export function queryTerms(query: string): QueryTerm[] {
 
 const addTerms = "INSERT INTO span_fts(rowid, words, stems) VALUES (?, ?, ?)";
 
-export function insertSpans(sql: Sql, itemId: string, spans: readonly BuiltSpan[]): void {
-  for (const [ordinal, span] of spans.entries()) {
-    const { words, stems, termCount } = indexed(span.contextHeader, span.text);
-    const seq = sql.insert("span", {
-      id: `spn_${randomUUID()}`,
-      item_id: itemId,
-      ordinal,
-      term_count: termCount,
-      page_number: span.pageNumber,
-      time_start_ms: span.timeStartMs,
-      time_end_ms: span.timeEndMs,
-      section_path: span.sectionPath,
-      file_path: span.filePath,
-      symbol_name: span.symbolName,
-      context_header: span.contextHeader,
-      text: span.text,
-    });
-    sql.run(addTerms, seq, words, stems);
+/** Stores and indexes the passages of a revision. Returns how many spans they became. */
+export function insertSpans(sql: Sql, itemId: string, passages: readonly Passage[]): number {
+  let ordinal = 0;
+  for (const passage of passages) {
+    for (const text of cut(passage.text)) {
+      const { words, stems, termCount } = indexed(passage.contextHeader, text);
+      const seq = sql.insert("span", {
+        id: newId("spn"),
+        item_id: itemId,
+        ordinal: ordinal++,
+        term_count: termCount,
+        page_number: passage.pageNumber,
+        time_start_ms: passage.timeStartMs,
+        time_end_ms: passage.timeEndMs,
+        section_path: passage.sectionPath,
+        file_path: passage.filePath,
+        symbol_name: passage.symbolName,
+        context_header: passage.contextHeader,
+        text,
+      });
+      sql.run(addTerms, seq, words, stems);
+    }
   }
+  return ordinal;
 }
 
 /** Changes when a release of relembra splits or stems words differently. */
-const TERMS_VERSION = sha256Hex(
-  JSON.stringify(
-    [
-      documentTerms(
-        "Os relatórios d'água da L'Oréal: running searches, C++ v1.2 e wal_checkpoint 東京",
-      ),
-    ].map(({ exact, stems }) => [[...exact], [...stems]]),
-  ),
-);
+const TERMS_VERSION = (() => {
+  const { exact, stems } = documentTerms(
+    "Os relatórios d'água da L'Oréal: running searches, C++ v1.2 e wal_checkpoint 東京",
+  );
+  return sha256Hex(JSON.stringify([[...exact], [...stems]]));
+})();
 
 /** Fills the index again when it was written with other term rules, or not at all. */
 export function refreshIndex(sql: Sql): void {

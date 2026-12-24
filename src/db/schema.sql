@@ -55,7 +55,6 @@ CREATE TABLE artifact (
   current_item_id     TEXT REFERENCES item(id) ON DELETE SET NULL,
   used_at             INTEGER, -- last time a search, a brief, a dossier or a comparison used it
   deleted_at          INTEGER, -- hidden from every reader while a purge is erasing it
-  metadata_json       TEXT,
   CHECK (modality <> 'github_repo' OR repo_commit_sha IS NOT NULL),
   -- The licence decides the tier, whatever the caller declares. LGPL is excluded from plain GPL.
   CHECK (
@@ -109,6 +108,7 @@ CREATE TABLE item (
   envelope_id     TEXT, -- the sealed original: <vault>/envelopes/<envelope_id>.env
   author_raw      TEXT,
   git_commit_sha  TEXT,
+  title           TEXT NOT NULL,
   text_hash       TEXT NOT NULL,
   text            TEXT NOT NULL,
   metadata_json   TEXT,
@@ -119,7 +119,7 @@ CREATE INDEX item_open_draft ON item(artifact_id) WHERE branch_status = 'draft';
 
 CREATE TRIGGER item_content_is_final
 BEFORE UPDATE OF seq, id, artifact_id, kind, revision, ingested_at, clean_room_tier, license_spdx,
-  trust, text_hash, text ON item
+  trust, title, text_hash, text ON item
 BEGIN
   SELECT RAISE(ABORT, 'the content of a revision never changes; add a new revision');
 END;

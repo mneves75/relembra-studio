@@ -17,27 +17,14 @@ export type Modality =
 export type FreshnessStatus = "fresh" | "stale" | "superseded" | "unreachable" | "archived_only";
 
 export type ItemKind =
-  | "message"
-  | "email"
-  | "document"
   | "project_doc"
-  | "event"
-  | "note"
-  | "transcript"
-  | "attachment_text"
   | "web_article"
   | "video_transcript"
-  | "video_keyframe"
   | "pdf_paper"
   | "github_doc"
   | "github_ast_map"
   | "github_release"
   | "agent_note";
-
-export type SnapshotFormat = "singlefile_html" | "markdown" | "pdf" | "warc" | "json";
-
-export type JobState =
-  "queued" | "working" | "input_required" | "completed" | "failed" | "cancelled";
 
 export interface StudioPrincipal {
   readonly id: string;
@@ -60,20 +47,9 @@ export interface StudioPrincipal {
 export interface ScopePolicy {
   readonly scope: string;
   readonly allowExternalFetch: boolean;
-  readonly allowExternalApis: boolean;
   readonly cleanRoomMode: CleanRoomMode;
   readonly defaultFreshnessDays: number;
-  readonly retentionDays: number | null;
   readonly updatedAt: number;
-}
-
-export interface SetScopePolicyInput {
-  readonly scope: string;
-  readonly allowExternalFetch?: boolean | undefined;
-  readonly allowExternalApis?: boolean | undefined;
-  readonly cleanRoomMode?: CleanRoomMode | undefined;
-  readonly defaultFreshnessDays?: number | undefined;
-  readonly retentionDays?: number | null | undefined;
 }
 
 export interface Artifact {
@@ -82,36 +58,30 @@ export interface Artifact {
   readonly modality: Modality;
   readonly canonicalKey: string;
   readonly canonicalUrl: string | null;
-  readonly title: string | null;
+  readonly title: string;
   readonly authorOrChannel: string | null;
   readonly publishedAt: number | null;
   readonly firstIngestedAt: number;
-  readonly lastFetchedAt: number | null;
-  readonly lastCheckedAt: number | null;
+  readonly lastFetchedAt: number;
+  readonly lastCheckedAt: number;
   readonly freshnessTtlDays: number;
   readonly freshnessStatus: FreshnessStatus;
-  readonly httpStatus: number | null;
   readonly httpEtag: string | null;
   readonly httpLastModified: string | null;
-  readonly snapshotEnvelopeId: string | null;
-  readonly snapshotSha256: string | null;
-  readonly snapshotFormat: SnapshotFormat | null;
+  readonly fileSha256: string | null;
   readonly repoFullName: string | null;
   readonly repoDefaultBranch: string | null;
   readonly repoCommitSha: string | null;
-  readonly repoArchived: boolean | null;
   readonly licenseSpdx: string | null;
   readonly cleanRoomTier: CleanRoomTier;
   readonly durationMs: number | null;
   readonly doiOrArxiv: string | null;
   readonly trust: Trust;
   readonly currentItemId: string | null;
-  readonly metadata: Readonly<Record<string, unknown>> | null;
 }
 
 export interface CaptureEvent {
   readonly id: string;
-  readonly scope: string;
   readonly artifactId: string;
   readonly principalId: string;
   readonly opId: string;
@@ -122,23 +92,21 @@ export interface CaptureEvent {
   readonly capturedAt: number;
 }
 
+export type JobState =
+  "queued" | "working" | "input_required" | "completed" | "failed" | "cancelled";
+
 export interface IngestJob {
   readonly taskId: string;
   readonly scope: string;
   readonly principalId: string;
   readonly opId: string;
   readonly artifactId: string | null;
-  readonly captureEventId: string | null;
   readonly submittedUrl: string | null;
-  readonly modality: Modality | "refresh";
+  readonly modality: Modality;
   readonly state: JobState;
   readonly progressPct: number;
   readonly stage: string | null;
-  readonly retriable: boolean;
-  readonly attempts: number;
-  readonly maxAttempts: number;
   readonly extractorUsed: string | null;
-  readonly ssrfPolicyOk: boolean;
   readonly errorCode: string | null;
   readonly errorDetail: string | null;
   readonly resultJson: string | null;
@@ -147,6 +115,7 @@ export interface IngestJob {
   readonly expiresAt: number;
 }
 
+/** A passage as a reader gets it: its text, where it is in the source, and how to cite it. */
 export interface SpanHit {
   readonly spanId: string;
   readonly itemId: string;
@@ -181,21 +150,15 @@ export interface SearchResult {
   readonly scopes: readonly string[];
   readonly effectiveCleanRoomMode: CleanRoomMode;
   readonly abstained: boolean;
-  readonly abstainReason?: string | undefined;
+  readonly abstainReason?: "empty_query" | "no_candidates" | "no_matches" | "below_min_score";
   readonly hits: readonly SpanHit[];
+  /** The best passages when none of them reached the minimum score asked for. */
   readonly nearMisses: readonly SpanHit[];
 }
 
-export interface DossierClaimInput {
-  readonly claimText: string;
-  readonly status: "supported" | "contradicted";
-  readonly confidence?: number | undefined;
-  readonly sources: readonly {
-    readonly itemId: string;
-    readonly spanId: string;
-    readonly sourceRevision?: number | undefined;
-  }[];
-}
+/** Why something made from a revision no longer holds. */
+export type StaleReason =
+  "source_purged" | "artifact_deleted" | "newer_source_revision" | "artifact_freshness_changed";
 
 export interface DossierRecord {
   readonly id: string;
@@ -203,8 +166,8 @@ export interface DossierRecord {
   readonly slug: string;
   readonly title: string;
   readonly topicKind: "topic" | "entity" | "technology" | "architecture" | "project";
-  readonly status: "fresh" | "stale" | "rebuilding" | "archived";
-  readonly staleReason: string | null;
+  readonly status: "fresh" | "stale";
+  readonly staleReason: StaleReason | null;
   readonly bodyMarkdown: string;
   readonly compiledAt: number;
   readonly updatedAt: number;
@@ -212,7 +175,7 @@ export interface DossierRecord {
     readonly id: string;
     readonly ordinal: number;
     readonly claimText: string;
-    readonly claimStatus: "draft" | "supported" | "contradicted" | "stale" | "retracted";
+    readonly claimStatus: "supported" | "contradicted" | "stale";
     readonly confidence: number;
     readonly sources: readonly {
       readonly itemId: string;
@@ -222,22 +185,15 @@ export interface DossierRecord {
   }[];
 }
 
-export interface ComparisonCellInput {
-  readonly artifactId: string;
-  readonly criterionKey: string;
-  readonly valueText: string;
-  readonly verdictStatus: "verified" | "inferred" | "missing" | "contradicted" | "stale";
-  readonly itemId?: string | undefined;
-  readonly spanId?: string | undefined;
-}
+export type CellVerdict = "verified" | "inferred" | "missing" | "contradicted" | "stale";
 
 export interface ComparisonMatrixRecord {
   readonly id: string;
   readonly scope: string;
   readonly slug: string;
   readonly title: string;
-  readonly status: "fresh" | "stale" | "archived";
-  readonly staleReason: string | null;
+  readonly status: "fresh" | "stale";
+  readonly staleReason: StaleReason | null;
   readonly criteria: readonly string[];
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -246,7 +202,7 @@ export interface ComparisonMatrixRecord {
     readonly artifactId: string;
     readonly criterionKey: string;
     readonly valueText: string;
-    readonly verdictStatus: "verified" | "inferred" | "missing" | "contradicted" | "stale";
+    readonly verdictStatus: CellVerdict;
     readonly itemId: string | null;
     readonly spanId: string | null;
   }[];
@@ -264,19 +220,32 @@ export interface PurgePlan {
   readonly affectedMatrices: readonly string[];
 }
 
+/** `[busy, log, checkpointed]` as SQLite reports them: all zero once the log holds nothing. */
+export type WalCheckpoint = readonly [number, number, number];
+
 export interface PurgeReceipt {
   readonly ledgerId: string;
   readonly artifactId: string;
   readonly scope: string;
   readonly stateReached: "wal_purged" | "partial";
-  readonly walCheckpoint: readonly [number, number, number];
-  readonly integrityOk: boolean;
+  readonly walCheckpoint: WalCheckpoint;
+  /** What had to go, and whether it did. */
   readonly targets: readonly {
-    readonly kind: string;
+    readonly kind: "artifact" | "memory" | "envelope" | "copy" | "promotion";
     readonly id: string;
-    readonly state: string;
-    readonly proofKind: string | null;
+    readonly erased: boolean;
   }[];
+}
+
+/** What a restored backup needs to know to erase the same things again. */
+export interface ErasureTombstone {
+  readonly ledgerId: string;
+  readonly scope: string;
+  readonly requestedAt: number;
+  readonly artifactId: string | null;
+  readonly canonicalKey: string | null;
+  readonly envelopeIds: readonly string[];
+  readonly memoryIds: readonly string[];
 }
 
 export interface CemeteryStat {
@@ -309,48 +278,6 @@ export interface SecurityAuditEvent {
   readonly detail: string | null;
 }
 
-export interface ErasureTombstone {
-  readonly ledgerId: string;
-  readonly scope: string;
-  readonly artifactId: string | null;
-  readonly canonicalKey: string | null;
-  readonly envelopeIds: readonly string[];
-  readonly memoryIds: readonly string[];
-  readonly opRefs: readonly { readonly principalId: string; readonly opId: string }[];
-  readonly completedAt: number | null;
-}
-
-export interface PartialPurgeResumeResult {
-  readonly resumed: number;
-  readonly completed: number;
-  readonly remainingPartial: number;
-  readonly walCheck: readonly [number, number, number];
-}
-
-export interface BackupErasureReplayResult {
-  readonly tombstonesProcessed: number;
-  readonly artifactsRemoved: number;
-  readonly memoriesRedacted: number;
-  readonly envelopesShredded: number;
-  readonly envelopesFailed: number;
-  readonly walCheck: readonly [number, number, number];
-}
-
-export interface Embedder {
-  readonly modelId: string;
-  readonly dimensions: number;
-  embed(texts: readonly string[]): Promise<readonly Int8Array[]>;
-}
-
-export class SemanticUnavailableError extends Error {
-  override readonly name = "SemanticUnavailableError";
-  readonly code = "semantic_unavailable";
-
-  constructor(reason = "no local Embedder is configured for semantic search") {
-    super(reason);
-  }
-}
-
 export interface LivingDocumentSummary {
   readonly artifactId: string;
   readonly scope: string;
@@ -376,6 +303,7 @@ export interface ArtifactRevisionEntry {
   readonly basedOnRevision: number | null;
   readonly draftState: "open" | "published" | "discarded" | null;
   readonly rolledBackToRevision: number | null;
+  /** `null` for a retired draft, and for a licence this reader may not see. */
   readonly text: string | null;
 }
 

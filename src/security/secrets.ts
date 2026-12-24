@@ -1,17 +1,12 @@
 import { redactUrlsInText } from "./canonicalize.js";
 
-export interface SecretScanResult {
-  readonly clean: boolean;
-  readonly findingsCount: number;
-  readonly kinds: readonly string[];
-  readonly redactedText: string;
-}
-
 const SECRET_RULES: readonly { readonly kind: string; readonly pattern: RegExp }[] = [
   {
     kind: "private_key",
+    // One without an end matches all that follows, with an empty group, and stays as it is. So the
+    // end is looked for only once, also in a text that begins thousands.
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|($))/g,
   },
   {
     kind: "github_token",
@@ -57,26 +52,33 @@ export function sanitizeDiagnosticMessage(raw: string, maxLen = 400): string {
   return scanAndRedactSecrets(redactUrlsInText(raw)).redactedText.slice(0, maxLen);
 }
 
-export function scanAndRedactSecrets(text: string): SecretScanResult {
-  let redacted = text;
-  const kinds: string[] = [];
+export function scanAndRedactSecrets(text: string): {
+  readonly redactedText: string;
+  readonly findingsCount: number;
+} {
+  let redactedText = text;
   let findingsCount = 0;
-
-  for (const rule of SECRET_RULES) {
-    const regex = new RegExp(rule.pattern.source, rule.pattern.flags);
-    let ruleHits = 0;
-    redacted = redacted.replace(regex, () => {
-      ruleHits += 1;
+  for (const { kind, pattern } of SECRET_RULES) {
+    redactedText = redactedText.replace(pattern, (match: string, endless: unknown) => {
+      if (endless === "") return match;
       findingsCount += 1;
-      return `${REDACTED}${rule.kind}]`;
+      return `${REDACTED}${kind}]`;
     });
-    if (ruleHits > 0) kinds.push(rule.kind);
   }
+  return { redactedText, findingsCount };
+}
 
-  return {
-    clean: findingsCount === 0,
-    findingsCount,
-    kinds,
-    redactedText: redacted,
+/**
+ * Cleans the passages of a text whose secrets were removed. A cut through a secret hides it from
+ * the scan, so whatever a passage shows that the text does not is part of one.
+ */
+export function passageCleaner(cleanText: string): (passage: string) => string {
+  const known = new Set(cleanText.split("\n"));
+  return (passage) => {
+    const lines = passage.split("\n");
+    const clean = lines.map((line) =>
+      known.has(line) || cleanText.includes(line) ? line : `${REDACTED}secret]`,
+    );
+    return clean.filter((line, at) => line === lines[at] || line !== clean[at - 1]).join("\n");
   };
 }

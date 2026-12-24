@@ -1,21 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
-import type { CleanRoomMode, CleanRoomTier, ItemKind, StudioPrincipal } from "../types.js";
+import { ScopeDeniedError } from "relembra";
+import type {
+  CleanRoomMode,
+  CleanRoomTier,
+  ItemKind,
+  Modality,
+  StudioPrincipal,
+} from "../types.js";
 
-const CLEAN_ROOM_RANK: Readonly<Record<CleanRoomMode, number>> = {
-  strict_mit: 0,
-  standard: 1,
-  unrestricted: 2,
-};
+const CLEAN_ROOM_MODES: readonly CleanRoomMode[] = ["strict_mit", "standard", "unrestricted"];
 
 export function strictestCleanRoomMode(modes: readonly CleanRoomMode[]): CleanRoomMode {
-  if (modes.length === 0) return "strict_mit";
-  let best = modes[0] as CleanRoomMode;
-  for (let i = 1; i < modes.length; i++) {
-    const m = modes[i] as CleanRoomMode;
-    if (CLEAN_ROOM_RANK[m] < CLEAN_ROOM_RANK[best]) best = m;
-  }
-  return best;
+  return CLEAN_ROOM_MODES.find((mode) => modes.includes(mode)) ?? "strict_mit";
 }
 
 const STRONG_COPYLEFT_RE = /^(?:AGPL|GPL|SSPL|OSL|EUPL|CAL|CC-BY-SA)(?:[-v.\d]|$)/i;
@@ -242,6 +239,10 @@ export class LicenseFirewallError extends Error {
   override readonly name = "LicenseFirewallError";
 }
 
+export class ExternalFetchBlockedError extends Error {
+  override readonly name = "ExternalFetchBlockedError";
+}
+
 export function resolveSpdxAndTier(
   rawSpdx: string | null | undefined,
   declaredTier?: CleanRoomTier | undefined,
@@ -279,26 +280,55 @@ export function resolveSpdxAndTier(
   };
 }
 
+/** Whether a licence lets this text be shown. Only repositories and local documents are limited. */
 export function isCleanRoomVisible(
   mode: CleanRoomMode,
   tier: CleanRoomTier,
   itemKind: ItemKind,
-  isRepoLike: boolean,
+  modality: Modality,
 ): boolean {
   if (mode === "unrestricted") return true;
-  if (!isRepoLike) return true;
-  if (mode === "standard") {
-    return (
-      tier === "permissive" ||
-      tier === "owner_authored" ||
-      tier === "weak_copyleft" ||
-      tier === "strong_copyleft"
-    );
-  }
-  // strict_mit:
+  if (modality !== "github_repo" && modality !== "local_doc") return true;
   if (tier === "permissive" || tier === "owner_authored") return true;
-  if (tier === "unlicensed" || tier === "proprietary" || tier === "unknown") return false;
-  return itemKind === "github_release";
+  if (tier !== "weak_copyleft" && tier !== "strong_copyleft") return false;
+  // Facts about a release may be read anywhere; the code of a copyleft project may not.
+  return mode === "standard" || itemKind === "github_release";
+}
+
+/** The same rule as an SQL condition on `artifact a` and `item i`. */
+export function cleanRoomFilter(mode: CleanRoomMode): string {
+  const visible = (kind: ItemKind) =>
+    (Object.keys(CLEAN_ROOM_TIER_RANK) as CleanRoomTier[])
+      .filter((tier) => isCleanRoomVisible(mode, tier, kind, "github_repo"))
+      .map((tier) => `'${tier}'`)
+      .join(", ");
+  return `(a.modality NOT IN ('github_repo', 'local_doc')
+    OR i.clean_room_tier IN (${visible("github_doc")})
+    OR (i.kind = 'github_release' AND i.clean_room_tier IN (${visible("github_release")})))`;
+}
+
+/** The scopes to read: those asked for, or every one the principal may read. */
+export function readableScopes(
+  principal: StudioPrincipal,
+  requested: readonly string[] = [],
+): string[] {
+  if (requested.some((scope) => !principal.readable.includes(scope))) {
+    throw new ScopeDeniedError("read");
+  }
+  return [...new Set(requested.length > 0 ? requested : principal.readable)];
+}
+
+export function requireWritable(principal: StudioPrincipal, scope: string): void {
+  if (!principal.writable.includes(scope)) throw new ScopeDeniedError("write");
+}
+
+export function requireOwned(principal: StudioPrincipal, scope: string): void {
+  if (!principal.owned.includes(scope)) throw new ScopeDeniedError("own");
+}
+
+/** Check this before looking anything up: whether an id exists is not everyone's to know. */
+export function requireOwner(principal: StudioPrincipal): void {
+  if (!isStudioOwner(principal) || principal.owned.length === 0) throw new ScopeDeniedError("own");
 }
 
 /** The person who runs this Studio, as opposed to an agent or a directory member. */

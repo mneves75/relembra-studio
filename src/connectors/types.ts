@@ -1,40 +1,15 @@
-import type { IngestExtractedArtifactInput } from "../db/hub.js";
+import type { ExtractedSource } from "../db/capture.js";
 import type { PinnedFetchOptions } from "../security/ssrf.js";
 import type { Modality } from "../types.js";
 
-export type ConnectorExtractedPayload = Omit<
-  IngestExtractedArtifactInput,
-  | "opId"
-  | "scope"
-  | "whySaved"
-  | "rawSubmittedRef"
-  | "taskContext"
-  | "tags"
-  | "extractorUsed"
-  | "ssrfPolicyOk"
->;
-
+/** What reading a source came to. `extractorUsed` names the program that read it. */
 export type ConnectorExtractResult =
-  | {
-      readonly kind: "ok";
-      readonly data: ConnectorExtractedPayload;
-      readonly extractorUsed: string;
-      readonly ssrfPolicyOk: boolean;
-    }
-  | {
-      readonly kind: "not_modified";
-      readonly httpStatus: number;
-      readonly httpEtag?: string | undefined;
-      readonly httpLastModified?: string | undefined;
-      readonly ssrfPolicyOk: boolean;
-    }
+  | { readonly kind: "ok"; readonly data: ExtractedSource; readonly extractorUsed: string }
+  | { readonly kind: "not_modified" }
   | {
       readonly kind: "input_required";
       readonly reason: "human_capture_required" | "text_required";
       readonly detail: string;
-      readonly canonicalKey: string;
-      readonly canonicalUrl?: string | undefined;
-      readonly ssrfPolicyOk: boolean;
     };
 
 export type CliExecResult = {
