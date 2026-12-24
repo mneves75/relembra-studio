@@ -106,10 +106,7 @@ export async function extractPdfArtifact(input: {
       canonicalUrl: canon?.canonicalUrl ?? null,
       title,
       fileSha256: bytes ? digest : null,
-      original:
-        bytes && ownText !== undefined
-          ? { content: bytes, shows: () => `${ownText}\n${text}` }
-          : undefined,
+      original: bytes && ownText !== undefined ? { bytes, text: `${ownText}\n${text}` } : undefined,
       doiOrArxiv: canon?.doiOrArxiv,
       declaredCleanRoomTier: canon ? undefined : "owner_authored",
       items: [

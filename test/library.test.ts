@@ -43,7 +43,7 @@ test("a capture that fails at the last moment leaves neither rows nor sealed fil
       rawSubmittedRef: "https://example.org/page",
       whySaved: "Show that nothing is left behind",
       title: "Page",
-      original: { content: "<p>Page</p>", shows: String },
+      original: "<p>Page</p>",
       items: [{ itemKind: "web_article", text: "Page" }],
     } as const;
     const sealed = () => readdirSync(join(dir, "vault"), { recursive: true }).length;
@@ -74,7 +74,7 @@ test("no part of a secret is stored, wherever it stands and however it is cut", 
       whySaved: `Because of ${token}`,
       taskContext: `Task ${token}`,
       tags: ["fine", token],
-      original: { content: Buffer.from(`<p>${token}</p>`).toString(), shows: String },
+      original: `<p>${token}</p>`,
       items: [
         { itemKind: "web_article", text },
         {
@@ -99,13 +99,16 @@ test("no part of a secret is stored, wherever it stands and however it is cut", 
     expect(hub.readOriginal(owner, artifact.id).bytes.toString()).toBe(
       "<p>[REDACTED:github_token]</p>",
     );
-    // As 0.11 sealed a page in UTF-16.
+    // Pages as 0.11 sealed them: one in UTF-16, and one whose tags cut the token in two.
     const [envelope = ""] = readdirSync(join(dir, "vault", "envelopes"));
-    const unread = Buffer.from(`<p>${token}</p>`, "utf16le").toString("utf8");
-    sealEnvelope(join(dir, "vault"), envelope.replace(".env", ""), unread);
+    const sealAsBefore = (page: string) =>
+      sealEnvelope(join(dir, "vault"), envelope.replace(".env", ""), page);
+    sealAsBefore(Buffer.from(`<p>${token}</p>`, "utf16le").toString("utf8"));
     expect(hub.readOriginal(owner, artifact.id).bytes.toString()).toBe(
       "<p>[REDACTED:github_token]</p>",
     );
+    sealAsBefore(`<p>${token.slice(0, 9)}<b>${token.slice(9)}</b></p>`);
+    expect(() => hub.readOriginal(owner, artifact.id)).toThrow(MemoryNotFoundError);
 
     const stored = ["studio.db", "studio.db-wal"]
       .map((file) => readFileSync(join(dir, file), "latin1"))

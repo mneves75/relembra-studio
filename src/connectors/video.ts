@@ -111,13 +111,7 @@ function fromCaptions(
       canonicalUrl,
       title,
       durationMs: cues.at(-1)?.endMs,
-      original: {
-        content: vtt,
-        shows: (file) =>
-          parseWebVtt(file.toString())
-            .map((cue) => cue.text)
-            .join("\n"),
-      },
+      original: vtt,
       items: [{ itemKind: "video_transcript", text, passages }],
     },
   };

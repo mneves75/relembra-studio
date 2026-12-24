@@ -139,7 +139,7 @@ describe("HTTP server", () => {
             rawSubmittedRef: "https://youtu.be/httpTicketTest",
             whySaved: "Test SSE live update and the download of an original",
             title: "Ticket Video",
-            original: { content: "WEBVTT original", shows: String },
+            original: "WEBVTT original",
             items: [{ itemKind: "video_transcript", text: "Diagram token proof" }],
           });
           srv.sse.publish({

@@ -1,4 +1,5 @@
 import { OpConflictError, type Trust } from "relembra";
+import { cleanOriginal } from "../connectors/original.js";
 import { redactUrlSecrets } from "../security/canonicalize.js";
 import { requireWritable, resolveSpdxAndTier } from "../security/policy.js";
 import { passageCleaner, scanAndRedactSecrets } from "../security/secrets.js";
@@ -38,13 +39,8 @@ export interface ExtractedSource {
   readonly httpEtag?: string | null | undefined;
   readonly httpLastModified?: string | null | undefined;
   readonly fileSha256?: string | null | undefined;
-  /** The file as received, and how to get all the text that such a file shows. */
-  readonly original?:
-    | {
-        readonly content: string | Buffer;
-        readonly shows: (content: string | Buffer) => string;
-      }
-    | undefined;
+  /** The page or the captions as received. A PDF comes with all the text that was found in it. */
+  readonly original?: string | { readonly bytes: Buffer; readonly text: string } | undefined;
   readonly repoFullName?: string | undefined;
   readonly repoDefaultBranch?: string | undefined;
   readonly repoCommitSha?: string | undefined;
@@ -117,19 +113,17 @@ function withoutSecrets(input: CaptureInput) {
     };
   });
 
-  let original: string | Buffer | undefined;
-  if (input.original) {
-    const { content, shows } = input.original;
-    const file = typeof content === "string" ? clean(content) : content;
-    // Tags or pages can split a secret so that it cannot be removed. Then the file is not kept.
-    const text = shows(file);
-    if (clean(text) === text) original = file;
-  }
+  // Nothing can be removed from a PDF, so one that shows a secret is not kept.
+  const keepClean = ({ bytes, text }: { readonly bytes: Buffer; readonly text: string }) =>
+    clean(text) === text ? bytes : undefined;
 
   return {
     title,
     items,
-    original,
+    original:
+      typeof input.original === "string"
+        ? cleanOriginal(input.modality, input.original, clean)
+        : input.original && keepClean(input.original),
     author: input.authorOrChannel && clean(input.authorOrChannel),
     ref: clean(redactUrlSecrets(input.rawSubmittedRef)),
     why: clean(input.whySaved),

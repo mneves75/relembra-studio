@@ -60,7 +60,7 @@ async function sourceWithEverything({ hub, studioDb }: TestLibrary) {
     whySaved: `Because it shows ${CANARY}`,
     taskContext: `Task ${CANARY}`,
     tags: [CANARY],
-    original: { content: `WEBVTT ${CANARY}`, shows: String },
+    original: `WEBVTT ${CANARY}`,
     items: [
       {
         itemKind: "video_transcript",

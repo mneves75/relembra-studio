@@ -1,7 +1,7 @@
 import { canonicalizeRef, redactUrlForError } from "../security/canonicalize.js";
 import { LicenseFirewallError } from "../security/policy.js";
 import { resolveAndPinFetch } from "../security/ssrf.js";
-import { decodeEntities, readHtml } from "./html.js";
+import { readHtml } from "./html.js";
 import type { ConnectorExtractResult, ConnectorRuntimeOptions } from "./types.js";
 
 function detectAntiBotChallenge(status: number, html: string): string | null {
@@ -122,14 +122,8 @@ export async function extractWebArticle(input: {
       httpEtag: res.headers["etag"] ?? null,
       httpLastModified: res.headers["last-modified"] ?? null,
       doiOrArxiv,
-      original: page && {
-        // The mark says how it is encoded now, whatever the page declares.
-        content: `\ufeff${content}`,
-        shows: (file) => {
-          const source = file.toString();
-          return `${readHtml(source, address).everything}\n${decodeEntities(source)}`;
-        },
-      },
+      // The mark says how it is encoded now, whatever the page declares.
+      original: page && `\ufeff${content}`,
       items: [{ itemKind: "web_article", text: (page?.markdown ?? content.trim()) || title }],
     },
   };

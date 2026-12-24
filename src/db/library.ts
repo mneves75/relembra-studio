@@ -1,6 +1,7 @@
 import { MemoryNotFoundError } from "relembra";
+import { cleanOriginal } from "../connectors/original.js";
 import { cleanRoomFilter, readableScopes, requireWritable } from "../security/policy.js";
-import { REDACTED, scanAndRedactSecrets } from "../security/secrets.js";
+import { REDACTED } from "../security/secrets.js";
 import { openEnvelope } from "../security/vault.js";
 import type {
   Artifact,
@@ -123,9 +124,11 @@ export function libraryOperations(store: Store) {
       const { name, envelopeId } = original;
       const bytes = openEnvelope(store.studioDb.vaultDir, envelopeId);
       if (artifact.modality === "pdf_paper") return { name, bytes };
-      // Up to 0.11 a page in UTF-16 kept a zero byte after each letter, which hid its secrets.
-      const text = bytes.toString("utf8").replaceAll("\0", "");
-      return { name, bytes: Buffer.from(scanAndRedactSecrets(text).redactedText) };
+      // Up to 0.11 a page was kept whatever its tags hid, and one in UTF-16 with a zero byte after
+      // each letter, which hid its secrets too.
+      const file = cleanOriginal(artifact.modality, bytes.toString("utf8").replaceAll("\0", ""));
+      if (file === undefined) throw new MemoryNotFoundError();
+      return { name, bytes: Buffer.from(file) };
     },
 
     /** A source with the text it has now, and the number its next revision will get. */

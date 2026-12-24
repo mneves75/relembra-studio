@@ -179,7 +179,7 @@ function videoWithOriginal(hub: StudioHub, owner: StudioPrincipal) {
     rawSubmittedRef: "https://youtu.be/reviewOriginal",
     whySaved: "Legenda para revisar o original",
     title: "Treino",
-    original: { content: "ORIGINAL_REVIEW!", shows: String },
+    original: "ORIGINAL_REVIEW!",
     items: [{ itemKind: "video_transcript", text: "Slide de treino da unidade" }],
   });
 }
