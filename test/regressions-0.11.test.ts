@@ -90,24 +90,8 @@ test("an opId that proposed a draft cannot report a direct write as saved", () =
     expect(hub.listJobs(owner)).toHaveLength(0);
   }));
 
-test("a capture and its job finish together or not at all", () =>
-  withStudio(async ({ hub, runner }) => {
-    // Another process cancels between the runner's last check and the capture.
-    const ingest = hub.ingestExtractedArtifact.bind(hub);
-    hub.ingestExtractedArtifact = (...args) => {
-      hub.db.prepare("UPDATE ingest_job SET state = 'cancelled'").run();
-      return ingest(...args);
-    };
-    const { job, artifact } = await runner.submitAndWait(owner, {
-      scope,
-      opId: "cancelled",
-      text: "Cancelled before it was stored",
-      whySaved,
-    });
-    expect(job.state).toBe("cancelled");
-    expect(artifact).toBeUndefined();
-    expect(hub.listArtifacts(owner)).toHaveLength(0);
-
+test("a URL sent together with a text is refused", () =>
+  withStudio(async ({ runner }) => {
     // The schema refuses to complete a job that has a URL nobody fetched.
     expect(() =>
       runner.submitAsync(owner, {

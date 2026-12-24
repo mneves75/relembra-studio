@@ -13,7 +13,7 @@ import { openStudioDatabase } from "../dist/db/database.js";
 import { StudioHub } from "../dist/db/hub.js";
 import { generateCsprngToken, TokenPolicyStore } from "../dist/security/policy.js";
 import { startStudioHttpServer } from "../dist/server/http.js";
-import { checkPartialPages } from "./partial-page.mjs";
+import { checkPartialPages, HANG_MS } from "./partial-page.mjs";
 
 const seedCount = Number(process.env.UI_SEED_COUNT ?? 0);
 assert(Number.isInteger(seedCount) && seedCount >= 0 && seedCount <= 100);
@@ -108,6 +108,7 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR", principa
     viewport: { width, height: isPhone(width) ? 812 : 900 },
     locale,
   });
+  page.setDefaultTimeout(HANG_MS);
   // Include HTTP headers and the still-open SSE stream without recording their contents.
   const sockets = new Set();
   const network = channel("http.server.request.start");
@@ -162,9 +163,9 @@ async function withStudio({ width, seeds = seedCount, locale = "pt-BR", principa
       click,
       async open() {
         await page.goto(`${srv.url}/#token=${token}`);
-        await page
-          .locator('#sse-indicator[data-state="online"]')
-          .waitFor({ timeout: 20000, state: "attached" });
+        await page.locator('#sse-indicator[data-state="online"]').waitFor({ state: "attached" });
+        const streams = requests.filter(([, path]) => path === "/api/events");
+        assert.equal(streams.length, 1, "the live stream needed more than one attempt");
         await page.locator("#stat-artifacts").filter({ hasText: /[0-9]/ }).waitFor();
       },
       async navigate(name) {
@@ -396,7 +397,7 @@ const interactionFlow = (width) =>
 
     await navigate("eval");
     await click("#btn-run-eval");
-    await page.locator("#eval-runs-tbody td.cell-mono").first().waitFor({ timeout: 15000 });
+    await page.locator("#eval-runs-tbody td.cell-mono").first().waitFor();
     await page.waitForTimeout(300);
     await assertStill("run-eval");
 
@@ -664,8 +665,9 @@ const tokenFlow = () =>
     await signedIn();
     assert.equal(await page.getAttribute("#btn-run-eval", "aria-busy"), null);
     panels.resolve();
+    const runs = page.waitForResponse("**/api/eval/runs*");
     await navigate("eval");
-    await page.waitForResponse("**/api/eval/runs*");
+    await runs;
     for (const old of ["/api/eval/run", "/api/dossiers"])
       assert(!requests.some(([, path]) => path === old), `the next session sent ${old}`);
 

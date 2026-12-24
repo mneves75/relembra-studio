@@ -2,7 +2,7 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
-## [0.11.0] - 2026-12-22
+## [0.11.0] - 2026-12-24
 
 The console starts from one document, keeps its live updates after a dropped connection, and does not move while it loads. Numbers and causes are in [docs/performance.md](docs/performance.md).
 

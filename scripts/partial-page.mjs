@@ -25,8 +25,12 @@ function cutPoints(html) {
   return [...spaced, ...bar];
 }
 
+/** Waits detect a hang, not slowness: every flow runs at once, and the machine can be busy too. */
+export const HANG_MS = 90_000;
+
 async function openPage(browser) {
   const page = await browser.newPage({ locale: "pt-BR" });
+  page.setDefaultTimeout(HANG_MS);
   await page.addInitScript(() => {
     // A stored session is the usual start, and here the server refuses it.
     sessionStorage.setItem("studio-bearer-token", "x".repeat(43));

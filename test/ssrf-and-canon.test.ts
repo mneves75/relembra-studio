@@ -408,10 +408,10 @@ describe("Relembra Studio Step 1: Anti-SSRF, Canonicalization, Vault & Policy", 
 
   test("regression F-01 (CWE-1333): SPDX parser enforces length, depth, and token caps in linear O(n) time", () => {
     const hostileWhitespace = `MIT${" ".repeat(1_000_000)}X`;
-    const t0 = performance.now();
+    const cpu = process.cpuUsage(); // Other work on the machine does not count.
     expect(resolveSpdxAndTier(hostileWhitespace).cleanRoomTier).toBe("unknown");
     expect(() => resolveSpdxAndTier(hostileWhitespace, "permissive")).toThrow(LicenseFirewallError);
-    const hostileSpacesMs = performance.now() - t0;
+    const hostileSpacesMs = process.cpuUsage(cpu).user / 1000;
     expect(hostileSpacesMs).toBeLessThan(50);
 
     const deepParens = `${"(".repeat(100)}MIT${")".repeat(100)}`;

@@ -2,7 +2,7 @@
 
 ## What was checked
 
-Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.13 from the repository root.
+Run [EveryState](https://github.com/mattzcarey/everystate) 0.4.14 from the repository root.
 Each normal config must exit 0. Negative controls must exit 12 for an invariant or 13 for an action property.
 
 ```sh

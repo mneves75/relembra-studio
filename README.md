@@ -137,7 +137,7 @@ env -u NODE_OPTIONS bun run test
 env -u NODE_OPTIONS bun run test:node
 env -u NODE_OPTIONS bun run measure:ui 3
 env -u NODE_OPTIONS bun run measure:site
-gitleaks git --redact .
+gitleaks git --redact --log-opts=HEAD .
 ```
 
 O teste de interface requer Google Chrome instalado. Usa dados sintéticos em um banco
