@@ -403,7 +403,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
     name: "kb_promote_candidate",
     title: "Propose or owner-approve promotion to Relembra Layer 3",
     description:
-      "Agents can propose span-cited candidate facts ('propose'); only human owners can approve promotion into curated Layer-3 relembra memory ('approve' or 'reject'). action list takes an optional scope; propose needs scope, itemId, spanId and proposedText, takes subjectName and rationale, and adds a new candidate on every call; approve needs factId and takes editedText; reject needs factId.",
+      "Agents can propose span-cited candidate facts ('propose'); only human owners can approve promotion into curated Layer-3 relembra memory ('approve' or 'reject'). action list takes an optional scope; propose needs scope, itemId, spanId and proposedText, takes subjectName and rationale, and adds a new candidate on every call; approve needs factId and takes editedText and optional supersedesMemoryId to replace a live memory atomically; reject needs factId.",
     inputSchema: {
       type: "object",
       properties: {
@@ -416,6 +416,7 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
         rationale: { type: "string" },
         factId: { type: "string" },
         editedText: { type: "string" },
+        supersedesMemoryId: { type: "string", minLength: 1 },
       },
       required: ["action"],
       additionalProperties: false,

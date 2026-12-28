@@ -41,6 +41,8 @@ export interface StudioDatabase {
     readonly foreignKeys: number;
     readonly recursiveTriggers: number;
     readonly secureDelete: number;
+    readonly sqliteVersion: string;
+    readonly fts5SecureDeleteSafe: boolean;
   };
   close(): Promise<void>;
 }
@@ -263,12 +265,20 @@ export function openStudioDatabase(options: StudioDatabaseOptions): StudioDataba
           .recursive_triggers;
         const sd = (db.prepare("PRAGMA secure_delete").get() as { secure_delete: number })
           .secure_delete;
+        const verRow = db.prepare("SELECT sqlite_version() AS v").get() as { v: string };
+        const sqliteVersion = String(verRow.v);
+        const parts = sqliteVersion.split(".").map((n) => Number.parseInt(n, 10));
+        const major = parts[0] ?? 0;
+        const minor = parts[1] ?? 0;
+        const fts5SecureDeleteSafe = major > 3 || (major === 3 && minor >= 54);
         return {
           dbOk: ic.integrity_check === "ok",
           ftsOk,
           foreignKeys: fk,
           recursiveTriggers: rt,
           secureDelete: sd,
+          sqliteVersion,
+          fts5SecureDeleteSafe,
         };
       },
 

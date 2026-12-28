@@ -1,9 +1,9 @@
 ----------------------------- MODULE FactReview -----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Reviewers, Guard
-VARIABLES decision, running, written, bridges, rejected, live
-vars == <<decision, running, written, bridges, rejected, live>>
+CONSTANTS Reviewers, Guard, GuardSupersede
+VARIABLES decision, running, written, bridges, rejected, live, predLive, superseding, supCommitted
+vars == <<decision, running, written, bridges, rejected, live, predLive, superseding, supCommitted>>
 
 Init ==
   /\ decision = "proposed"
@@ -12,48 +12,64 @@ Init ==
   /\ bridges = {}
   /\ rejected = FALSE
   /\ live = TRUE
+  /\ predLive = TRUE
+  /\ superseding = {}
+  /\ supCommitted = {}
 
 CanDecide == ~Guard \/ (decision = "proposed" /\ running = {})
 
 Start(r) ==
   /\ live /\ CanDecide /\ r \notin running
   /\ running' = running \cup {r}
-  /\ UNCHANGED <<decision, written, bridges, rejected, live>>
+  /\ UNCHANGED <<decision, written, bridges, rejected, live, predLive, superseding, supCommitted>>
+
+StartSupersede(r) ==
+  /\ live /\ CanDecide /\ r \notin running
+  /\ (~GuardSupersede \/ (predLive /\ superseding = {}))
+  /\ running' = running \cup {r}
+  /\ superseding' = superseding \cup {r}
+  /\ UNCHANGED <<decision, written, bridges, rejected, live, predLive, supCommitted>>
 
 Reject ==
   /\ CanDecide
   /\ decision' = "rejected"
   /\ rejected' = TRUE
-  /\ UNCHANGED <<running, written, bridges, live>>
+  /\ UNCHANGED <<running, written, bridges, live, predLive, superseding, supCommitted>>
 
-\* Between the note commit and bridge creation, even a lost acknowledgement
+\* Between the note/supersede commit and bridge creation, even a lost acknowledgement
 \* must leave the reviewer reserved. Recovery removes the orphan first.
 Commit(r) ==
   /\ r \in running /\ r \notin written
   /\ written' = written \cup {r}
-  /\ UNCHANGED <<decision, running, bridges, rejected, live>>
+  /\ IF r \in superseding
+     THEN /\ predLive' = FALSE
+          /\ supCommitted' = supCommitted \cup {r}
+     ELSE /\ UNCHANGED <<predLive, supCommitted>>
+  /\ UNCHANGED <<decision, running, bridges, rejected, live, superseding>>
 
 RecoverOrFail(r) ==
   /\ r \in running
   /\ running' = running \ {r}
   /\ written' = written \ {r}
-  /\ UNCHANGED <<decision, bridges, rejected, live>>
+  /\ superseding' = superseding \ {r}
+  /\ UNCHANGED <<decision, bridges, rejected, live, predLive, supCommitted>>
 
 Bridge(r) ==
   /\ live /\ r \in written
   /\ running' = running \ {r}
   /\ written' = written \ {r}
+  /\ superseding' = superseding \ {r}
   /\ decision' = "accepted"
   /\ bridges' = bridges \cup {r}
-  /\ UNCHANGED <<rejected, live>>
+  /\ UNCHANGED <<rejected, live, predLive, supCommitted>>
 
 Hide ==
   /\ live
   /\ live' = FALSE
-  /\ UNCHANGED <<decision, running, written, bridges, rejected>>
+  /\ UNCHANGED <<decision, running, written, bridges, rejected, predLive, superseding, supCommitted>>
 
 Next ==
-  \/ \E r \in Reviewers : Start(r)
+  \/ \E r \in Reviewers : Start(r) \/ StartSupersede(r)
   \/ Reject
   \/ \E r \in Reviewers : Commit(r) \/ RecoverOrFail(r) \/ Bridge(r)
   \/ Hide
@@ -65,4 +81,9 @@ ReservedNote == written \subseteq running /\ Cardinality(written) + Cardinality(
 NoConflictingDecision == running = {} \/ decision = "proposed"
 RejectIsFinal == ~rejected \/ (decision = "rejected" /\ bridges = {})
 OneBridge == Cardinality(bridges) <= 1 /\ ((bridges # {}) <=> (decision = "accepted"))
+SupersedeSafe ==
+  /\ superseding \subseteq running
+  /\ Cardinality(superseding) <= 1
+  /\ Cardinality(supCommitted) <= 1
+  /\ (supCommitted # {} => ~predLive)
 =============================================================================
