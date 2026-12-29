@@ -5,6 +5,7 @@ import { OpConflictError, ScopeDeniedError } from "relembra";
 import { sha256Hex } from "../db/chunker.js";
 import { cachedStmt } from "../db/database.js";
 import { type StudioHub, toIngestJob } from "../db/hub.js";
+import { extractDocumentDateMs, parseStrictIsoDateToMs } from "../docs/date.js";
 import { docCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { canonicalizeRef, redactUrlSecrets } from "../security/canonicalize.js";
 import {
@@ -65,6 +66,24 @@ function assertAllowedImportPath(
     }
   }
   throw new ScopeDeniedError("read");
+}
+
+function resolveOccurredAtMs(req: IngestRequest): number | undefined {
+  let fromOccurred: number | undefined;
+  if (req.occurredAt !== undefined) {
+    fromOccurred = parseStrictIsoDateToMs(req.occurredAt);
+  }
+  let fromPublished: number | undefined;
+  if (req.publishedAt !== undefined) {
+    if (typeof req.publishedAt !== "number" || !Number.isSafeInteger(req.publishedAt)) {
+      throw new RangeError("publishedAt must be a safe integer epoch timestamp in ms");
+    }
+    fromPublished = req.publishedAt;
+  }
+  if (fromOccurred !== undefined && fromPublished !== undefined && fromOccurred !== fromPublished) {
+    throw new RangeError("occurredAt and publishedAt disagree");
+  }
+  return fromOccurred ?? fromPublished;
 }
 
 function inferModality(req: IngestRequest): Modality {
@@ -276,6 +295,7 @@ export class IngestJobRunner {
     ) {
       throw new RangeError("expectedRevision must be a non-negative integer");
     }
+    const normalizedPublishedAt = resolveOccurredAtMs(req);
     if (typeof req.filePath === "string" && req.filePath.trim() !== "") {
       assertAllowedImportPath(req.filePath.trim(), runtime.allowedImportDirs);
     }
@@ -322,6 +342,9 @@ export class IngestJobRunner {
     ];
     if (normalizedDocPath !== undefined || req.expectedRevision !== undefined) {
       requestHashFields.push(normalizedDocPath, req.expectedRevision);
+    }
+    if (normalizedPublishedAt !== undefined) {
+      requestHashFields.push(`publishedAt:${normalizedPublishedAt}`);
     }
     const requestHash = sha256Hex(JSON.stringify(requestHashFields));
     const existingOpJob = cachedStmt(
@@ -445,6 +468,7 @@ export class IngestJobRunner {
 
         const normalizedDocPath =
           req.docPath !== undefined ? normalizeDocPath(req.docPath) : undefined;
+        const normalizedPublishedAt = resolveOccurredAtMs(req);
         let extracted: ConnectorExtractResult;
         if (
           modality === "agent_note" ||
@@ -465,6 +489,8 @@ export class IngestJobRunner {
             }
             docText = fileBuf.toString("utf8");
           }
+          const effectivePublishedAt =
+            normalizedPublishedAt ?? extractDocumentDateMs(docText, normalizedDocPath);
           extracted = buildLocalNotePayload({
             modality: modality === "local_doc" ? "local_doc" : "agent_note",
             title: req.title ?? normalizedDocPath ?? `Note ${req.opId}`,
@@ -472,6 +498,7 @@ export class IngestJobRunner {
             authorOrChannel: req.authorOrChannel,
             canonicalKey: normalizedDocPath ? docCanonicalKey(normalizedDocPath) : undefined,
             licenseSpdx: runtime.expectedLicenseSpdx,
+            publishedAt: effectivePublishedAt,
           });
         } else if (modality === "pdf_paper") {
           extracted = await extractPdfArtifact({
@@ -570,6 +597,11 @@ export class IngestJobRunner {
           committer,
           {
             ...extracted.data,
+            ...(normalizedPublishedAt !== undefined
+              ? { publishedAt: normalizedPublishedAt }
+              : extracted.data.publishedAt !== undefined
+                ? { publishedAt: extracted.data.publishedAt }
+                : {}),
             ...(extraMeta ? { metadata: extraMeta } : {}),
             opId: req.opId,
             scope: req.scope,

@@ -9,6 +9,7 @@ export function buildLocalNotePayload(input: {
   readonly authorOrChannel?: string | undefined;
   readonly canonicalKey?: string | undefined;
   readonly licenseSpdx?: string | undefined;
+  readonly publishedAt?: number | undefined;
 }): ConnectorExtractResult {
   const cleanText = input.text.trim();
   if (cleanText === "") {
@@ -53,6 +54,7 @@ export function buildLocalNotePayload(input: {
       ...(input.authorOrChannel ? { authorOrChannel: input.authorOrChannel } : {}),
       snapshotContent: Buffer.from(cleanText, "utf8"),
       snapshotFormat: "markdown",
+      ...(input.publishedAt !== undefined ? { publishedAt: input.publishedAt } : {}),
       ...(input.licenseSpdx ? { licenseSpdx: input.licenseSpdx } : {}),
       declaredCleanRoomTier: "owner_authored",
       items: [

@@ -47,6 +47,7 @@ interface JsonSchemaProperty {
   readonly maxLength?: number | undefined;
   readonly minimum?: number | undefined;
   readonly maximum?: number | undefined;
+  readonly maxItems?: number | undefined;
   readonly items?: { readonly type?: string | undefined } | undefined;
 }
 
@@ -129,6 +130,11 @@ function validatePropertyValue(
   if (spec.type === "array") {
     if (!Array.isArray(val)) {
       throw new RangeError(`Argument "${key}" in tool "${toolName}" must be an array`);
+    }
+    if (spec.maxItems !== undefined && val.length > spec.maxItems) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must contain at most ${spec.maxItems} items`,
+      );
     }
     const itemType = spec.items?.type;
     if (itemType === "string") {
@@ -380,7 +386,7 @@ export class StudioMcpDispatcher {
         protocolVersion: negotiatedVersion,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: true, cancel: true },
+          tasks: { list: {}, cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         instructions: STUDIO_MCP_INSTRUCTIONS,
@@ -395,7 +401,7 @@ export class StudioMcpDispatcher {
         supportedProtocolVersions: STUDIO_MCP_SUPPORTED_VERSIONS,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: true, cancel: true },
+          tasks: { list: {}, cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         principal: {
@@ -655,6 +661,7 @@ export class StudioMcpDispatcher {
           title: asOptionalString(args["title"]),
           text: typeof args["text"] === "string" ? args["text"] : undefined,
           authorOrChannel: asOptionalString(args["authorOrChannel"]),
+          occurredAt: asOptionalNonEmptyString(args["occurredAt"], "occurredAt"),
           taskContext: asOptionalString(args["taskContext"]),
           tags: asOptionalStringArray(args["tags"]),
         };
@@ -715,6 +722,51 @@ export class StudioMcpDispatcher {
         };
       }
 
+      case "kb_recall": {
+        const res = await this.hub.recall(principal, {
+          query: asString(args["query"], "query"),
+          altQueries: asOptionalStringArray(args["altQueries"]),
+          scopes: asOptionalStringArray(args["scopes"]),
+          modality: asOptionalString(args["modality"]) as
+            | "web_article"
+            | "link"
+            | "pdf_paper"
+            | "video"
+            | "github_repo"
+            | "local_doc"
+            | "agent_note"
+            | undefined,
+          freshness: asOptionalString(args["freshness"]) as "fresh_only" | "all" | undefined,
+          cleanRoomMode: asOptionalString(args["cleanRoomMode"]) as
+            | "strict_mit"
+            | "standard"
+            | "unrestricted"
+            | undefined,
+          limit: asOptionalNumber(args["limit"]),
+          maxPerArtifact: asOptionalNumber(args["maxPerArtifact"]),
+          budgetBytes: asOptionalNumber(args["budgetBytes"]),
+          explain: args["explain"] === true,
+        });
+        return {
+          xmlContent: true,
+          content: [{ type: "text", text: res.renderedXml }],
+          structuredContent: {
+            query: res.query,
+            queriesUsed: res.queriesUsed,
+            scopes: res.scopes,
+            effectiveCleanRoomMode: res.effectiveCleanRoomMode,
+            abstained: res.abstained,
+            abstainReason: res.abstainReason ?? null,
+            curatedMemories: res.curatedMemories,
+            canonicalDocs: res.canonicalDocs,
+            dossiers: res.dossiers,
+            rawEvidence: res.rawEvidence,
+            pendingCounts: res.pendingCounts,
+            ...(res.explain !== undefined ? { explain: res.explain } : {}),
+          },
+        };
+      }
+
       case "kb_search": {
         const query = asString(args["query"], "query");
         const searchRes = await this.hub.search(principal, {
@@ -762,6 +814,8 @@ export class StudioMcpDispatcher {
               trust: h.trust,
               freshnessStatus: h.freshnessStatus,
               cleanRoomTier: h.cleanRoomTier,
+              publishedAt: h.publishedAt,
+              ingestedAt: h.ingestedAt,
               escapedText: h.text,
               score: h.score,
             })),

@@ -95,6 +95,8 @@ export interface IngestRequest {
   readonly title?: string | undefined;
   readonly text?: string | undefined;
   readonly authorOrChannel?: string | undefined;
+  readonly occurredAt?: string | undefined;
+  readonly publishedAt?: number | undefined;
   readonly whySaved: string;
   readonly taskContext?: string | undefined;
   readonly tags?: readonly string[] | undefined;

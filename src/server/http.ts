@@ -17,6 +17,7 @@ import {
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
+import { parseStrictIsoDateToMs } from "../docs/date.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
@@ -968,6 +969,15 @@ export async function startStudioHttpServer(
           rawBytesBase64: trimmedString(body, "rawBytesBase64"),
           title: trimmedString(body, "title"),
           text: typeof body["text"] === "string" ? body["text"] : undefined,
+          occurredAt:
+            body["occurredAt"] === undefined
+              ? undefined
+              : (() => {
+                  const raw = trimmedString(body, "occurredAt");
+                  if (!raw) throw new RangeError("occurredAt must be a non-empty string");
+                  parseStrictIsoDateToMs(raw);
+                  return raw;
+                })(),
           whySaved: String(body["whySaved"] ?? ""),
           taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
           tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
@@ -1026,6 +1036,37 @@ export async function startStudioHttpServer(
           limit: typeof body["limit"] === "number" ? body["limit"] : 15,
         });
         replyJson(200, searchRes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/recall") {
+        const body = await readJsonBody(req);
+        if (body["altQueries"] !== undefined && !Array.isArray(body["altQueries"])) {
+          throw new RangeError("altQueries must be an array of strings");
+        }
+        if (body["explain"] !== undefined && typeof body["explain"] !== "boolean") {
+          throw new RangeError("explain must be a boolean");
+        }
+        const recallRes = await options.hub.recall(principal, {
+          query: typeof body["query"] === "string" ? body["query"] : "",
+          altQueries: body["altQueries"] as string[] | undefined,
+          scopes: Array.isArray(body["scopes"]) ? (body["scopes"] as string[]) : undefined,
+          modality:
+            typeof body["modality"] === "string" && body["modality"]
+              ? (body["modality"] as never)
+              : undefined,
+          freshness: body["freshness"] === "fresh_only" ? "fresh_only" : "all",
+          cleanRoomMode:
+            typeof body["cleanRoomMode"] === "string" && body["cleanRoomMode"]
+              ? (body["cleanRoomMode"] as never)
+              : undefined,
+          limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+          maxPerArtifact:
+            typeof body["maxPerArtifact"] === "number" ? body["maxPerArtifact"] : undefined,
+          budgetBytes: typeof body["budgetBytes"] === "number" ? body["budgetBytes"] : undefined,
+          explain: body["explain"] === true,
+        });
+        replyJson(200, recallRes);
         return;
       }
 

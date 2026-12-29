@@ -8,8 +8,10 @@ import { promisify } from "node:util";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
 import { assertValidWhySaved, StudioHub } from "../db/hub.js";
+import { parseStrictIsoDateToMs } from "../docs/date.js";
 import { normalizeDocPath } from "../docs/path.js";
 import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../docs/sync.js";
+import { runMeetingsRecallEval } from "../eval/meetings-recall.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
@@ -121,7 +123,7 @@ Comandos:
                                                Inicia servidor HTTP/SSE/MCP/UI (127.0.0.1)
   mcp [--scope research/global] [--use-relembra | --db ...]
                                                Executa transporte MCP 2026-07-28 via stdio
-  add [--url u | --text t | --file f] --why .. [--path p] [--expected-rev n] [--draft]
+  add [--url u | --text t | --file f] --why .. [--path p] [--expected-rev n] [--date ISO] [--draft]
                                                Captura artefato, documento vivo ou rascunho
   doc list [--scope s] [--prefix p]            Lista documentos vivos
   doc put --path p (--file f | --text t) --why .. [--expected-rev n]
@@ -142,10 +144,14 @@ Comandos:
                                                Importa pasta .md/.txt de forma idempotente
   supersede <memoryId> <texto> [--pinned]      Substitui memória curada ativa na Camada 3
   search <query> [--scope s] [--limit 10]      Busca lexical isolada com citações exatas
+  recall <query> [--alt q ...] [--scope s] [--budget 9500] [--explain] [--json]
+                                               Busca unificada nas 3 camadas em passe único
+  explain <query> [--alt q ...] [--scope s] [--json]
+                                               Diagnostica recall apenas nos escopos autorizados
   brief <topic> [--scope s] [--budget 9500]    Compila bloco <knowledge_brief> XML CaMeL
   refresh <artifactId>                         Verifica upstream (ETag / git ls-remote)
   purge <artifactId> [--confirm TOKEN]         Planeja ou executa apagamento em 4 estados
-  eval [--json]                                Executa suíte de 40 perguntas × 13 categorias
+  eval [--suite default|meetings|all] [--json] Executa suíte de avaliação determinística
   doctor [--use-relembra | --db ...]           Verifica integridade SQLite/FTS5/PRAGMAs
   mcp-config [--port 4318]                     Imprime snippets copiáveis (Claude/Codex/mncode)
 
@@ -218,7 +224,18 @@ async function main(): Promise<void> {
   }
   if (
     gitScope &&
-    !["add", "search", "brief", "mcp", "mcp-config", "doc", "export", "import-dir"].includes(cmd)
+    ![
+      "add",
+      "search",
+      "recall",
+      "explain",
+      "brief",
+      "mcp",
+      "mcp-config",
+      "doc",
+      "export",
+      "import-dir",
+    ].includes(cmd)
   ) {
     throw new Error("Este comando não aceita --git-scope");
   }
@@ -294,6 +311,7 @@ async function main(): Promise<void> {
         const title = flag("title");
         const docPathRaw = flag("path");
         const expectedRevRaw = flag("expected-rev");
+        const occurredAtRaw = flag("date");
         const asDraft = hasFlag("draft");
         const whySaved = flag("why") ?? flag("why-saved");
         const modality = flag("modality") as Modality | undefined;
@@ -301,6 +319,9 @@ async function main(): Promise<void> {
           throw new Error("--why <motivo >= 12 chars> is required");
         }
         assertValidWhySaved(whySaved);
+        if (occurredAtRaw !== undefined) {
+          parseStrictIsoDateToMs(occurredAtRaw);
+        }
         const docPath = docPathRaw !== undefined ? normalizeDocPath(docPathRaw) : undefined;
         if (docPath !== undefined && url?.trim()) {
           throw new RangeError("docPath cannot be combined with url");
@@ -358,6 +379,7 @@ async function main(): Promise<void> {
           filePath,
           title,
           text,
+          ...(occurredAtRaw !== undefined ? { occurredAt: occurredAtRaw } : {}),
           whySaved,
         });
         console.log(JSON.stringify(res, null, 2));
@@ -617,6 +639,50 @@ async function main(): Promise<void> {
         return;
       }
 
+      case "recall":
+      case "explain": {
+        const query = argv[1];
+        if (!query?.trim()) throw new Error(`${cmd} <query> requires query string`);
+        if (query.length > 1000) throw new RangeError("query must be at most 1000 characters");
+        const altQueries = options.flags("alt");
+        if (altQueries.length > 3) {
+          throw new RangeError("at most 3 --alt query variants are allowed");
+        }
+        for (const alt of altQueries) {
+          if (alt.trim() === "" || alt.length > 1000) {
+            throw new RangeError("each --alt query must be a non-empty string <= 1000 chars");
+          }
+        }
+        const budgetRaw = flag("budget");
+        const budgetBytes = budgetRaw === undefined ? 9500 : Number(budgetRaw);
+        if (!Number.isSafeInteger(budgetBytes) || budgetBytes < 256 || budgetBytes > 1_000_000) {
+          throw new RangeError("--budget must be an integer between 256 and 1000000");
+        }
+        const limitRaw = flag("limit");
+        const limit = limitRaw === undefined ? 10 : Number(limitRaw);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+          throw new RangeError("--limit must be an integer between 1 and 50");
+        }
+        const wantExplain = cmd === "explain" || hasFlag("explain");
+        const { hub, owner, searchScopes } = openStore();
+        const res = await hub.recall(owner, {
+          query,
+          ...(altQueries.length > 0 ? { altQueries } : {}),
+          scopes: searchScopes,
+          limit,
+          budgetBytes,
+          explain: wantExplain,
+        });
+        if (cmd === "explain" || hasFlag("json")) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (wantExplain) {
+          console.log(`${res.renderedXml}\n\n${JSON.stringify(res.explain, null, 2)}`);
+        } else {
+          console.log(res.renderedXml);
+        }
+        return;
+      }
+
       case "brief": {
         const topic = argv[1];
         if (!topic?.trim()) throw new Error("brief <topic> requires topic string");
@@ -665,9 +731,26 @@ async function main(): Promise<void> {
       }
 
       case "eval": {
+        const suite = flag("suite") ?? "default";
+        if (suite !== "default" && suite !== "meetings" && suite !== "all") {
+          throw new RangeError("--suite must be one of: default, meetings, all");
+        }
+        if (suite === "meetings") {
+          const meetings = await runMeetingsRecallEval();
+          console.log(JSON.stringify(meetings, null, 2));
+          if (!meetings.passed) process.exitCode = 1;
+          return;
+        }
         const { hub, owner } = openStore();
-        const report = await runStudioEvalSuite(hub, owner);
-        console.log(JSON.stringify(report, null, 2));
+        if (suite === "default") {
+          const report = await runStudioEvalSuite(hub, owner);
+          console.log(JSON.stringify(report, null, 2));
+          return;
+        }
+        const defaultReport = await runStudioEvalSuite(hub, owner);
+        const meetingsReport = await runMeetingsRecallEval();
+        console.log(JSON.stringify({ default: defaultReport, meetings: meetingsReport }, null, 2));
+        if (!meetingsReport.passed) process.exitCode = 1;
         return;
       }
 

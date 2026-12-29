@@ -1706,7 +1706,7 @@ describe("Relembra Studio v0.8.0: Living Documents, Diffs, Drafts, Rollback & Ma
             }[];
           }
         ).tools;
-        expect(tools.length).toBe(16);
+        expect(tools.length).toBe(17);
         for (const t of tools) {
           expect(t.inputSchema.additionalProperties).toBe(false);
         }

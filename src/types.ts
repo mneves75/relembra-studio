@@ -175,6 +175,8 @@ export interface SpanHit {
   readonly citation: string;
   readonly text: string;
   readonly score: number;
+  readonly publishedAt: number | null;
+  readonly ingestedAt: number;
 }
 
 export interface SearchResult {
@@ -185,6 +187,91 @@ export interface SearchResult {
   readonly abstainReason?: string | undefined;
   readonly hits: readonly SpanHit[];
   readonly nearMisses: readonly SpanHit[];
+}
+
+export interface RecallInput {
+  readonly query: string;
+  readonly altQueries?: readonly string[] | undefined;
+  readonly scopes?: readonly string[] | undefined;
+  readonly modality?: Modality | undefined;
+  readonly freshness?: "fresh_only" | "all" | undefined;
+  readonly cleanRoomMode?: CleanRoomMode | undefined;
+  readonly limit?: number | undefined;
+  readonly maxPerArtifact?: number | undefined;
+  readonly budgetBytes?: number | undefined;
+  readonly explain?: boolean | undefined;
+}
+
+export interface RecallMemoryHit {
+  readonly id: string;
+  readonly scope: string;
+  readonly text: string;
+  readonly revision: number;
+  readonly trust: Trust;
+  readonly pinned: boolean;
+  readonly at: string;
+  readonly seq: number;
+  readonly score: number;
+}
+
+export interface RecallDossierHit {
+  readonly id: string;
+  readonly scope: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly status: "fresh";
+  readonly updatedAt: number;
+  readonly excerpt: string;
+  readonly score: number;
+}
+
+export interface RecallPendingCounts {
+  readonly openDrafts: number;
+  readonly proposedFacts: number;
+}
+
+export interface RecallExplainNearMiss {
+  readonly spanId: string;
+  readonly artifactId: string;
+  readonly scope: string;
+  readonly citation: string;
+  readonly score: number;
+  readonly publishedAt: number | null;
+  readonly ingestedAt: number;
+  readonly reason: "below_min_score" | "no_lexical_overlap" | "empty_query";
+}
+
+export interface RecallExplain {
+  readonly authorizedScopes: readonly string[];
+  readonly effectiveCleanRoomMode: CleanRoomMode;
+  readonly queriesEvaluated: readonly {
+    readonly query: string;
+    readonly tokens: readonly string[];
+  }[];
+  readonly layer3WakeStatus: readonly {
+    readonly memoryId: string;
+    readonly scope: string;
+    readonly status: "in_wake" | "evicted_to_index";
+  }[];
+  readonly authorizedNearMisses: readonly RecallExplainNearMiss[];
+  readonly pendingCounts: RecallPendingCounts;
+  readonly suggestedActions: readonly string[];
+}
+
+export interface RecallResult {
+  readonly query: string;
+  readonly queriesUsed: readonly string[];
+  readonly scopes: readonly string[];
+  readonly effectiveCleanRoomMode: CleanRoomMode;
+  readonly abstained: boolean;
+  readonly abstainReason?: string | undefined;
+  readonly curatedMemories: readonly RecallMemoryHit[];
+  readonly canonicalDocs: readonly SpanHit[];
+  readonly dossiers: readonly RecallDossierHit[];
+  readonly rawEvidence: readonly SpanHit[];
+  readonly pendingCounts: RecallPendingCounts;
+  readonly renderedXml: string;
+  readonly explain?: RecallExplain | undefined;
 }
 
 export interface DossierClaimInput {
