@@ -671,6 +671,14 @@ export class StudioHub {
   ): StoredCapture {
     this.requireWritableScope(principal, input.scope);
     const whySaved = assertValidWhySaved(input.whySaved);
+    if (
+      input.publishedAt !== undefined &&
+      (typeof input.publishedAt !== "number" ||
+        !Number.isSafeInteger(input.publishedAt) ||
+        !Number.isFinite(new Date(input.publishedAt).getTime()))
+    ) {
+      throw new RangeError("publishedAt must be a valid epoch timestamp in ms");
+    }
     const now = this.clock.now();
     const { licenseSpdx, cleanRoomTier } = resolveSpdxAndTier(
       input.licenseSpdx,
@@ -998,7 +1006,7 @@ export class StudioHub {
               safeAuthor ?? null,
               input.canonicalUrl ?? null,
               input.repoCommitSha ?? null,
-              input.publishedAt ?? now,
+              input.publishedAt ?? null,
               now,
               subItem.text,
               subItem.contextHeader ?? safeTitle,
@@ -1480,7 +1488,7 @@ export class StudioHub {
            COALESCE(a.title, a.canonical_key) AS title,
            a.canonical_url,
            a.canonical_key,
-           ${input.asOf !== undefined ? "CASE WHEN i.sent_at <> i.ingested_at THEN i.sent_at ELSE NULL END" : "a.published_at"} AS published_at,
+           ${input.asOf !== undefined ? "i.sent_at" : "a.published_at"} AS published_at,
            a.repo_full_name,
            i.git_commit_sha AS repo_commit_sha,
            COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1871,36 +1879,8 @@ export class StudioHub {
     const queriesUsed = layer1.queriesUsed;
     const activeQueries = layer1.queriesEvaluated.filter((q) => q.tokens.length > 0);
 
-    // Layer 3: curated relembra memories strictly within authorized scopes, filtered by
-    // memory_citation_bridge clean-room eligibility, sorted trust-first BEFORE truncation.
-    type RelembraFindMemory = Awaited<ReturnType<typeof this.relembra.find>>[number]["memory"];
-    const memoryMap = new Map<string, RelembraFindMemory>();
-    const memoryRrf = new Map<string, number>();
-    const memoryBestBm25 = new Map<string, number>();
-    if (scopes.length > 0 && activeQueries.length > 0) {
-      for (const aq of activeQueries) {
-        const safeQ = aq.query.slice(0, 1000);
-        for (const sc of scopes) {
-          const found = await this.relembra.find(principal, {
-            query: safeQ,
-            scope: sc,
-            limit: 100,
-          });
-          for (const [idx, entry] of found.entries()) {
-            const mem = entry.memory;
-            if (mem.status !== "live") continue;
-            memoryMap.set(mem.id, mem);
-            const rrfAdd = 1 / (RRF_K + idx + 1);
-            memoryRrf.set(mem.id, (memoryRrf.get(mem.id) ?? 0) + rrfAdd);
-            const prevBest = memoryBestBm25.get(mem.id);
-            if (prevBest === undefined || entry.score > prevBest) {
-              memoryBestBm25.set(mem.id, entry.score);
-            }
-          }
-        }
-      }
-    }
-
+    // Layer 3: load all live memories in authorized scopes, filter clean-room (bridge + pending
+    // promotion ledger) BEFORE computing BM25/RRF scores, and apply trust ordering BEFORE truncation.
     const isSourceItemEligible = (
       itemId: string | null,
       row:
@@ -1935,6 +1915,48 @@ export class StudioHub {
        LEFT JOIN artifact a ON a.id = i.artifact_id
        WHERE mcb.relembra_memory_id = ? AND mcb.relembra_scope = ? AND mcb.redacted_at IS NULL`,
     );
+    const sourceItemByIdStmt = cachedStmt(
+      this.db,
+      `SELECT i.id AS item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+              a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+       FROM item i
+       LEFT JOIN artifact a ON a.id = i.artifact_id
+       WHERE i.id = ?`,
+    );
+
+    const pendingPromoItemByOpKey = new Map<string, string>();
+    if (scopes.length > 0) {
+      const ph = scopes.map(() => "?").join(", ");
+      const pendingRows = this.db
+        .prepare(
+          `SELECT scope, proof_json
+           FROM deletion_ledger
+           WHERE scope IN (${ph}) AND reason = 'pending_fact_promotion' AND status = 'running'`,
+        )
+        .all(...scopes) as { readonly scope: string; readonly proof_json: string | null }[];
+      for (const row of pendingRows) {
+        if (!row.proof_json) continue;
+        try {
+          const parsed = JSON.parse(row.proof_json) as { opId?: unknown; itemId?: unknown };
+          if (typeof parsed.opId === "string" && typeof parsed.itemId === "string") {
+            pendingPromoItemByOpKey.set(`${row.scope}\0${parsed.opId}`, parsed.itemId);
+          }
+        } catch {
+          // Malformed ledger entry cannot grant visibility.
+        }
+      }
+    }
+
+    type RelembraLiveMemory = Awaited<ReturnType<typeof this.relembra.recall>>[number];
+    const memoryMap = new Map<string, RelembraLiveMemory>();
+    if (scopes.length > 0 && activeQueries.length > 0) {
+      for (const sc of scopes) {
+        const recalled = await this.relembra.recall(principal, { scope: sc, limit: 100_000 });
+        for (const mem of recalled) {
+          if (mem.status === "live") memoryMap.set(mem.id, mem);
+        }
+      }
+    }
 
     const eligibleMemories = [...memoryMap.values()].filter((mem) => {
       const bridges = bridgeCheckStmt.all(mem.id, mem.scope) as {
@@ -1946,10 +1968,84 @@ export class StudioHub {
         readonly kind: ItemKind | null;
         readonly clean_room_tier: CleanRoomTier | null;
       }[];
-      return bridges.every((b) => isSourceItemEligible(b.item_id, b));
+      if (!bridges.every((b) => isSourceItemEligible(b.item_id, b))) return false;
+      const pendingItemId = pendingPromoItemByOpKey.get(
+        `${mem.scope}\0${mem.revision.provenance.opId}`,
+      );
+      if (pendingItemId !== undefined) {
+        const srcRow = sourceItemByIdStmt.get(pendingItemId) as
+          | {
+              readonly item_id: string;
+              readonly deleted_at: number | null;
+              readonly art_id: string | null;
+              readonly art_deleted_at: number | null;
+              readonly modality: Modality | null;
+              readonly kind: ItemKind | null;
+              readonly clean_room_tier: CleanRoomTier | null;
+            }
+          | undefined;
+        if (!isSourceItemEligible(pendingItemId, srcRow)) return false;
+      }
+      return true;
     });
 
+    const memScoreMap = new Map<string, number>();
+    if (eligibleMemories.length > 0 && activeQueries.length > 0) {
+      const mDocs = eligibleMemories.map((mem) => {
+        const dt = documentTerms(mem.revision.text);
+        const exact = new Map<string, number>();
+        const stems = new Map<string, number>();
+        for (const [k, v] of dt.exact) exact.set(k, v.kept || v.all);
+        for (const [k, v] of dt.stems) stems.set(k, v.kept || v.all);
+        return { mem, dl: Math.max(1, dt.lengthKept || dt.lengthAll), exact, stems };
+      });
+      const mn = mDocs.length;
+      const mAvgdl = mDocs.reduce((s, d) => s + d.dl, 0) / mn;
+      for (const aq of activeQueries) {
+        const qp = aq.tokens.map((t) => {
+          const dt = documentTerms(t);
+          const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
+          const stem = [...dt.stems.keys()][0] ?? exact;
+          return { exact, stem };
+        });
+        const idfExact = qp.map((q) => {
+          const df = mDocs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+          return Math.log(1 + (mn - df + 0.5) / (df + 0.5));
+        });
+        const idfStem = qp.map((q) => {
+          const df = mDocs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+          return Math.log(1 + (mn - df + 0.5) / (df + 0.5));
+        });
+        const hitsForQ: { mem: RelembraLiveMemory; score: number }[] = [];
+        for (const d of mDocs) {
+          const norm = K1 * (1 - B + (B * d.dl) / mAvgdl);
+          let s = 0;
+          for (let i = 0; i < qp.length; i++) {
+            const q = qp[i] as { exact: string; stem: string };
+            const ef = d.exact.get(q.exact) ?? 0;
+            if (ef > 0) {
+              s += ((idfExact[i] as number) * ef * (K1 + 1)) / (ef + norm);
+            } else {
+              const sf = d.stems.get(q.stem) ?? 0;
+              if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
+            }
+          }
+          if (s > 0) hitsForQ.push({ mem: d.mem, score: s });
+        }
+        hitsForQ.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (b.mem.seq !== a.mem.seq) return b.mem.seq - a.mem.seq;
+          return a.mem.id < b.mem.id ? -1 : 1;
+        });
+        for (const [idx, h] of hitsForQ.entries()) {
+          const add = activeQueries.length > 1 ? 1 / (RRF_K + idx + 1) : h.score;
+          memScoreMap.set(h.mem.id, (memScoreMap.get(h.mem.id) ?? 0) + add);
+        }
+      }
+    }
+
     const rankedMemories = eligibleMemories
+      .filter((mem) => (memScoreMap.get(mem.id) ?? 0) > 0)
       .map((mem) => ({
         hit: {
           id: mem.id,
@@ -1959,10 +2055,7 @@ export class StudioHub {
           trust: mem.revision.provenance.trust,
           pinned: mem.pinned,
           at: formatIsoDateUtc(mem.revision.at) ?? "",
-          score:
-            activeQueries.length > 1
-              ? (memoryRrf.get(mem.id) ?? 0)
-              : (memoryBestBm25.get(mem.id) ?? 0),
+          score: memScoreMap.get(mem.id) ?? 0,
         } satisfies RecallMemoryHit,
         seq: mem.seq,
       }))
@@ -2302,6 +2395,37 @@ export class StudioHub {
       return dec.allow === true ? dec.text : undefined;
     };
 
+    const filterSpan = async (h: SpanHit): Promise<SpanHit | undefined> => {
+      const safeText = await filterText(h.text);
+      const safeTitle = await filterText(h.title);
+      const safeCitation = await filterText(h.citation);
+      if (safeText === undefined || safeTitle === undefined || safeCitation === undefined) {
+        return undefined;
+      }
+      const safeSection = h.sectionPath === null ? null : await filterText(h.sectionPath);
+      const safeFile = h.filePath === null ? null : await filterText(h.filePath);
+      const safeSymbol = h.symbolName === null ? null : await filterText(h.symbolName);
+      const safeUrl = h.canonicalUrl === null ? null : await filterText(h.canonicalUrl);
+      if (
+        (h.sectionPath !== null && safeSection === undefined) ||
+        (h.filePath !== null && safeFile === undefined) ||
+        (h.symbolName !== null && safeSymbol === undefined) ||
+        (h.canonicalUrl !== null && safeUrl === undefined)
+      ) {
+        return undefined;
+      }
+      return {
+        ...h,
+        text: safeText,
+        title: safeTitle,
+        citation: safeCitation,
+        sectionPath: safeSection ?? null,
+        filePath: safeFile ?? null,
+        symbolName: safeSymbol ?? null,
+        canonicalUrl: safeUrl ?? null,
+      };
+    };
+
     const filteredMemories: RecallMemoryHit[] = [];
     for (const m of data.curatedMemories) {
       const safeText = await filterText(m.text);
@@ -2309,8 +2433,8 @@ export class StudioHub {
     }
     const filteredDocs: SpanHit[] = [];
     for (const h of data.canonicalDocs) {
-      const safeText = await filterText(h.text);
-      if (safeText !== undefined) filteredDocs.push({ ...h, text: safeText });
+      const safe = await filterSpan(h);
+      if (safe !== undefined) filteredDocs.push(safe);
     }
     const filteredDossiers: RecallDossierHit[] = [];
     for (const d of data.dossiers) {
@@ -2322,8 +2446,8 @@ export class StudioHub {
     }
     const filteredRaw: SpanHit[] = [];
     for (const h of data.rawEvidence) {
-      const safeText = await filterText(h.text);
-      if (safeText !== undefined) filteredRaw.push({ ...h, text: safeText });
+      const safe = await filterSpan(h);
+      if (safe !== undefined) filteredRaw.push(safe);
     }
 
     const memLines = filteredMemories.map(
@@ -2379,18 +2503,30 @@ export class StudioHub {
       return parts.join("\n");
     };
 
-    const tryRender = async (raw: string): Promise<string | undefined> => {
+    const tryRender = async (
+      raw: string,
+    ): Promise<{ readonly text: string; readonly modified: boolean } | undefined> => {
       const dec = await egress(raw, egressPrincipal);
       if (dec.allow !== true) throw new EgressDeniedError(String(dec.reason));
-      return utf8Bytes(dec.text) <= budgetBytes ? dec.text : undefined;
+      if (utf8Bytes(dec.text) > budgetBytes) return undefined;
+      return { text: dec.text, modified: dec.text !== raw };
     };
 
     const full = await tryRender(
       buildXml(memLines.length, docLines.length, dosLines.length, rawLines.length, true),
     );
     if (full !== undefined) {
+      if (full.modified) {
+        return {
+          xml: full.text,
+          curatedMemories: [],
+          canonicalDocs: [],
+          dossiers: [],
+          rawEvidence: [],
+        };
+      }
       return {
-        xml: full,
+        xml: full.text,
         curatedMemories: filteredMemories,
         canonicalDocs: filteredDocs,
         dossiers: filteredDossiers,
@@ -2435,8 +2571,17 @@ export class StudioHub {
       const withPending = await tryRender(buildXml(mCount, dCount, dosCount, rCount, true));
       if (withPending !== undefined) best = withPending;
     }
+    if (best.modified) {
+      return {
+        xml: best.text,
+        curatedMemories: [],
+        canonicalDocs: [],
+        dossiers: [],
+        rawEvidence: [],
+      };
+    }
     return {
-      xml: best,
+      xml: best.text,
       curatedMemories: filteredMemories.slice(0, mCount),
       canonicalDocs: filteredDocs.slice(0, dCount),
       dossiers: filteredDossiers.slice(0, dosCount),
@@ -4870,6 +5015,7 @@ export class StudioHub {
     readonly itemMeta: Record<string, unknown>;
     readonly opId: string;
     readonly now: number;
+    readonly publishedAt?: number | null | undefined;
     readonly createdEnvIds: string[];
     readonly retireDraft?: {
       readonly draftItemId: string;
@@ -4938,7 +5084,7 @@ export class StudioHub {
         `${input.canonicalKey}:${input.itemKind}:${newItemId}`,
         input.itemKind,
         input.principal.id,
-        input.now,
+        input.publishedAt ?? null,
         input.now,
         input.text,
         input.title,
@@ -4986,13 +5132,14 @@ export class StudioHub {
     this.db
       .prepare(
         `UPDATE artifact
-         SET title = ?, last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
+         SET title = ?, published_at = ?, last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
              snapshot_envelope_id = ?, snapshot_sha256 = ?, snapshot_format = 'markdown',
              current_item_id = ?, trust = ?
          WHERE id = ?`,
       )
       .run(
         input.title,
+        input.publishedAt ?? null,
         input.now,
         input.now,
         envId,
@@ -5867,6 +6014,7 @@ export class StudioHub {
           itemMeta: publishedMeta,
           opId,
           now,
+          publishedAt: null,
           createdEnvIds,
           retireDraft: {
             draftItemId: input.draftItemId,
@@ -6094,6 +6242,7 @@ export class StudioHub {
           itemMeta: meta,
           opId,
           now,
+          publishedAt: (targetRow["sent_at"] as number | null) ?? null,
           createdEnvIds,
         });
 

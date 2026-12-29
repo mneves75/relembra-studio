@@ -8,7 +8,11 @@ import { IngestJobRunner } from "../src/connectors/runner.js";
 import { chunkStructuredMarkdown, sha256Hex } from "../src/db/chunker.js";
 import { openStudioDatabase } from "../src/db/database.js";
 import { StudioHub } from "../src/db/hub.js";
-import { extractDocumentDateMs, parseStrictIsoDateToMs } from "../src/docs/date.js";
+import {
+  extractDocumentDateMs,
+  formatIsoDateUtc,
+  parseStrictIsoDateToMs,
+} from "../src/docs/date.js";
 import { importDirectoryToStudio } from "../src/docs/sync.js";
 import { runMeetingsRecallEval } from "../src/eval/meetings-recall.js";
 import { StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
@@ -761,6 +765,256 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
         } finally {
           await srv.close();
         }
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("round 2 regressions: pending promotion guard, trust order past 100, BM25 clean-room independence, egress metadata/frame parity, asOf same-ms dates, publish/rollback dates", async () => {
+    // formatIsoDateUtc never throws on out-of-range integer.
+    expect(formatIsoDateUtc(Number.MAX_SAFE_INTEGER)).toBeNull();
+
+    const dir = mkdtempSync(join(tmpdir(), "rst-r2-reg-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({
+          studioDb,
+          defaultEgressFilter: (text) => {
+            if (text.includes("DROP_TITLE_SECRET")) {
+              return { allow: false, reason: "title_blocked" };
+            }
+            if (text.includes("FRAME_ONLY_REDACT")) {
+              // Frame-level rule (only triggers on assembled <recall_result> XML)
+              if (text.startsWith("<recall_result>")) {
+                return { allow: true, text: text.replaceAll("FRAME_ONLY_REDACT", "[FRAME_MASK]") };
+              }
+            }
+            return { allow: true, text };
+          },
+        });
+        const runner = new IngestJobRunner({ hub });
+        const owner = makePrincipal("owner-r2", ["sales/r2"], { owner: true });
+        const strictAgent = makePrincipal("agent-r2", ["sales/r2"], {
+          cleanRoomMode: "strict_mit",
+        });
+
+        // Direct hub.ingestExtractedArtifact rejects out-of-range safe int.
+        expect(() =>
+          hub.ingestExtractedArtifact(owner, {
+            scope: "sales/r2",
+            opId: "r2-bad-ms",
+            modality: "agent_note",
+            canonicalKey: "agent_note:r2-bad-ms",
+            rawSubmittedRef: "note:r2-bad-ms",
+            title: "Bad MS",
+            publishedAt: Number.MAX_SAFE_INTEGER,
+            whySaved: "Validar rejeição de publishedAt inválido na API direta",
+            extractorUsed: "inline_note",
+            ssrfPolicyOk: false,
+            items: [
+              {
+                itemKind: "agent_note",
+                text: "texto",
+                spans: chunkStructuredMarkdown({ title: "Bad MS", text: "texto" }),
+              },
+            ],
+          }),
+        ).toThrow(RangeError);
+
+        // Unbridged promoted memory matching running pending_fact_promotion pointing to GPL item.
+        const gplDoc = hub.ingestExtractedArtifact(owner, {
+          scope: "sales/r2",
+          opId: "r2-gpl",
+          modality: "local_doc",
+          canonicalKey: "doc:vendor/r2-gpl.md",
+          rawSubmittedRef: "file:///vendor/r2-gpl.md",
+          title: "R2 GPL",
+          licenseSpdx: "GPL-3.0-only",
+          declaredCleanRoomTier: "strong_copyleft",
+          whySaved: "Criar fonte GPL para teste de promoção pendente",
+          extractorUsed: "manual_upload",
+          ssrfPolicyOk: false,
+          items: [
+            {
+              itemKind: "project_doc",
+              text: "R2 GPL source",
+              spans: chunkStructuredMarkdown({ title: "R2 GPL", text: "R2 GPL source" }),
+            },
+          ],
+        });
+        const gplItem = hub.zoomArtifactOrSpan(owner, { artifactId: gplDoc.artifact.id }).spans[0];
+        if (!gplItem) throw new Error("expected gpl item");
+        const orphanOpId = "prom_r2_pending_1";
+        studioDb.db
+          .prepare(
+            "INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json) VALUES (?, 'sales/r2', ?, 'pending_fact_promotion', 'running', ?)",
+          )
+          .run(
+            orphanOpId,
+            Date.now(),
+            JSON.stringify({ opId: orphanOpId, itemId: gplItem.itemId }),
+          );
+        await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          opId: orphanOpId,
+          text: "ORPHAN_GPL_PENDING preço omega",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+
+        // Baseline score for a normal direct memory without blocked memory influencing IDF.
+        await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          opId: "r2-safe-omega",
+          text: "Preço omega oficial R$ 500",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        const scoreBefore = (
+          await hub.recall(strictAgent, { query: "preço omega", scopes: ["sales/r2"] })
+        ).curatedMemories.find((m) => m.text.includes("R$ 500"))?.score;
+
+        // Add another GPL-bridged memory mentioning omega — must NOT change scoreBefore.
+        const gplMem = await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          opId: "r2-gpl-bridged",
+          text: "preço omega preço omega GPL_BRIDGED_HIDDEN",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        const gplFact = hub.proposeFactCandidate(owner, {
+          scope: "sales/r2",
+          itemId: gplItem.itemId,
+          spanId: gplItem.spanId,
+          proposedText: "GPL bridged omega fact",
+        });
+        studioDb.db
+          .prepare(
+            `INSERT INTO memory_citation_bridge(
+               id, relembra_memory_id, relembra_scope, relembra_revision, fact_id, item_id, span_id, promoted_by, promoted_at
+             ) VALUES ('mcb_r2_1', ?, 'sales/r2', 1, ?, ?, ?, 'owner-r2', ?)`,
+          )
+          .run(gplMem.id, gplFact.id, gplItem.itemId, gplItem.spanId, Date.now());
+
+        const r2Res = await hub.recall(strictAgent, { query: "preço omega", scopes: ["sales/r2"] });
+        expect(JSON.stringify(r2Res)).not.toContain("ORPHAN_GPL_PENDING");
+        expect(JSON.stringify(r2Res)).not.toContain("GPL_BRIDGED_HIDDEN");
+        expect(r2Res.curatedMemories.find((m) => m.text.includes("R$ 500"))?.score).toBe(
+          scoreBefore,
+        );
+
+        // 105 stronger agent memories must NOT push an owner memory out of trust-first top results.
+        for (let i = 0; i < 105; i++) {
+          await hub.relembra.note(strictAgent, {
+            scope: "sales/r2",
+            opId: `r2-ag-${i}`,
+            text: `deltafee deltafee deltafee agente ${i}`,
+            provenance: { ...strictAgent.provenance, trust: "agent" },
+          });
+        }
+        await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          opId: "r2-own-delta",
+          text: "Valor deltafee aprovado R$ 777",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        const trustRes = await hub.recall(strictAgent, {
+          query: "deltafee",
+          scopes: ["sales/r2"],
+          limit: 3,
+        });
+        expect(trustRes.curatedMemories[0]?.trust).toBe("owner");
+        expect(trustRes.curatedMemories[0]?.text).toContain("R$ 777");
+
+        // Egress drops span when its title is denied; frame-only redaction clears divergent arrays.
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r2-drop-title",
+          modality: "agent_note",
+          title: "DROP_TITLE_SECRET",
+          text: "conteudo zeta visivel",
+          whySaved: "Testar bloqueio de metadata title pelo egress",
+        });
+        const titleRes = await hub.recall(strictAgent, { query: "zeta", scopes: ["sales/r2"] });
+        expect(titleRes.rawEvidence.length).toBe(0);
+
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r2-frame-redact",
+          modality: "agent_note",
+          title: "Frame Test",
+          text: "sigma FRAME_ONLY_REDACT",
+          whySaved: "Testar paridade quando egress altera apenas o XML final",
+        });
+        const frameRes = await hub.recall(strictAgent, { query: "sigma", scopes: ["sales/r2"] });
+        expect(frameRes.renderedXml).toContain("[FRAME_MASK]");
+        expect(frameRes.rawEvidence.length).toBe(0);
+
+        // Publish undated draft clears stale published_at; rollback restores dated revision's sent_at.
+        const datedDoc = await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r2-doc-v1",
+          modality: "local_doc",
+          docPath: "comercial/rev.md",
+          occurredAt: "2026-12-05",
+          title: "Doc Rev",
+          text: "# Rev 1\n\nVersão datada inicial.\n",
+          whySaved: "Testar limpeza de data no publish e restauração no rollback",
+        });
+        const draft = hub.proposeDocumentDraft(owner, {
+          scope: "sales/r2",
+          docPath: "comercial/rev.md",
+          text: "# Rev 2\n\nVersão sem data via rascunho.\n",
+          whySaved: "Publicar rascunho sem data para testar limpeza",
+          expectedRevision: 1,
+          opId: "r2-draft-v2",
+        });
+        const published = hub.publishDocumentDraft(owner, { draftItemId: draft.draft.itemId });
+        expect(published.artifact.publishedAt).toBeNull();
+        const rolled = hub.rollbackArtifactRevision(owner, {
+          artifactId: datedDoc.artifact?.id,
+          toRevision: 1,
+          whySaved: "Restaurar revisão 1 datada e conferir publishedAt",
+        });
+        expect(rolled.artifact.publishedAt).toBe(Date.UTC(2026, 11, 5));
+
+        // asOf preserves explicit publishedAt even when equal to ingested_at.
+        const sameClock = Date.now();
+        const exactHub = new StudioHub({
+          studioDb,
+          clock: { now: () => sameClock },
+        });
+        exactHub.ingestExtractedArtifact(owner, {
+          scope: "sales/r2",
+          opId: "r2-same-ms",
+          modality: "agent_note",
+          canonicalKey: "agent_note:r2-same-ms",
+          rawSubmittedRef: "note:r2-same-ms",
+          title: "Same MS",
+          publishedAt: sameClock,
+          whySaved: "Testar asOf quando publishedAt equivale a ingestedAt",
+          extractorUsed: "inline_note",
+          ssrfPolicyOk: false,
+          items: [
+            {
+              itemKind: "agent_note",
+              text: "Token uniksame99",
+              spans: chunkStructuredMarkdown({ title: "Same MS", text: "Token uniksame99" }),
+            },
+          ],
+        });
+        const asOfHit = (
+          await exactHub.search(owner, {
+            query: "uniksame99",
+            scopes: ["sales/r2"],
+            asOf: sameClock,
+          })
+        ).hits[0];
+        expect(asOfHit?.publishedAt).toBe(sameClock);
       } finally {
         await studioDb.close();
       }

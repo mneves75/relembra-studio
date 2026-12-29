@@ -113,5 +113,6 @@ export function extractDocumentDateMs(text: string, docPath?: string): number | 
 
 export function formatIsoDateUtc(ms: number | null): string | null {
   if (ms === null || !Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
