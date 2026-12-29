@@ -458,6 +458,56 @@ test("approve and supersede validates predecessor, blocks concurrent targets, an
     expect(
       hub.db.prepare("SELECT status FROM memories WHERE id = ?").get(purgedReplacementId),
     ).toBeUndefined();
+
+    // Concurrent recovery race: fact already accepted + bridged while ledger still 'running'.
+    // Second recovery must settle ledger 'done' without redacting the bridged replacement.
+    const raceCap = captureRevision(hub, 2, 1, scope);
+    const raceSpan = hub.zoomArtifactOrSpan(owner, { artifactId: raceCap.artifact.id }).spans[0];
+    if (!raceSpan) throw new Error("expected indexed source for race test");
+    const raceSource = {
+      artifactId: raceCap.artifact.id,
+      itemId: raceSpan.itemId,
+      spanId: raceSpan.spanId,
+    };
+    const pred4 = await hub.relembra.note(owner, {
+      scope,
+      text: "Fourth predecessor for concurrent recovery race test",
+      provenance: { ...owner.provenance, trust: "owner" },
+    });
+    const { id: factRaceDone } = hub.proposeFactCandidate(owner, {
+      scope,
+      ...raceSource,
+      proposedText: "Replacement already bridged by concurrent recovery",
+    });
+    (hub.relembra as { supersede: typeof origSupersede }).supersede = origSupersede;
+    const racePromoted = await hub.approveFactToRelembra(owner, {
+      factId: factRaceDone,
+      supersedesMemoryId: pred4.id,
+    });
+    hub.db
+      .prepare(
+        "UPDATE deletion_ledger SET status = 'running', completed_at = NULL WHERE reason = 'pending_fact_promotion' AND json_extract(proof_json, '$.factId') = ?",
+      )
+      .run(factRaceDone);
+    const raceRec = await other.reconcilePendingPromotions(owner);
+    expect(raceRec.redacted).toBe(0);
+    expect(
+      hub.db.prepare("SELECT status FROM memories WHERE id = ?").get(racePromoted.memoryId)?.[
+        "status"
+      ],
+    ).toBe("live");
+    expect(
+      hub.db
+        .prepare("SELECT count(*) AS n FROM memory_citation_bridge WHERE fact_id = ?")
+        .get(factRaceDone)?.["n"],
+    ).toBe(1);
+    expect(
+      hub.db
+        .prepare(
+          "SELECT status FROM deletion_ledger WHERE reason = 'pending_fact_promotion' AND json_extract(proof_json, '$.factId') = ?",
+        )
+        .get(factRaceDone)?.["status"],
+    ).toBe("done");
   }));
 
 test("lists preserve scoped results, claim order, empty cells and unrounded confidence", () =>

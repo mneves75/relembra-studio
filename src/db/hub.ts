@@ -3258,6 +3258,13 @@ export class StudioHub {
         : undefined;
       const unbridgedInterrupted = factRow?.status !== "accepted";
       if (!srcGone && !unbridgedInterrupted && r.status !== "pending") {
+        if (r.status === "running") {
+          this.db
+            .prepare(
+              "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ? AND status = 'running'",
+            )
+            .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
+        }
         continue;
       }
 
@@ -3272,14 +3279,26 @@ export class StudioHub {
           meta.factId !== undefined &&
           meta.itemId !== undefined
         ) {
-          let completedForward = false;
+          let outcome: "completed" | "already_completed" | "orphan" = "orphan";
           this.runImmediate(() => {
+            const ledgerRow = this.db
+              .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
+              .get(r.id) as { status: string } | undefined;
+            if (!ledgerRow || ledgerRow.status === "done") {
+              outcome = "already_completed";
+              return;
+            }
+            if (ledgerRow.status === "pending") {
+              outcome = "orphan";
+              return;
+            }
             const aliveRow = this.db
               .prepare(
                 "SELECT i.id, i.artifact_id FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
               )
               .get(meta.itemId as string) as { id: string; artifact_id: string | null } | undefined;
             if (!aliveRow || hasActivePurge(aliveRow.artifact_id ?? meta.artifactId ?? null)) {
+              outcome = "orphan";
               return;
             }
             const freshFact = this.db
@@ -3289,17 +3308,31 @@ export class StudioHub {
               .get(meta.factId as string) as
               | { status: string; scope: string; itemId: string | null; spanId: string | null }
               | undefined;
-            if (freshFact?.status !== "proposed") return;
             const existingBridge = this.db
               .prepare("SELECT 1 FROM memory_citation_bridge WHERE fact_id = ?")
               .get(meta.factId as string);
-            if (existingBridge) return;
+            if (existingBridge || freshFact?.status === "accepted") {
+              this.db
+                .prepare(
+                  "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ? AND status != 'done'",
+                )
+                .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
+              outcome = "already_completed";
+              return;
+            }
+            if (freshFact?.status !== "proposed") {
+              outcome = "orphan";
+              return;
+            }
             const memRow = this.db
               .prepare("SELECT revision_number, scope, status FROM memories WHERE id = ?")
               .get(memoryId) as
               | { revision_number: number; scope: string; status: string }
               | undefined;
-            if (memRow?.status !== "live") return;
+            if (memRow?.status !== "live") {
+              outcome = "orphan";
+              return;
+            }
             this.db
               .prepare("UPDATE fact SET status = 'accepted' WHERE id = ?")
               .run(meta.factId as string);
@@ -3325,9 +3358,9 @@ export class StudioHub {
                 "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
               )
               .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
-            completedForward = true;
+            outcome = "completed";
           });
-          if (completedForward) {
+          if (outcome !== "orphan") {
             continue;
           }
         }
