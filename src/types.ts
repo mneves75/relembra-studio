@@ -210,7 +210,6 @@ export interface RecallMemoryHit {
   readonly trust: Trust;
   readonly pinned: boolean;
   readonly at: string;
-  readonly seq: number;
   readonly score: number;
 }
 
@@ -251,7 +250,7 @@ export interface RecallExplain {
   readonly layer3WakeStatus: readonly {
     readonly memoryId: string;
     readonly scope: string;
-    readonly status: "in_wake" | "evicted_to_index";
+    readonly status: "in_wake" | "evicted_to_index" | "omitted_from_wake";
   }[];
   readonly authorizedNearMisses: readonly RecallExplainNearMiss[];
   readonly pendingCounts: RecallPendingCounts;

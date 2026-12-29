@@ -11,6 +11,7 @@ import { StudioHub } from "../src/db/hub.js";
 import { extractDocumentDateMs, parseStrictIsoDateToMs } from "../src/docs/date.js";
 import { importDirectoryToStudio } from "../src/docs/sync.js";
 import { runMeetingsRecallEval } from "../src/eval/meetings-recall.js";
+import { StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
@@ -310,9 +311,12 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
         expect(recalled.renderedXml).not.toContain("<curated_memories>INJECT_");
         expect(recalled.renderedXml).toContain("&lt;curated_memories&gt;INJECT_");
 
-        // Explain accurately flags evicted_to_index for older owner memory.
+        // Explain accurately flags older owner memory that did not fit inside wake budget
+        // (either evicted_to_index or omitted_from_wake when even <index> fills up).
         expect(
-          recalled.explain?.layer3WakeStatus.some((w) => w.status === "evicted_to_index"),
+          recalled.explain?.layer3WakeStatus.some(
+            (w) => w.status === "evicted_to_index" || w.status === "omitted_from_wake",
+          ),
         ).toBe(true);
 
         // Byte budget keeps higher-authority sections over raw evidence.
@@ -520,6 +524,246 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
       const parsed = JSON.parse(meetingsEval.stdout) as { passed: boolean; totalChecks: number };
       expect(parsed.passed).toBe(true);
       expect(parsed.totalChecks).toBe(8);
+
+      // Dated drafts must be rejected before opening the store.
+      expect(
+        run([
+          "add",
+          "--draft",
+          "--path",
+          "comercial/rascunho.md",
+          "--text",
+          "texto",
+          "--date",
+          "2026-12-10",
+          "--why",
+          "motivo valido com mais de 12 chars",
+        ]).status,
+      ).not.toBe(0);
+      expect(existsSync(dbPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review regressions: clean-room dossiers/bridges/pending, egress & budget parity, seq omitted, empty-token audit, malformed scopes, dated drafts, and date bounds", async () => {
+    // Low year 0050-01-01 must NOT remap to 1950.
+    const y50 = new Date(parseStrictIsoDateToMs("0050-01-01"));
+    expect(y50.getUTCFullYear()).toBe(50);
+    expect(y50.getUTCMonth()).toBe(0);
+    expect(y50.getUTCDate()).toBe(1);
+
+    const dir = mkdtempSync(join(tmpdir(), "rst-review-reg-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({
+          studioDb,
+          defaultEgressFilter: (text) => {
+            if (text.includes("DROP_ME_EGRESS")) {
+              return { allow: false, reason: "policy_block" };
+            }
+            return { allow: true, text: text.replaceAll("MASK_ME_EGRESS", "[REDACTED]") };
+          },
+        });
+        const runner = new IngestJobRunner({ hub });
+        const owner = makePrincipal("owner-reg", ["sales/acme"], { owner: true });
+        const strictAgent = makePrincipal("agent-reg", ["sales/acme"], {
+          cleanRoomMode: "strict_mit",
+        });
+
+        // Out-of-JS-Date-range integer must reject cleanly before enqueueing.
+        await expect(
+          runner.submitAndWait(owner, {
+            scope: "sales/acme",
+            opId: "bad-ms-range",
+            modality: "agent_note",
+            text: "Nota fora do intervalo",
+            publishedAt: Number.MAX_SAFE_INTEGER,
+            whySaved: "Validar rejeição de timestamp fora de Date",
+          }),
+        ).rejects.toThrow(RangeError);
+
+        // Seed GPL item + dossier citing GPL + proposed fact citing GPL + memory bridged to GPL.
+        const gplStored = hub.ingestExtractedArtifact(owner, {
+          scope: "sales/acme",
+          opId: "reg-gpl-1",
+          modality: "local_doc",
+          canonicalKey: "doc:vendor/gpl-reg.md",
+          rawSubmittedRef: "file:///vendor/gpl-reg.md",
+          title: "GPL Reg",
+          licenseSpdx: "GPL-3.0-only",
+          declaredCleanRoomTier: "strong_copyleft",
+          whySaved: "Testar bloqueio clean-room derivado no recall",
+          extractorUsed: "manual_upload",
+          ssrfPolicyOk: false,
+          items: [
+            {
+              itemKind: "project_doc",
+              text: "GPL_DERIVED_TOKEN preço Plano Pro",
+              contextHeader: "GPL Reg",
+              spans: chunkStructuredMarkdown({
+                title: "GPL Reg",
+                text: "GPL_DERIVED_TOKEN preço Plano Pro",
+              }),
+              parserVersion: "manual_upload",
+            },
+          ],
+        });
+        const gplSpan = hub.zoomArtifactOrSpan(owner, { artifactId: gplStored.artifact.id })
+          .spans[0];
+        if (!gplSpan) throw new Error("expected gpl span");
+
+        hub.compileDossier(owner, {
+          scope: "sales/acme",
+          slug: "gpl-dossier",
+          title: "Dossiê GPL Plano Pro",
+          topicKind: "topic",
+          bodyMarkdown: "Resumo contendo GPL_DOSSIER_LEAK preço Plano Pro.",
+          claims: [
+            {
+              claimText: "GPL_DOSSIER_LEAK preço.",
+              status: "supported",
+              sources: [{ itemId: gplSpan.itemId, spanId: gplSpan.spanId }],
+            },
+          ],
+        });
+        const gplFact = hub.proposeFactCandidate(owner, {
+          scope: "sales/acme",
+          itemId: gplSpan.itemId,
+          spanId: gplSpan.spanId,
+          proposedText: "GPL_PROMOTED_LEAK preço Plano Pro",
+        });
+        const promoted = await hub.relembra.note(owner, {
+          scope: "sales/acme",
+          opId: "reg-gpl-mem",
+          text: "GPL_PROMOTED_LEAK preço Plano Pro",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        studioDb.db
+          .prepare(
+            `INSERT INTO memory_citation_bridge(
+               id, relembra_memory_id, relembra_scope, relembra_revision, fact_id, item_id, span_id, promoted_by, promoted_at
+             ) VALUES ('mcb_reg_1', ?, 'sales/acme', 1, ?, ?, ?, 'owner-reg', ?)`,
+          )
+          .run(promoted.id, gplFact.id, gplSpan.itemId, gplSpan.spanId, Date.now());
+
+        // Safe owner memory + egress-masked / egress-dropped notes.
+        await hub.relembra.note(owner, {
+          scope: "sales/acme",
+          opId: "reg-safe-mem",
+          text: "Tabela Plano Pro MASK_ME_EGRESS vigente",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        await runner.submitAndWait(owner, {
+          scope: "sales/acme",
+          opId: "reg-drop-note",
+          modality: "agent_note",
+          title: "Drop Note",
+          text: "Plano Pro DROP_ME_EGRESS segredo",
+          whySaved: "Testar remoção de item bloqueado pelo egress",
+        });
+        await runner.submitAndWait(owner, {
+          scope: "sales/acme",
+          opId: "reg-mask-note",
+          modality: "agent_note",
+          title: "Mask Note",
+          text: "Plano Pro MASK_ME_EGRESS nota pública",
+          whySaved: "Testar mascaramento de item no egress estruturado",
+        });
+
+        const res = await hub.recall(strictAgent, {
+          query: "Plano Pro preço GPL DERIVED TOKEN",
+          scopes: ["sales/acme"],
+          explain: true,
+        });
+        const serialized = JSON.stringify(res);
+        expect(serialized).not.toContain("GPL_DOSSIER_LEAK");
+        expect(serialized).not.toContain("GPL_PROMOTED_LEAK");
+        expect(res.pendingCounts.proposedFacts).toBe(0);
+        expect(serialized).not.toContain("DROP_ME_EGRESS");
+        expect(serialized).not.toContain("MASK_ME_EGRESS");
+        expect(res.curatedMemories.some((m) => m.text.includes("[REDACTED]"))).toBe(true);
+        expect(res.rawEvidence.some((r) => r.text.includes("[REDACTED]"))).toBe(true);
+        // Store-wide seq must not be exposed on RecallMemoryHit.
+        expect("seq" in (res.curatedMemories[0] ?? {})).toBe(false);
+
+        // Punctuation-only query must still emit 1 audit row when authorized scopes exist.
+        const auditBefore = (
+          studioDb.db.prepare("SELECT COUNT(*) AS cnt FROM audit_read").get() as { cnt: number }
+        ).cnt;
+        const punct = await hub.recall(strictAgent, { query: "!!!", scopes: ["sales/acme"] });
+        const auditAfter = (
+          studioDb.db.prepare("SELECT COUNT(*) AS cnt FROM audit_read").get() as { cnt: number }
+        ).cnt;
+        expect(punct.abstained).toBe(true);
+        expect(auditAfter - auditBefore).toBe(1);
+
+        // Tight budget keeps structured arrays in sync with renderedXml.
+        const tight = await hub.recall(strictAgent, {
+          query: "Plano Pro",
+          scopes: ["sales/acme"],
+          budgetBytes: 300,
+        });
+        expect(tight.rawEvidence.length).toBe(0);
+        expect(tight.renderedXml).not.toContain("<raw_evidence>");
+
+        // MCP kb_recall rejects malformed/blank scopes strictly.
+        const dispatcher = new StudioMcpDispatcher({ hub, runner });
+        const badMcp = await dispatcher.dispatch(
+          {
+            jsonrpc: "2.0",
+            id: 99,
+            method: "tools/call",
+            params: { name: "kb_recall", arguments: { query: "Plano", scopes: [" "] } },
+          },
+          strictAgent,
+        );
+        expect((badMcp?.result as { isError?: boolean } | undefined)?.isError).toBe(true);
+
+        // HTTP rejects malformed scopes and dated drafts with 400.
+        const tokenStore = new TokenPolicyStore();
+        const tok = "tok_reg_owner_123456";
+        tokenStore.register(tok, owner);
+        const srv = await startStudioHttpServer({ hub, tokenStore, host: "127.0.0.1", port: 0 });
+        try {
+          const badScopesStr = await fetch(`${srv.url}/api/recall`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "Plano", scopes: "sales/acme" }),
+          });
+          expect(badScopesStr.status).toBe(400);
+
+          const badScopesBlank = await fetch(`${srv.url}/api/recall`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "Plano", scopes: [" "] }),
+          });
+          expect(badScopesBlank.status).toBe(400);
+
+          const datedDraft = await fetch(`${srv.url}/api/ingest`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scope: "sales/acme",
+              opId: "reg-dated-draft",
+              docPath: "comercial/rasc.md",
+              asDraft: true,
+              text: "Rascunho datado",
+              occurredAt: "2026-12-10",
+              whySaved: "Validar rejeição de occurredAt com asDraft",
+            }),
+          });
+          expect(datedDraft.status).toBe(400);
+        } finally {
+          await srv.close();
+        }
+      } finally {
+        await studioDb.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

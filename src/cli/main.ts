@@ -334,6 +334,9 @@ async function main(): Promise<void> {
         if (asDraft && !docPath) {
           throw new Error("--draft requires --path <docPath>");
         }
+        if (asDraft && occurredAtRaw !== undefined) {
+          throw new RangeError("--date cannot be combined with --draft");
+        }
         if (!url?.trim() && !filePath?.trim() && !text?.trim()) {
           throw new Error("add requires --url, --file or --text");
         }

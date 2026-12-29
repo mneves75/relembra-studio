@@ -1126,7 +1126,7 @@ export class StudioHub {
             .prepare(
               `UPDATE artifact
              SET title = ?, author_or_channel = COALESCE(?, author_or_channel),
-                 published_at = COALESCE(?, published_at),
+                 published_at = ?,
                  last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
                  http_status = COALESCE(?, http_status),
                  http_etag = COALESCE(?, http_etag),
@@ -1400,6 +1400,16 @@ export class StudioHub {
     const activeQueries = queriesEvaluated.filter((q) => q.tokens.length > 0);
 
     if (scopes.length === 0 || activeQueries.length === 0) {
+      if (scopes.length > 0) {
+        this.recordAudit({
+          actor: principal.id,
+          action: "search",
+          scope: scopes[0] as string,
+          queryHash: sha256Hex((queriesUsed.length > 0 ? queriesUsed : [input.query]).join("\0")),
+          resultCount: 0,
+          ...(input.auditDetail ? { detail: input.auditDetail } : {}),
+        });
+      }
       return {
         scopes,
         effectiveMode,
@@ -1470,7 +1480,7 @@ export class StudioHub {
            COALESCE(a.title, a.canonical_key) AS title,
            a.canonical_url,
            a.canonical_key,
-           a.published_at,
+           ${input.asOf !== undefined ? "CASE WHEN i.sent_at <> i.ingested_at THEN i.sent_at ELSE NULL END" : "a.published_at"} AS published_at,
            a.repo_full_name,
            i.git_commit_sha AS repo_commit_sha,
            COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1546,6 +1556,7 @@ export class StudioHub {
 
     const n = docs.length;
     const avgdl = docs.reduce((s, d) => s + d.dl, 0) / n;
+    const candidateIdSet = new Set(docs.map((d) => d.row["span_id"] as string));
     const isMultiQuery = activeQueries.length > 1;
     const rrfLexScores = new Map<string, number>();
 
@@ -1554,16 +1565,19 @@ export class StudioHub {
       const ftsMatchIds = new Set<string>();
       if (ftsQuery !== "" && input.asOf === undefined) {
         try {
+          // Do not apply a global rank cutoff before clean-room/candidate filtering; blocked rows
+          // could otherwise alter which authorized spans receive the FTS boost.
           const ftsRows = this.db
             .prepare(
               `SELECT s.id AS span_id FROM span_fts f
                JOIN span s ON s.seq = f.rowid
                JOIN v_clean_room_spans vcs ON vcs.id = s.id AND vcs.scope = s.scope
-               WHERE span_fts MATCH ? AND vcs.scope IN (${phScopes})
-               ORDER BY f.rank LIMIT 200`,
+               WHERE span_fts MATCH ? AND vcs.scope IN (${phScopes})`,
             )
             .all(ftsQuery, ...scopes) as { span_id: string }[];
-          for (const r of ftsRows) ftsMatchIds.add(r.span_id);
+          for (const r of ftsRows) {
+            if (candidateIdSet.has(r.span_id)) ftsMatchIds.add(r.span_id);
+          }
         } catch {
           // Fallback smoothly to isolated tokenizer scoring below.
         }
@@ -1857,7 +1871,8 @@ export class StudioHub {
     const queriesUsed = layer1.queriesUsed;
     const activeQueries = layer1.queriesEvaluated.filter((q) => q.tokens.length > 0);
 
-    // Layer 3: curated relembra memories strictly within authorized scopes, sorted trust-first.
+    // Layer 3: curated relembra memories strictly within authorized scopes, filtered by
+    // memory_citation_bridge clean-room eligibility, sorted trust-first BEFORE truncation.
     type RelembraFindMemory = Awaited<ReturnType<typeof this.relembra.find>>[number]["memory"];
     const memoryMap = new Map<string, RelembraFindMemory>();
     const memoryRrf = new Map<string, number>();
@@ -1869,7 +1884,7 @@ export class StudioHub {
           const found = await this.relembra.find(principal, {
             query: safeQ,
             scope: sc,
-            limit: 20,
+            limit: 100,
           });
           for (const [idx, entry] of found.entries()) {
             const mem = entry.memory;
@@ -1886,34 +1901,112 @@ export class StudioHub {
       }
     }
 
-    const curatedMemories: RecallMemoryHit[] = [...memoryMap.values()]
+    const isSourceItemEligible = (
+      itemId: string | null,
+      row:
+        | {
+            readonly deleted_at: number | null;
+            readonly art_id: string | null;
+            readonly art_deleted_at: number | null;
+            readonly modality: Modality | null;
+            readonly kind: ItemKind | null;
+            readonly clean_room_tier: CleanRoomTier | null;
+          }
+        | undefined,
+    ): boolean => {
+      if (itemId === null) return true;
+      if (!row || row.deleted_at !== null) return false;
+      if (row.art_id !== null && row.art_deleted_at !== null) return false;
+      const isRepoLike = row.modality === "github_repo" || row.modality === "local_doc";
+      return isCleanRoomVisible(
+        layer1.effectiveMode,
+        row.clean_room_tier ?? "unknown",
+        (row.kind ?? "document") as ItemKind,
+        isRepoLike,
+      );
+    };
+
+    const bridgeCheckStmt = cachedStmt(
+      this.db,
+      `SELECT mcb.item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+              a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+       FROM memory_citation_bridge mcb
+       LEFT JOIN item i ON i.id = mcb.item_id
+       LEFT JOIN artifact a ON a.id = i.artifact_id
+       WHERE mcb.relembra_memory_id = ? AND mcb.relembra_scope = ? AND mcb.redacted_at IS NULL`,
+    );
+
+    const eligibleMemories = [...memoryMap.values()].filter((mem) => {
+      const bridges = bridgeCheckStmt.all(mem.id, mem.scope) as {
+        readonly item_id: string;
+        readonly deleted_at: number | null;
+        readonly art_id: string | null;
+        readonly art_deleted_at: number | null;
+        readonly modality: Modality | null;
+        readonly kind: ItemKind | null;
+        readonly clean_room_tier: CleanRoomTier | null;
+      }[];
+      return bridges.every((b) => isSourceItemEligible(b.item_id, b));
+    });
+
+    const rankedMemories = eligibleMemories
       .map((mem) => ({
-        id: mem.id,
-        scope: mem.scope,
-        text: mem.revision.text,
-        revision: mem.revision.number,
-        trust: mem.revision.provenance.trust,
-        pinned: mem.pinned,
-        at: formatIsoDateUtc(mem.revision.at) ?? "",
+        hit: {
+          id: mem.id,
+          scope: mem.scope,
+          text: mem.revision.text,
+          revision: mem.revision.number,
+          trust: mem.revision.provenance.trust,
+          pinned: mem.pinned,
+          at: formatIsoDateUtc(mem.revision.at) ?? "",
+          score:
+            activeQueries.length > 1
+              ? (memoryRrf.get(mem.id) ?? 0)
+              : (memoryBestBm25.get(mem.id) ?? 0),
+        } satisfies RecallMemoryHit,
         seq: mem.seq,
-        score:
-          activeQueries.length > 1
-            ? (memoryRrf.get(mem.id) ?? 0)
-            : (memoryBestBm25.get(mem.id) ?? 0),
       }))
       .sort((a, b) => {
-        const trustDiff = TRUST_RANK[b.trust] - TRUST_RANK[a.trust];
+        const trustDiff = TRUST_RANK[b.hit.trust] - TRUST_RANK[a.hit.trust];
         if (trustDiff !== 0) return trustDiff;
-        if (b.score !== a.score) return b.score - a.score;
+        if (b.hit.score !== a.hit.score) return b.hit.score - a.hit.score;
         if (b.seq !== a.seq) return b.seq - a.seq;
-        return a.id < b.id ? -1 : 1;
+        return a.hit.id < b.hit.id ? -1 : 1;
       })
-      .slice(0, limit);
+      .slice(0, limit)
+      .map((entry) => entry.hit);
 
-    // Layer 2: fresh dossiers strictly within authorized scopes.
-    let dossiers: RecallDossierHit[] = [];
+    // Layer 2: fresh dossiers strictly within authorized scopes and clean-room eligible sources.
+    let rankedDossiers: RecallDossierHit[] = [];
     if (scopes.length > 0 && activeQueries.length > 0) {
-      const freshDossiers = this.readDossiers(scopes).filter((d) => d.status === "fresh");
+      const dossierItemStmt = cachedStmt(
+        this.db,
+        `SELECT i.id AS item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+                a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+         FROM item i
+         LEFT JOIN artifact a ON a.id = i.artifact_id
+         WHERE i.id = ?`,
+      );
+      const freshDossiers = this.readDossiers(scopes).filter((d) => {
+        if (d.status !== "fresh") return false;
+        for (const claim of d.claims) {
+          for (const src of claim.sources) {
+            const row = dossierItemStmt.get(src.itemId) as
+              | {
+                  readonly item_id: string;
+                  readonly deleted_at: number | null;
+                  readonly art_id: string | null;
+                  readonly art_deleted_at: number | null;
+                  readonly modality: Modality | null;
+                  readonly kind: ItemKind | null;
+                  readonly clean_room_tier: CleanRoomTier | null;
+                }
+              | undefined;
+            if (!isSourceItemEligible(src.itemId, row)) return false;
+          }
+        }
+        return true;
+      });
       if (freshDossiers.length > 0) {
         const dDocs = freshDossiers.map((dossier) => {
           const text = [
@@ -1969,7 +2062,7 @@ export class StudioHub {
             scoreMap.set(h.id, (scoreMap.get(h.id) ?? 0) + add);
           }
         }
-        dossiers = freshDossiers
+        rankedDossiers = freshDossiers
           .filter((d) => (scoreMap.get(d.id) ?? 0) > 0)
           .map((d) => ({
             id: d.id,
@@ -1986,13 +2079,13 @@ export class StudioHub {
       }
     }
 
-    // Authorized pending hints (counts only; never leak unapproved draft bodies).
+    // Authorized pending hints (counts only, clean-room filtered; never leak blocked or draft data).
     let pendingCounts: RecallPendingCounts = { openDrafts: 0, proposedFacts: 0 };
     if (scopes.length > 0) {
       const ph = scopes.map(() => "?").join(", ");
-      const draftRow = this.db
+      const draftRows = this.db
         .prepare(
-          `SELECT COUNT(*) AS cnt
+          `SELECT a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
            FROM item i
            JOIN artifact a ON a.id = i.artifact_id
            WHERE i.scope IN (${ph})
@@ -2000,27 +2093,58 @@ export class StudioHub {
              AND i.deleted_at IS NULL
              AND a.deleted_at IS NULL`,
         )
-        .get(...scopes) as { cnt: number };
-      const factRow = this.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM fact WHERE scope IN (${ph}) AND status = 'proposed'`)
-        .get(...scopes) as { cnt: number };
-      pendingCounts = { openDrafts: draftRow.cnt, proposedFacts: factRow.cnt };
+        .all(...scopes) as {
+        readonly modality: Modality;
+        readonly kind: ItemKind;
+        readonly clean_room_tier: CleanRoomTier;
+      }[];
+      const openDrafts = draftRows.filter((r) => {
+        const isRepoLike = r.modality === "github_repo" || r.modality === "local_doc";
+        return isCleanRoomVisible(layer1.effectiveMode, r.clean_room_tier, r.kind, isRepoLike);
+      }).length;
+
+      const factRows = this.db
+        .prepare(
+          `SELECT f.source_item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+                  a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+           FROM fact f
+           LEFT JOIN item i ON i.id = f.source_item_id
+           LEFT JOIN artifact a ON a.id = i.artifact_id
+           WHERE f.scope IN (${ph}) AND f.status = 'proposed'`,
+        )
+        .all(...scopes) as {
+        readonly source_item_id: string | null;
+        readonly deleted_at: number | null;
+        readonly art_id: string | null;
+        readonly art_deleted_at: number | null;
+        readonly modality: Modality | null;
+        readonly kind: ItemKind | null;
+        readonly clean_room_tier: CleanRoomTier | null;
+      }[];
+      const proposedFacts = factRows.filter((r) =>
+        isSourceItemEligible(r.source_item_id, r),
+      ).length;
+      pendingCounts = { openDrafts, proposedFacts };
     }
 
-    // Build byte-budgeted CaMeL XML in strict authority order.
-    const xmlSections = await this.renderRecallXml(principal, budgetBytes, {
-      curatedMemories,
+    // Build byte-budgeted CaMeL XML and egress-filtered structured layers in strict authority order.
+    const rendered = await this.renderRecallXml(principal, budgetBytes, {
+      curatedMemories: rankedMemories,
       canonicalDocs: layer1.canonicalDocs,
-      dossiers,
+      dossiers: rankedDossiers,
       rawEvidence: layer1.rawEvidence,
       pendingCounts,
     });
+    const curatedMemories = rendered.curatedMemories;
+    const canonicalDocs = rendered.canonicalDocs;
+    const dossiers = rendered.dossiers;
+    const rawEvidence = rendered.rawEvidence;
 
     const abstained =
       curatedMemories.length === 0 &&
-      layer1.canonicalDocs.length === 0 &&
+      canonicalDocs.length === 0 &&
       dossiers.length === 0 &&
-      layer1.rawEvidence.length === 0;
+      rawEvidence.length === 0;
     const abstainReason = abstained
       ? activeQueries.length === 0
         ? "empty_query"
@@ -2033,6 +2157,13 @@ export class StudioHub {
     if (input.explain) {
       // Check wake membership per scope of matched Layer 3 memories (strictly authorized scopes).
       const wakeInByScope = new Map<string, Set<string>>();
+      const wakeIndexByScope = new Map<string, Set<string>>();
+      const unescapeAttr = (raw: string) =>
+        raw
+          .replaceAll("&quot;", '"')
+          .replaceAll("&lt;", "<")
+          .replaceAll("&gt;", ">")
+          .replaceAll("&amp;", "&");
       for (const mem of curatedMemories) {
         if (wakeInByScope.has(mem.scope)) continue;
         const wakeRes = await this.relembra.wake(principal, {
@@ -2040,15 +2171,17 @@ export class StudioHub {
           budgetBytes: 9_500,
         });
         const inWake = new Set<string>();
+        const inIndex = new Set<string>();
         for (const m of wakeRes.text.matchAll(/<memory id="([^"]+)"/g)) {
-          const id = (m[1] ?? "")
-            .replaceAll("&quot;", '"')
-            .replaceAll("&lt;", "<")
-            .replaceAll("&gt;", ">")
-            .replaceAll("&amp;", "&");
+          const id = unescapeAttr(m[1] ?? "");
           if (id) inWake.add(id);
         }
+        for (const m of wakeRes.text.matchAll(/<index id="([^"]+)"/g)) {
+          const id = unescapeAttr(m[1] ?? "");
+          if (id) inIndex.add(id);
+        }
         wakeInByScope.set(mem.scope, inWake);
+        wakeIndexByScope.set(mem.scope, inIndex);
       }
 
       const layer3WakeStatus = curatedMemories.map((mem) => ({
@@ -2056,7 +2189,9 @@ export class StudioHub {
         scope: mem.scope,
         status: wakeInByScope.get(mem.scope)?.has(mem.id)
           ? ("in_wake" as const)
-          : ("evicted_to_index" as const),
+          : wakeIndexByScope.get(mem.scope)?.has(mem.id)
+            ? ("evicted_to_index" as const)
+            : ("omitted_from_wake" as const),
       }));
 
       const nearReason: RecallExplainNearMiss["reason"] =
@@ -2083,9 +2218,13 @@ export class StudioHub {
           "Review pending candidate facts via kb_promote_candidate action=list",
         );
       }
-      if (layer3WakeStatus.some((w) => w.status === "evicted_to_index")) {
+      if (
+        layer3WakeStatus.some(
+          (w) => w.status === "evicted_to_index" || w.status === "omitted_from_wake",
+        )
+      ) {
         suggestedActions.push(
-          "Some matching Layer 3 memories were evicted from wake to <index>; pin critical rules or raise wake budgetBytes",
+          "Some matching Layer 3 memories did not fit in wake; pin critical rules or raise wake budgetBytes",
         );
       }
       if (abstained) {
@@ -2093,8 +2232,8 @@ export class StudioHub {
           "Retry with 1-3 synonym altQueries, capture/update a living doc via kb_doc put, or inspect authorized docs with kb_doc list",
         );
       } else if (
-        layer1.rawEvidence.length > 0 &&
-        layer1.canonicalDocs.length === 0 &&
+        rawEvidence.length > 0 &&
+        canonicalDocs.length === 0 &&
         curatedMemories.length === 0
       ) {
         suggestedActions.push(
@@ -2121,11 +2260,11 @@ export class StudioHub {
       abstained,
       ...(abstainReason !== undefined ? { abstainReason } : {}),
       curatedMemories,
-      canonicalDocs: layer1.canonicalDocs,
+      canonicalDocs,
       dossiers,
-      rawEvidence: layer1.rawEvidence,
+      rawEvidence,
       pendingCounts,
-      renderedXml: xmlSections,
+      renderedXml: rendered.xml,
       ...(explain !== undefined ? { explain } : {}),
     };
   }
@@ -2140,7 +2279,13 @@ export class StudioHub {
       readonly rawEvidence: readonly SpanHit[];
       readonly pendingCounts: RecallPendingCounts;
     },
-  ): Promise<string> {
+  ): Promise<{
+    readonly xml: string;
+    readonly curatedMemories: RecallMemoryHit[];
+    readonly canonicalDocs: SpanHit[];
+    readonly dossiers: RecallDossierHit[];
+    readonly rawEvidence: SpanHit[];
+  }> {
     const egress = this.defaultEgress;
     const egressPrincipal = {
       id: principal.id,
@@ -2152,21 +2297,50 @@ export class StudioHub {
       trustCeiling: principal.trustCeiling,
     };
 
-    const memLines = data.curatedMemories.map(
+    const filterText = async (raw: string): Promise<string | undefined> => {
+      const dec = await egress(raw, egressPrincipal);
+      return dec.allow === true ? dec.text : undefined;
+    };
+
+    const filteredMemories: RecallMemoryHit[] = [];
+    for (const m of data.curatedMemories) {
+      const safeText = await filterText(m.text);
+      if (safeText !== undefined) filteredMemories.push({ ...m, text: safeText });
+    }
+    const filteredDocs: SpanHit[] = [];
+    for (const h of data.canonicalDocs) {
+      const safeText = await filterText(h.text);
+      if (safeText !== undefined) filteredDocs.push({ ...h, text: safeText });
+    }
+    const filteredDossiers: RecallDossierHit[] = [];
+    for (const d of data.dossiers) {
+      const safeTitle = await filterText(d.title);
+      const safeExcerpt = await filterText(d.excerpt);
+      if (safeTitle !== undefined && safeExcerpt !== undefined) {
+        filteredDossiers.push({ ...d, title: safeTitle, excerpt: safeExcerpt });
+      }
+    }
+    const filteredRaw: SpanHit[] = [];
+    for (const h of data.rawEvidence) {
+      const safeText = await filterText(h.text);
+      if (safeText !== undefined) filteredRaw.push({ ...h, text: safeText });
+    }
+
+    const memLines = filteredMemories.map(
       (m) =>
         `  <memory id="${escapeXmlEvidence(m.id)}" scope="${escapeXmlEvidence(m.scope)}" rev="${m.revision}" trust="${escapeXmlEvidence(m.trust)}" at="${escapeXmlEvidence(m.at)}">${escapeXmlEvidence(m.text)}</memory>`,
     );
-    const docLines = data.canonicalDocs.map((h) => {
+    const docLines = filteredDocs.map((h) => {
       const pub = formatIsoDateUtc(h.publishedAt);
       const dateAttr = pub ? ` date="${escapeXmlEvidence(pub)}"` : "";
       const ing = escapeXmlEvidence(formatIsoDateUtc(h.ingestedAt) ?? "");
       return `  <doc span="${escapeXmlEvidence(h.spanId)}" artifact="${escapeXmlEvidence(h.artifactId)}" scope="${escapeXmlEvidence(h.scope)}" rev="${h.revision}" trust="${escapeXmlEvidence(h.trust)}"${dateAttr} ingested="${ing}" cite="${escapeXmlEvidence(h.citation)}">${escapeXmlEvidence(h.text)}</doc>`;
     });
-    const dosLines = data.dossiers.map((d) => {
+    const dosLines = filteredDossiers.map((d) => {
       const upd = escapeXmlEvidence(formatIsoDateUtc(d.updatedAt) ?? "");
       return `  <dossier id="${escapeXmlEvidence(d.id)}" slug="${escapeXmlEvidence(d.slug)}" scope="${escapeXmlEvidence(d.scope)}" status="${d.status}" updated="${upd}">${escapeXmlEvidence(d.title)}: ${escapeXmlEvidence(d.excerpt)}</dossier>`;
     });
-    const rawLines = data.rawEvidence.map((h) => {
+    const rawLines = filteredRaw.map((h) => {
       const pub = formatIsoDateUtc(h.publishedAt);
       const dateAttr = pub ? ` date="${escapeXmlEvidence(pub)}"` : "";
       const ing = escapeXmlEvidence(formatIsoDateUtc(h.ingestedAt) ?? "");
@@ -2214,7 +2388,15 @@ export class StudioHub {
     const full = await tryRender(
       buildXml(memLines.length, docLines.length, dosLines.length, rawLines.length, true),
     );
-    if (full !== undefined) return full;
+    if (full !== undefined) {
+      return {
+        xml: full,
+        curatedMemories: filteredMemories,
+        canonicalDocs: filteredDocs,
+        dossiers: filteredDossiers,
+        rawEvidence: filteredRaw,
+      };
+    }
 
     const empty = await tryRender(buildXml(0, 0, 0, 0, false));
     if (empty === undefined) throw new BudgetError(budgetBytes);
@@ -2253,7 +2435,13 @@ export class StudioHub {
       const withPending = await tryRender(buildXml(mCount, dCount, dosCount, rCount, true));
       if (withPending !== undefined) best = withPending;
     }
-    return best;
+    return {
+      xml: best,
+      curatedMemories: filteredMemories.slice(0, mCount),
+      canonicalDocs: filteredDocs.slice(0, dCount),
+      dossiers: filteredDossiers.slice(0, dosCount),
+      rawEvidence: filteredRaw.slice(0, rCount),
+    };
   }
 
   async renderEvidence(

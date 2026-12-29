@@ -7,7 +7,8 @@ const FILENAME_DATE_RE = /(?:^|[^\d])(\d{4}-\d{2}-\d{2})(?!\d)/;
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const check = new Date(Date.UTC(year, month - 1, day));
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
   return (
     check.getUTCFullYear() === year &&
     check.getUTCMonth() === month - 1 &&
@@ -32,7 +33,9 @@ export function parseStrictIsoDateToMs(raw: string): number {
     const month = Number(dateMatch[2]);
     const day = Number(dateMatch[3]);
     if (!isValidCalendarDate(year, month, day)) throw new RangeError(errMsg);
-    return Date.UTC(year, month - 1, day);
+    const out = new Date(0);
+    out.setUTCFullYear(year, month - 1, day);
+    return out.getTime();
   }
 
   const tsMatch = ISO_TIMESTAMP_RE.exec(trimmed);

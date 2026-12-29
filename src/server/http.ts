@@ -930,7 +930,19 @@ export async function startStudioHttpServer(
         if (body["asDraft"] !== undefined && typeof body["asDraft"] !== "boolean") {
           throw new RangeError("asDraft must be a boolean");
         }
+        const occurredAt =
+          body["occurredAt"] === undefined
+            ? undefined
+            : (() => {
+                const raw = trimmedString(body, "occurredAt");
+                if (!raw) throw new RangeError("occurredAt must be a non-empty string");
+                parseStrictIsoDateToMs(raw);
+                return raw;
+              })();
         if (body["asDraft"] === true) {
+          if (occurredAt !== undefined) {
+            throw new RangeError("occurredAt cannot be combined with asDraft");
+          }
           if (!docPath) {
             replyJson(400, {
               error: "RangeError",
@@ -969,15 +981,7 @@ export async function startStudioHttpServer(
           rawBytesBase64: trimmedString(body, "rawBytesBase64"),
           title: trimmedString(body, "title"),
           text: typeof body["text"] === "string" ? body["text"] : undefined,
-          occurredAt:
-            body["occurredAt"] === undefined
-              ? undefined
-              : (() => {
-                  const raw = trimmedString(body, "occurredAt");
-                  if (!raw) throw new RangeError("occurredAt must be a non-empty string");
-                  parseStrictIsoDateToMs(raw);
-                  return raw;
-                })(),
+          occurredAt,
           whySaved: String(body["whySaved"] ?? ""),
           taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
           tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
@@ -1044,13 +1048,23 @@ export async function startStudioHttpServer(
         if (body["altQueries"] !== undefined && !Array.isArray(body["altQueries"])) {
           throw new RangeError("altQueries must be an array of strings");
         }
+        if (body["scopes"] !== undefined) {
+          if (!Array.isArray(body["scopes"])) {
+            throw new RangeError("scopes must be an array of non-empty strings");
+          }
+          for (const sc of body["scopes"]) {
+            if (typeof sc !== "string" || sc.trim() === "") {
+              throw new RangeError("scopes must contain only non-empty strings");
+            }
+          }
+        }
         if (body["explain"] !== undefined && typeof body["explain"] !== "boolean") {
           throw new RangeError("explain must be a boolean");
         }
         const recallRes = await options.hub.recall(principal, {
           query: typeof body["query"] === "string" ? body["query"] : "",
           altQueries: body["altQueries"] as string[] | undefined,
-          scopes: Array.isArray(body["scopes"]) ? (body["scopes"] as string[]) : undefined,
+          scopes: body["scopes"] as string[] | undefined,
           modality:
             typeof body["modality"] === "string" && body["modality"]
               ? (body["modality"] as never)

@@ -217,6 +217,19 @@ function asPosInt(v: unknown, field: string): number {
   return v;
 }
 
+function asOptionalStrictStringArray(v: unknown, field: string): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new RangeError(`${field} must be an array of non-empty strings`);
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string" || item.trim() === "") {
+      throw new RangeError(`${field} must contain only non-empty strings`);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
 function asOptionalStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === "string" && x.trim() !== "");
@@ -386,7 +399,7 @@ export class StudioMcpDispatcher {
         protocolVersion: negotiatedVersion,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: {}, cancel: {} },
+          tasks: { cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         instructions: STUDIO_MCP_INSTRUCTIONS,
@@ -401,7 +414,7 @@ export class StudioMcpDispatcher {
         supportedProtocolVersions: STUDIO_MCP_SUPPORTED_VERSIONS,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: {}, cancel: {} },
+          tasks: { cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         principal: {
@@ -725,8 +738,8 @@ export class StudioMcpDispatcher {
       case "kb_recall": {
         const res = await this.hub.recall(principal, {
           query: asString(args["query"], "query"),
-          altQueries: asOptionalStringArray(args["altQueries"]),
-          scopes: asOptionalStringArray(args["scopes"]),
+          altQueries: asOptionalStrictStringArray(args["altQueries"], "altQueries"),
+          scopes: asOptionalStrictStringArray(args["scopes"], "scopes"),
           modality: asOptionalString(args["modality"]) as
             | "web_article"
             | "link"

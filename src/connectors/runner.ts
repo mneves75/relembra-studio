@@ -75,8 +75,12 @@ function resolveOccurredAtMs(req: IngestRequest): number | undefined {
   }
   let fromPublished: number | undefined;
   if (req.publishedAt !== undefined) {
-    if (typeof req.publishedAt !== "number" || !Number.isSafeInteger(req.publishedAt)) {
-      throw new RangeError("publishedAt must be a safe integer epoch timestamp in ms");
+    if (
+      typeof req.publishedAt !== "number" ||
+      !Number.isSafeInteger(req.publishedAt) ||
+      !Number.isFinite(new Date(req.publishedAt).getTime())
+    ) {
+      throw new RangeError("publishedAt must be a valid epoch timestamp in ms");
     }
     fromPublished = req.publishedAt;
   }
