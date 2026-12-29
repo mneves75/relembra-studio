@@ -1353,8 +1353,27 @@ export class StudioHub {
       throw new Error("semantic_unavailable: no local Embedder is configured");
     }
 
+    const limit = input.limit ?? 10;
+    const maxPerArtifact = input.maxPerArtifact ?? 2;
+    const minScore = input.minScore ?? 0;
+
+    let exactKind: "artifact" | "doc" | undefined;
+    let exactValue: string | undefined;
+    const trimmedQuery = input.query.trim();
+    if (/^art_[A-Za-z0-9_-]+$/.test(trimmedQuery)) {
+      exactKind = "artifact";
+      exactValue = trimmedQuery;
+    } else if (trimmedQuery.startsWith("doc:")) {
+      try {
+        exactKind = "doc";
+        exactValue = docCanonicalKey(trimmedQuery.slice(4));
+      } catch {
+        // Invalid doc: path falls through to normal lexical search.
+      }
+    }
+
     const queryTokens = tokenizeSearchQuery(input.query);
-    if (scopes.length === 0 || queryTokens.length === 0) {
+    if (scopes.length === 0 || (!exactKind && queryTokens.length === 0)) {
       return {
         query: input.query,
         scopes,
@@ -1365,10 +1384,6 @@ export class StudioHub {
         nearMisses: [],
       };
     }
-
-    const limit = input.limit ?? 10;
-    const maxPerArtifact = input.maxPerArtifact ?? 2;
-    const minScore = input.minScore ?? 0;
 
     // Fetch eligible spans STRICTLY filtered by scope, liveness, cutoff/asOf, modality, freshness,
     // and clean_room_mode BEFORE computing BM25 IDF/avgdl (zero cross-scope/license leak).
@@ -1409,6 +1424,116 @@ export class StudioHub {
           : `(a.modality NOT IN ('github_repo','local_doc')
               OR ${tierExpr} IN ('permissive','owner_authored')
               OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
+
+    if (exactKind && exactValue !== undefined) {
+      const exactSql = exactKind === "artifact" ? "a.id = ?" : "a.canonical_key = ?";
+      const exactLimit = Math.max(1, Math.min(limit, maxPerArtifact));
+      const exactRows = this.db
+        .prepare(
+          `SELECT
+             s.id AS span_id,
+             s.item_id,
+             a.id AS artifact_id,
+             s.scope,
+             a.modality,
+             i.kind AS item_kind,
+             COALESCE(a.title, a.canonical_key) AS title,
+             a.canonical_url,
+             a.canonical_key,
+             a.repo_full_name,
+             i.git_commit_sha AS repo_commit_sha,
+             COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
+             ${tierExpr} AS clean_room_tier,
+             a.freshness_status,
+             i.trust,
+             i.revision,
+             s.ordinal,
+             s.section_path,
+             s.page_number,
+             s.time_start_ms,
+             s.time_end_ms,
+             s.file_path,
+             s.symbol_name,
+             s.keyframe_attachment_id,
+             s.text,
+             s.context_header
+           FROM span s
+           JOIN item i ON i.id = s.item_id AND i.scope = s.scope
+           JOIN artifact a ON a.id = i.artifact_id AND a.scope = s.scope
+           WHERE ${filterSql} AND ${cleanRoomSql} AND ${exactSql}
+           ORDER BY s.ordinal ASC, s.id ASC
+           LIMIT ?`,
+        )
+        .all(...params, exactValue, exactLimit) as Record<string, unknown>[];
+
+      const exactHits: SpanHit[] = exactRows.map((row) => ({
+        spanId: row["span_id"] as string,
+        itemId: row["item_id"] as string,
+        artifactId: row["artifact_id"] as string,
+        scope: row["scope"] as string,
+        modality: row["modality"] as Modality,
+        itemKind: row["item_kind"] as ItemKind,
+        title: row["title"] as string,
+        canonicalUrl: (row["canonical_url"] as string | null) ?? null,
+        canonicalKey: row["canonical_key"] as string,
+        repoFullName: (row["repo_full_name"] as string | null) ?? null,
+        repoCommitSha: (row["repo_commit_sha"] as string | null) ?? null,
+        licenseSpdx: (row["license_spdx"] as string | null) ?? null,
+        cleanRoomTier: row["clean_room_tier"] as CleanRoomTier,
+        freshnessStatus: row["freshness_status"] as FreshnessStatus,
+        trust: row["trust"] as Trust,
+        revision: row["revision"] as number,
+        ordinal: row["ordinal"] as number,
+        sectionPath: (row["section_path"] as string | null) ?? null,
+        pageNumber: (row["page_number"] as number | null) ?? null,
+        timeStartMs: (row["time_start_ms"] as number | null) ?? null,
+        timeEndMs: (row["time_end_ms"] as number | null) ?? null,
+        filePath: (row["file_path"] as string | null) ?? null,
+        symbolName: (row["symbol_name"] as string | null) ?? null,
+        keyframeAttachmentId: (row["keyframe_attachment_id"] as string | null) ?? null,
+        citation: buildSpanCitation({
+          modality: row["modality"] as Modality,
+          canonicalKey: row["canonical_key"] as string,
+          sectionPath: (row["section_path"] as string | null) ?? null,
+          pageNumber: (row["page_number"] as number | null) ?? null,
+          timeStartMs: (row["time_start_ms"] as number | null) ?? null,
+          repoFullName: (row["repo_full_name"] as string | null) ?? null,
+          repoCommitSha: (row["repo_commit_sha"] as string | null) ?? null,
+          filePath: (row["file_path"] as string | null) ?? null,
+          symbolName: (row["symbol_name"] as string | null) ?? null,
+        }),
+        text: row["text"] as string,
+        score: 1,
+      }));
+
+      this.recordAudit({
+        actor: principal.id,
+        action: "search",
+        scope: scopes[0] as string,
+        queryHash: sha256Hex(input.query),
+        resultCount: exactHits.length,
+      });
+
+      if (exactHits.length === 0) {
+        return {
+          query: input.query,
+          scopes,
+          effectiveCleanRoomMode: effectiveMode,
+          abstained: true,
+          abstainReason: "no_matches",
+          hits: [],
+          nearMisses: [],
+        };
+      }
+      return {
+        query: input.query,
+        scopes,
+        effectiveCleanRoomMode: effectiveMode,
+        abstained: false,
+        hits: exactHits,
+        nearMisses: [],
+      };
+    }
 
     const candidates = this.db
       .prepare(
@@ -2476,13 +2601,55 @@ export class StudioHub {
     }
   }
 
+  async getFactReviewLeads(
+    principal: StudioPrincipal,
+    factId: string,
+  ): Promise<
+    readonly {
+      readonly memoryId: string;
+      readonly scope: string;
+      readonly text: string;
+      readonly score: number;
+      readonly polarityCue: boolean;
+    }[]
+  > {
+    const { scope: fScope, text } = this.ownedFact(principal, factId);
+    const factText = (text ?? "").trim();
+    if (!factText) return [];
+    const polarityRe =
+      /\b(?:always|never|must(?:\s+not)?|do\s+not|don't|forbid|ban|sempre|nunca|jamais|proibido|nao|não)\b/i;
+    const factPolarity = polarityRe.test(factText);
+    const hits = await this.relembra.find(principal, {
+      query: factText,
+      scope: fScope,
+      limit: 5,
+    });
+    return hits.map((h) => ({
+      memoryId: h.memory.id,
+      scope: h.memory.scope,
+      text: h.memory.revision.text,
+      score: h.score,
+      polarityCue: factPolarity || polarityRe.test(h.memory.revision.text),
+    }));
+  }
+
   async approveFactToRelembra(
     principal: StudioPrincipal,
-    input: { readonly factId: string; readonly editedText?: string | undefined },
-  ): Promise<{ readonly memoryId: string; readonly bridgeId: string; readonly scope: string }> {
+    input: {
+      readonly factId: string;
+      readonly editedText?: string | undefined;
+      readonly supersedesMemoryId?: string | undefined;
+    },
+  ): Promise<{
+    readonly memoryId: string;
+    readonly bridgeId: string;
+    readonly scope: string;
+    readonly supersededMemoryId?: string | undefined;
+  }> {
     const { scope: fScope, text, itemId, spanId } = this.ownedFact(principal, input.factId);
     const textToPromote = (input.editedText ?? text ?? "").trim();
     if (!itemId) throw new RangeError("fact must cite an immutable source item");
+    const supersedesMemoryId = input.supersedesMemoryId?.trim() || undefined;
 
     const sourceAliveQuery = `SELECT i.id, i.artifact_id FROM item i
        LEFT JOIN artifact a ON a.id = i.artifact_id
@@ -2513,6 +2680,30 @@ export class StudioHub {
     const startAt = this.clock.now();
     const { artifactId } = this.runImmediate(() => {
       this.requireOpenReview(input.factId, fScope);
+      if (supersedesMemoryId !== undefined) {
+        if (!principal.writable.includes(fScope)) {
+          throw new ScopeDeniedError("write");
+        }
+        const pred = this.db
+          .prepare("SELECT status, pinned FROM memories WHERE id = ? AND scope = ?")
+          .get(supersedesMemoryId, fScope) as { status: string; pinned: number } | undefined;
+        if (pred?.status !== "live") {
+          throw new MemoryNotFoundError();
+        }
+        if (pred.pinned === 1 && !principal.pinnable.includes(fScope)) {
+          throw new ScopeDeniedError("pin");
+        }
+        const conflictRow = this.db
+          .prepare(
+            `SELECT 1 FROM deletion_ledger
+             WHERE scope = ? AND reason = 'pending_fact_promotion' AND status = 'running'
+               AND json_valid(proof_json) AND json_extract(proof_json, '$.supersedesMemoryId') = ?`,
+          )
+          .get(fScope, supersedesMemoryId);
+        if (conflictRow) {
+          throw new FactReviewConflict(true);
+        }
+      }
       const srcRow = this.db.prepare(sourceAliveQuery).get(itemId) as
         | { id: string; artifact_id: string | null }
         | undefined;
@@ -2533,6 +2724,7 @@ export class StudioHub {
             artifactId: srcRow.artifact_id,
             opId,
             principalId: principal.id,
+            ...(supersedesMemoryId === undefined ? {} : { supersedesMemoryId }),
           }),
         );
       return { artifactId: srcRow.artifact_id };
@@ -2540,30 +2732,38 @@ export class StudioHub {
 
     inProcessPromotions.add(promLedgerId);
     try {
-      const noted = await this.relembra
-        .note(principal, {
-          scope: fScope,
-          text: textToPromote,
-          opId,
-          provenance: {
-            ...principal.provenance,
-            trust: "owner",
-            source: `studio:${itemId}${spanId ? `:${spanId}` : ""}`,
-          },
-        })
-        .catch((err) => {
-          // An acknowledgement can fail after commit. Keep that reservation until
-          // recovery redacts the orphan, even if checking the operation itself fails.
-          this.db
-            .prepare(
-              `UPDATE deletion_ledger SET status = 'failed', completed_at = ?
-               WHERE id = ? AND NOT EXISTS (
-                 SELECT 1 FROM ops WHERE principal_id = ? AND op_id = ? AND memory_id IS NOT NULL
-               )`,
-            )
-            .run(this.clock.now(), promLedgerId, principal.id, opId);
-          throw err;
-        });
+      const prov = {
+        ...principal.provenance,
+        trust: "owner" as const,
+        source: `studio:${itemId}${spanId ? `:${spanId}` : ""}`,
+      };
+      const layer3Write =
+        supersedesMemoryId !== undefined
+          ? this.relembra.supersede(principal, {
+              memoryId: supersedesMemoryId,
+              text: textToPromote,
+              opId,
+              provenance: prov,
+            })
+          : this.relembra.note(principal, {
+              scope: fScope,
+              text: textToPromote,
+              opId,
+              provenance: prov,
+            });
+      const noted = await layer3Write.catch((err) => {
+        // An acknowledgement can fail after commit. Keep that reservation until
+        // recovery redacts the orphan, even if checking the operation itself fails.
+        this.db
+          .prepare(
+            `UPDATE deletion_ledger SET status = 'failed', completed_at = ?
+             WHERE id = ? AND NOT EXISTS (
+               SELECT 1 FROM ops WHERE principal_id = ? AND op_id = ? AND memory_id IS NOT NULL
+             )`,
+          )
+          .run(this.clock.now(), promLedgerId, principal.id, opId);
+        throw err;
+      });
 
       const bridgeId = `brg_${randomUUID()}`;
       const now = this.clock.now();
@@ -2585,6 +2785,7 @@ export class StudioHub {
                 opId,
                 principalId: principal.id,
                 orphanMemoryId: noted.id,
+                ...(supersedesMemoryId === undefined ? {} : { supersedesMemoryId }),
               }),
               promLedgerId,
             );
@@ -2642,7 +2843,12 @@ export class StudioHub {
         throw new MemoryNotFoundError();
       }
 
-      return { memoryId: noted.id, bridgeId, scope: fScope };
+      return {
+        memoryId: noted.id,
+        bridgeId,
+        scope: fScope,
+        ...(supersedesMemoryId === undefined ? {} : { supersededMemoryId: supersedesMemoryId }),
+      };
     } finally {
       inProcessPromotions.delete(promLedgerId);
     }
@@ -2977,6 +3183,7 @@ export class StudioHub {
         opId?: string;
         principalId?: string;
         orphanMemoryId?: string;
+        supersedesMemoryId?: string;
       };
       try {
         meta = JSON.parse(r.proof_json) as typeof meta;
@@ -3014,25 +3221,149 @@ export class StudioHub {
       }
 
       // Skip already-completed healthy promotions where fact was accepted & bridged unless source is deleted
-      const srcGone = meta.itemId
-        ? !this.db
+      const srcRow = meta.itemId
+        ? (this.db
             .prepare(
-              "SELECT 1 FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
+              "SELECT i.id, i.artifact_id FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
             )
-            .get(meta.itemId)
-        : true;
+            .get(meta.itemId) as { id: string; artifact_id: string | null } | undefined)
+        : undefined;
+      const hasActivePurge = (artifactId: string | null): boolean => {
+        if (!artifactId) return false;
+        const purgeRows = this.db
+          .prepare(
+            "SELECT proof_json FROM deletion_ledger WHERE scope = ? AND reason = 'owner_purge' AND status = 'running'",
+          )
+          .all(r.scope) as { proof_json: string | null }[];
+        for (const pr of purgeRows) {
+          if (!pr.proof_json) continue;
+          try {
+            const pm = JSON.parse(pr.proof_json) as { artifactId?: string };
+            if (pm.artifactId === artifactId) return true;
+          } catch {
+            // ignore malformed ledger proof
+          }
+        }
+        return false;
+      };
+      const srcGone = !srcRow || hasActivePurge(srcRow.artifact_id ?? meta.artifactId ?? null);
       const factRow = meta.factId
-        ? (this.db.prepare("SELECT status FROM fact WHERE id = ?").get(meta.factId) as
-            | { status: string }
+        ? (this.db
+            .prepare(
+              "SELECT status, scope, source_item_id AS itemId, source_span_id AS spanId FROM fact WHERE id = ?",
+            )
+            .get(meta.factId) as
+            | { status: string; scope: string; itemId: string | null; spanId: string | null }
             | undefined)
         : undefined;
       const unbridgedInterrupted = factRow?.status !== "accepted";
       if (!srcGone && !unbridgedInterrupted && r.status !== "pending") {
+        if (r.status === "running") {
+          this.db
+            .prepare(
+              "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ? AND status = 'running'",
+            )
+            .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
+        }
         continue;
       }
 
       attempted += 1;
       try {
+        if (
+          r.status !== "pending" &&
+          meta.supersedesMemoryId !== undefined &&
+          !srcGone &&
+          !this.isMemoryAlreadyRedacted(memoryId) &&
+          factRow?.status === "proposed" &&
+          meta.factId !== undefined &&
+          meta.itemId !== undefined
+        ) {
+          let outcome: "completed" | "already_completed" | "orphan" = "orphan";
+          this.runImmediate(() => {
+            const ledgerRow = this.db
+              .prepare("SELECT status FROM deletion_ledger WHERE id = ?")
+              .get(r.id) as { status: string } | undefined;
+            if (!ledgerRow || ledgerRow.status === "done") {
+              outcome = "already_completed";
+              return;
+            }
+            if (ledgerRow.status === "pending") {
+              outcome = "orphan";
+              return;
+            }
+            const aliveRow = this.db
+              .prepare(
+                "SELECT i.id, i.artifact_id FROM item i LEFT JOIN artifact a ON a.id = i.artifact_id WHERE i.id = ? AND i.deleted_at IS NULL AND (a.id IS NULL OR a.deleted_at IS NULL)",
+              )
+              .get(meta.itemId as string) as { id: string; artifact_id: string | null } | undefined;
+            if (!aliveRow || hasActivePurge(aliveRow.artifact_id ?? meta.artifactId ?? null)) {
+              outcome = "orphan";
+              return;
+            }
+            const freshFact = this.db
+              .prepare(
+                "SELECT status, scope, source_item_id AS itemId, source_span_id AS spanId FROM fact WHERE id = ?",
+              )
+              .get(meta.factId as string) as
+              | { status: string; scope: string; itemId: string | null; spanId: string | null }
+              | undefined;
+            const existingBridge = this.db
+              .prepare("SELECT 1 FROM memory_citation_bridge WHERE fact_id = ?")
+              .get(meta.factId as string);
+            if (existingBridge || freshFact?.status === "accepted") {
+              this.db
+                .prepare(
+                  "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ? AND status != 'done'",
+                )
+                .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
+              outcome = "already_completed";
+              return;
+            }
+            if (freshFact?.status !== "proposed") {
+              outcome = "orphan";
+              return;
+            }
+            const memRow = this.db
+              .prepare("SELECT revision_number, scope, status FROM memories WHERE id = ?")
+              .get(memoryId) as
+              | { revision_number: number; scope: string; status: string }
+              | undefined;
+            if (memRow?.status !== "live") {
+              outcome = "orphan";
+              return;
+            }
+            this.db
+              .prepare("UPDATE fact SET status = 'accepted' WHERE id = ?")
+              .run(meta.factId as string);
+            this.db
+              .prepare(
+                `INSERT INTO memory_citation_bridge(
+                   id, relembra_memory_id, relembra_scope, relembra_revision, fact_id, item_id, span_id, promoted_by, promoted_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                `brg_${randomUUID()}`,
+                memoryId,
+                memRow.scope,
+                memRow.revision_number,
+                meta.factId as string,
+                freshFact.itemId ?? (meta.itemId as string),
+                freshFact.spanId,
+                meta.principalId ?? principal.id,
+                now,
+              );
+            this.db
+              .prepare(
+                "UPDATE deletion_ledger SET status = 'done', completed_at = ?, proof_json = ? WHERE id = ?",
+              )
+              .run(now, JSON.stringify({ ...meta, completedInRecovery: true, memoryId }), r.id);
+            outcome = "completed";
+          });
+          if (outcome !== "orphan") {
+            continue;
+          }
+        }
         if (!this.isMemoryAlreadyRedacted(memoryId)) {
           await this.relembra.redact(principal, { memoryId });
         }

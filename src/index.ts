@@ -1,3 +1,5 @@
+export * from "./audit/audit.js";
+export * from "./cli/instructions.js";
 export * from "./connectors/github.js";
 export * from "./connectors/note.js";
 export * from "./connectors/pdf.js";
@@ -12,6 +14,8 @@ export * from "./docs/diff.js";
 export * from "./docs/path.js";
 export * from "./docs/sync.js";
 export * from "./eval/suite.js";
+export * from "./import/quote-verifier.js";
+export * from "./import/sqlite-importers.js";
 export * from "./mcp/dispatcher.js";
 export * from "./mcp/manifest.js";
 export * from "./mcp/stdio.js";

@@ -50,13 +50,15 @@ describe("Relembra Studio Step 2: Schema v3.1, Coexistence, Clean-Room, Dossiers
       const studioDb = openStudioDatabase({ dbPath, vaultDir });
       try {
         const integrity = studioDb.checkIntegrity();
-        expect(integrity).toEqual({
+        expect(integrity).toMatchObject({
           dbOk: true,
           ftsOk: true,
           foreignKeys: 1,
           recursiveTriggers: 1,
           secureDelete: 1,
         });
+        expect(integrity.sqliteVersion).toMatch(/^\d+\.\d+\.\d+/);
+        expect(typeof integrity.fts5SecureDeleteSafe).toBe("boolean");
 
         const hub = new StudioHub({ studioDb });
         const ownerAll = makePrincipal(

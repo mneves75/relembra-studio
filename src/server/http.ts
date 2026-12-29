@@ -1123,6 +1123,13 @@ export async function startStudioHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname.startsWith("/api/facts/") && pathname.endsWith("/leads")) {
+        const factId = segmentBetween(pathname, "/api/facts/", "/leads");
+        const leads = await options.hub.getFactReviewLeads(principal, factId);
+        replyJson(200, { leads });
+        return;
+      }
+
       if (
         method === "POST" &&
         pathname.startsWith("/api/facts/") &&
@@ -1133,6 +1140,8 @@ export async function startStudioHttpServer(
         const promoted = await options.hub.approveFactToRelembra(principal, {
           factId,
           editedText: typeof body["editedText"] === "string" ? body["editedText"] : undefined,
+          supersedesMemoryId:
+            typeof body["supersedesMemoryId"] === "string" ? body["supersedesMemoryId"] : undefined,
         });
         sse.publish({
           event: "upsert",
