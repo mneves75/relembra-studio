@@ -334,7 +334,7 @@ export function runStudioAudit(
     const ph = scopes.map(() => "?").join(", ");
     const memRows = db
       .prepare(
-        `SELECT id, scope, status, text, superseded_by, sources
+        `SELECT id, scope, status, text, revision_number, superseded_by, sources
          FROM memories WHERE scope IN (${ph}) ORDER BY seq ASC`,
       )
       .all(...scopes) as {
@@ -342,6 +342,7 @@ export function runStudioAudit(
       scope: string;
       status: string;
       text: string;
+      revision_number: number;
       superseded_by: string | null;
       sources: string | null;
     }[];
@@ -417,17 +418,47 @@ export function runStudioAudit(
         try {
           const parsed = JSON.parse(m.sources) as unknown;
           if (Array.isArray(parsed)) {
-            for (const srcId of parsed) {
-              if (typeof srcId !== "string") continue;
+            for (const src of parsed) {
+              if (
+                typeof src !== "object" ||
+                src === null ||
+                Array.isArray(src) ||
+                typeof (src as { memoryId?: unknown }).memoryId !== "string" ||
+                typeof (src as { revision?: unknown }).revision !== "number"
+              ) {
+                continue;
+              }
+              const { memoryId: srcId, revision: expectedRev } = src as {
+                memoryId: string;
+                revision: number;
+              };
               const srcMem = byId.get(srcId);
-              if (srcMem && srcMem.status !== "live") {
+              if (!srcMem) {
                 findings.push({
                   kind: "stale_summary",
                   severity: "warn",
                   scope: m.scope,
                   memoryId: m.id,
                   targetId: srcId,
-                  message: `Summary ${m.id} references ${srcMem.status} source memory ${srcId}`,
+                  message: `Summary ${m.id} references missing source memory ${srcId}@${expectedRev}`,
+                });
+              } else if (srcMem.status !== "live") {
+                findings.push({
+                  kind: "stale_summary",
+                  severity: "warn",
+                  scope: m.scope,
+                  memoryId: m.id,
+                  targetId: srcId,
+                  message: `Summary ${m.id} references ${srcMem.status} source memory ${srcId}@${expectedRev}`,
+                });
+              } else if (srcMem.revision_number !== expectedRev) {
+                findings.push({
+                  kind: "stale_summary",
+                  severity: "warn",
+                  scope: m.scope,
+                  memoryId: m.id,
+                  targetId: srcId,
+                  message: `Summary ${m.id} references revision ${expectedRev} of ${srcId} (current revision ${srcMem.revision_number})`,
                 });
               }
             }

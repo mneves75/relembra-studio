@@ -160,6 +160,17 @@ describe("Studio audit, exact-ID search fast path, and anchor freshness", () => 
           text: "Current database pool setting is 16 connections today",
           provenance: { ...owner.provenance, trust: "owner" },
         });
+        await hub.relembra.note(owner, {
+          scope: "research/global",
+          text: "Legacy summary citing superseded pool setting.",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        studioDb.db
+          .prepare("UPDATE memories SET sources = ? WHERE text = ?")
+          .run(
+            JSON.stringify([{ memoryId: oldMem.id, revision: 1 }]),
+            "Legacy summary citing superseded pool setting.",
+          );
 
         await runner.submitAndWait(owner, {
           scope: "research/global",
@@ -205,6 +216,9 @@ describe("Studio audit, exact-ID search fast path, and anchor freshness", () => 
         ).toBe(true);
         expect(report.findings.some((f) => f.kind === "overlap_lead")).toBe(true);
         expect(report.findings.some((f) => f.kind === "one_time_note_lead")).toBe(true);
+        expect(
+          report.findings.some((f) => f.kind === "stale_summary" && f.targetId === oldMem.id),
+        ).toBe(true);
 
         const mdPath = join(dir, "audit.md");
         writeAuditMarkdownFile(mdPath, formatStudioAuditMarkdown(report));

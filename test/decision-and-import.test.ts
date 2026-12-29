@@ -297,4 +297,71 @@ describe("doc decision ADR, quote-verifier staging, and read-only SQLite importe
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("sqlite-importers include scope in replay identity and do not poison ledger on failed/cancelled jobs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rst-imp-edge-"));
+    try {
+      const studioDb = openStudioDatabase({
+        dbPath: join(dir, "studio.db"),
+        vaultDir: join(dir, "vault"),
+      });
+      try {
+        const hub = new StudioHub({ studioDb });
+        const runner = new IngestJobRunner({ hub });
+        const ownerA = makeOwner("scope/a");
+        const ownerB = makeOwner("scope/b");
+        const srcDb = join(dir, "shared.db");
+        const sdb = new DatabaseSync(srcDb);
+        sdb.exec("CREATE TABLE memories (id TEXT PRIMARY KEY, title TEXT, content TEXT);");
+        sdb.exec(
+          "INSERT INTO memories VALUES ('e1', 'Shared Note', 'Cross-scope deterministic import entry');",
+        );
+        sdb.close();
+        const ledgerPath = join(dir, "shared-ledger.json");
+
+        // Import same DB into two distinct scopes sharing one ledger.
+        const resA = await importExternalMemoryDb(runner, ownerA, {
+          format: "etch",
+          sourceDbPath: srcDb,
+          scope: "scope/a",
+          whySaved: "Import into scope A",
+          replayLedgerPath: ledgerPath,
+        });
+        const resB = await importExternalMemoryDb(runner, ownerB, {
+          format: "etch",
+          sourceDbPath: srcDb,
+          scope: "scope/b",
+          whySaved: "Import into scope B",
+          replayLedgerPath: ledgerPath,
+        });
+        expect(resA.imported).toBe(1);
+        expect(resB.imported).toBe(1);
+        expect(resB.skippedReplay).toBe(0);
+
+        // Failed or cancelled runner outcome must increment failed, not imported, and keep ledger clean.
+        const fakeLedger = join(dir, "failed-ledger.json");
+        const fakeRunner = {
+          submitAndWait: async () => ({
+            job: { state: "failed" as const },
+            artifact: undefined,
+          }),
+        } as unknown as IngestJobRunner;
+        const failedRes = await importExternalMemoryDb(fakeRunner, ownerA, {
+          format: "etch",
+          sourceDbPath: srcDb,
+          scope: "scope/a",
+          whySaved: "Test failed job handling",
+          replayLedgerPath: fakeLedger,
+        });
+        expect(failedRes.imported).toBe(0);
+        expect(failedRes.failed).toBe(1);
+        expect(failedRes.hashes).toEqual([]);
+        expect(JSON.parse(readFileSync(fakeLedger, "utf8")).hashes).toEqual([]);
+      } finally {
+        await studioDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

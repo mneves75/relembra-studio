@@ -370,7 +370,8 @@ test("approve and supersede validates predecessor, blocks concurrent targets, an
     ).toBe(1);
     (hub.relembra as { supersede: typeof origSupersede }).supersede = origSupersede;
 
-    // Crash after supersede commits before bridge creation: reconcilePendingPromotions redacts orphan.
+    // Crash after supersede commits before bridge creation with source alive:
+    // reconcilePendingPromotions completes the bridge forward so neither memory is lost.
     const pred2 = await hub.relembra.note(owner, {
       scope,
       text: "Second predecessor for crash recovery test",
@@ -379,10 +380,12 @@ test("approve and supersede validates predecessor, blocks concurrent targets, an
     const { id: factCrash } = hub.proposeFactCandidate(owner, {
       scope,
       ...source,
-      proposedText: "Replacement orphaned during crash after supersede",
+      proposedText: "Replacement completed forward during recovery after supersede",
     });
+    let replacementId = "";
     (hub.relembra as { supersede: typeof origSupersede }).supersede = async (p, inp) => {
-      await origSupersede(p, inp);
+      const res = await origSupersede(p, inp);
+      replacementId = res.id;
       throw new Error("simulated crash after supersede");
     };
     await expect(
@@ -391,23 +394,70 @@ test("approve and supersede validates predecessor, blocks concurrent targets, an
         supersedesMemoryId: pred2.id,
       }),
     ).rejects.toThrow("simulated crash after supersede");
-    expect((await other.reconcilePendingPromotions(owner)).redacted).toBe(1);
+    const recovery = await other.reconcilePendingPromotions(owner);
+    expect(recovery.redacted).toBe(0);
+    expect(recovery.failed).toBe(0);
     expect(
       hub.db
         .prepare(
-          "SELECT count(*) AS n FROM memories WHERE superseded_by IS NOT NULL AND status = 'superseded' AND id = ?",
+          "SELECT count(*) AS n FROM memories WHERE superseded_by = ? AND status = 'superseded' AND id = ?",
         )
-        .get(pred2.id)?.["n"],
+        .get(replacementId, pred2.id)?.["n"],
     ).toBe(1);
+    expect(
+      hub.db.prepare("SELECT status FROM memories WHERE id = ?").get(replacementId)?.["status"],
+    ).toBe("live");
+    expect(
+      hub.db
+        .prepare("SELECT count(*) AS n FROM memory_citation_bridge WHERE fact_id = ?")
+        .get(factCrash)?.["n"],
+    ).toBe(1);
+    expect(hub.db.prepare("SELECT status FROM fact WHERE id = ?").get(factCrash)?.["status"]).toBe(
+      "accepted",
+    );
     const ledgerProof = hub.db
       .prepare(
         "SELECT proof_json FROM deletion_ledger WHERE reason = 'pending_fact_promotion' AND json_extract(proof_json, '$.factId') = ?",
       )
       .get(factCrash) as { proof_json: string } | undefined;
-    expect(JSON.parse(ledgerProof?.proof_json ?? "{}").supersedesMemoryId).toBe(pred2.id);
-    expect(hub.db.prepare("SELECT status FROM fact WHERE id = ?").get(factCrash)?.["status"]).toBe(
-      "proposed",
-    );
+    const parsedProof = JSON.parse(ledgerProof?.proof_json ?? "{}") as {
+      supersedesMemoryId?: string;
+      completedInRecovery?: boolean;
+    };
+    expect(parsedProof.supersedesMemoryId).toBe(pred2.id);
+    expect(parsedProof.completedInRecovery).toBe(true);
+
+    // Crash after supersede when source is purged before recovery: replacement MUST be redacted.
+    const purgedSource = seedArticle(hub, scope);
+    const pred3 = await hub.relembra.note(owner, {
+      scope,
+      text: "Third predecessor for purged-source recovery test",
+      provenance: { ...owner.provenance, trust: "owner" },
+    });
+    const { id: factPurged } = hub.proposeFactCandidate(owner, {
+      scope,
+      ...purgedSource,
+      proposedText: "Replacement whose source vanished before recovery",
+    });
+    let purgedReplacementId = "";
+    (hub.relembra as { supersede: typeof origSupersede }).supersede = async (p, inp) => {
+      const res = await origSupersede(p, inp);
+      purgedReplacementId = res.id;
+      throw new Error("simulated crash before source purge");
+    };
+    await expect(
+      hub.approveFactToRelembra(owner, {
+        factId: factPurged,
+        supersedesMemoryId: pred3.id,
+      }),
+    ).rejects.toThrow("simulated crash before source purge");
+    hub.db
+      .prepare("UPDATE item SET deleted_at = ? WHERE id = ?")
+      .run(Date.now(), purgedSource.itemId);
+    expect((await other.reconcilePendingPromotions(owner)).redacted).toBe(1);
+    expect(
+      hub.db.prepare("SELECT status FROM memories WHERE id = ?").get(purgedReplacementId),
+    ).toBeUndefined();
   }));
 
 test("lists preserve scoped results, claim order, empty cells and unrounded confidence", () =>

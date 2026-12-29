@@ -34,6 +34,7 @@ export interface ImportDbResult {
   readonly scanned: number;
   readonly imported: number;
   readonly skippedReplay: number;
+  readonly failed: number;
   readonly redactedCount: number;
   readonly hashes: readonly string[];
 }
@@ -168,12 +169,13 @@ export async function importExternalMemoryDb(
 
   let imported = 0;
   let skippedReplay = 0;
+  let failed = 0;
   let redactedCount = 0;
   const recordedHashes: string[] = [];
 
   for (const rec of records) {
     const normalized = rec.text.replace(/\r\n/g, "\n").trim();
-    const hash = sha256Hex(`${options.format}\0${rec.sourceId}\0${normalized}`);
+    const hash = sha256Hex(`${options.format}\0${options.scope}\0${rec.sourceId}\0${normalized}`);
     if (ledger.has(hash)) {
       skippedReplay += 1;
       continue;
@@ -185,7 +187,7 @@ export async function importExternalMemoryDb(
     }
     if (!dryRun) {
       const docPath = normalizeDocPath(`imports/${options.format}/${hash.slice(0, 16)}.md`);
-      await runner.submitAndWait(principal, {
+      const res = await runner.submitAndWait(principal, {
         scope: options.scope,
         opId: `import_${options.format}_${hash.slice(0, 24)}`,
         modality: "agent_note",
@@ -194,9 +196,13 @@ export async function importExternalMemoryDb(
         text: scrubbedText.text,
         whySaved,
       });
-      imported += 1;
-      ledger.add(hash);
-      recordedHashes.push(hash);
+      if (res.job.state === "completed" && res.artifact !== undefined) {
+        imported += 1;
+        ledger.add(hash);
+        recordedHashes.push(hash);
+      } else {
+        failed += 1;
+      }
     } else {
       imported += 1;
       recordedHashes.push(hash);
@@ -214,6 +220,7 @@ export async function importExternalMemoryDb(
     scanned: records.length,
     imported,
     skippedReplay,
+    failed,
     redactedCount,
     hashes: recordedHashes,
   };

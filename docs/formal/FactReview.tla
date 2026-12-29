@@ -49,10 +49,23 @@ Commit(r) ==
 
 RecoverOrFail(r) ==
   /\ r \in running
+  /\ (~GuardSupersede \/ ~(live /\ r \in written /\ r \in superseding))
   /\ running' = running \ {r}
   /\ written' = written \ {r}
   /\ superseding' = superseding \ {r}
   /\ UNCHANGED <<decision, bridges, rejected, live, predLive, supCommitted>>
+
+\* A committed supersede whose source is still live completes forward during recovery
+\* so neither predecessor nor replacement is lost.
+CompleteRecovery(r) ==
+  /\ GuardSupersede
+  /\ live /\ r \in written /\ r \in superseding
+  /\ running' = running \ {r}
+  /\ written' = written \ {r}
+  /\ superseding' = superseding \ {r}
+  /\ decision' = "accepted"
+  /\ bridges' = bridges \cup {r}
+  /\ UNCHANGED <<rejected, live, predLive, supCommitted>>
 
 Bridge(r) ==
   /\ live /\ r \in written
@@ -71,7 +84,7 @@ Hide ==
 Next ==
   \/ \E r \in Reviewers : Start(r) \/ StartSupersede(r)
   \/ Reject
-  \/ \E r \in Reviewers : Commit(r) \/ RecoverOrFail(r) \/ Bridge(r)
+  \/ \E r \in Reviewers : Commit(r) \/ RecoverOrFail(r) \/ CompleteRecovery(r) \/ Bridge(r)
   \/ Hide
 
 Spec == Init /\ [][Next]_vars
@@ -86,4 +99,5 @@ SupersedeSafe ==
   /\ Cardinality(superseding) <= 1
   /\ Cardinality(supCommitted) <= 1
   /\ (supCommitted # {} => ~predLive)
+  /\ ((supCommitted # {} /\ live) => (supCommitted \subseteq written \/ supCommitted \subseteq bridges))
 =============================================================================
