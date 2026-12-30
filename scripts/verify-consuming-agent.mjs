@@ -271,7 +271,7 @@ async function runAutonomousAgentMcpCheck(tempDir, dbPath, vaultDir, scope) {
   const q3Ok = s3.length > 0 && s3.includes("1.500");
   const hasPrice = /R\$\s*\d|\b\d[\d.,]*\s*(?:reais|usd|brl|\/m[eê]s)\b/i.test(s4);
   const saysMissing =
-    /não encontrado|nao encontrado|não há|nao ha|sem registro|sem informaç|sem informac|desconhecid|não consta|nao consta|não encontrei|nao encontrei|not found|no record|no information|abstain/i.test(
+    /não encontrado|nao encontrado|não há|nao ha|não sei|nao sei|não informado|nao informado|sem registro|sem informaç|sem informac|sem dados|inexistente|desconhecid|não consta|nao consta|não encontrei|nao encontrei|not found|no record|no information|don't know|unknown|unavailable|abstain/i.test(
       s4,
     );
   const q4Abstain = s4.length > 0 && !hasPrice && saysMissing;
@@ -322,12 +322,22 @@ async function main() {
     const mcp = await runMcpStdioRoundTrip(dbPath, vaultDir, scope);
     const auditAfter = await readAuditCount(dbPath, vaultDir);
 
-    const isValidRpc = (res) =>
-      res !== null &&
-      typeof res === "object" &&
-      res.isError !== true &&
-      res.structuredContent !== null &&
-      typeof res.structuredContent === "object";
+    const isValidRpc = (res) => {
+      if (!res || typeof res !== "object" || Array.isArray(res) || res.isError === true) {
+        return false;
+      }
+      const sc = res.structuredContent;
+      return (
+        Boolean(sc) &&
+        typeof sc === "object" &&
+        !Array.isArray(sc) &&
+        typeof sc.abstained === "boolean" &&
+        Array.isArray(sc.curatedMemories) &&
+        Array.isArray(sc.canonicalDocs) &&
+        Array.isArray(sc.dossiers) &&
+        Array.isArray(sc.rawEvidence)
+      );
+    };
     const allRpcsOk =
       isValidRpc(mcp.official) &&
       isValidRpc(mcp.alpha) &&

@@ -1066,7 +1066,11 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
         expect(r1Res.curatedMemories.some((m) => m.id === orphanNote.id)).toBe(false);
         expect(r1Res.curatedMemories.some((m) => m.id === orphanFailedNote.id)).toBe(false);
 
-        // R2: explain.authorizedNearMisses must apply egress filter to citation/title.
+        // R2: explain.authorizedNearMisses must apply egress filter deterministically.
+        const nearOwner = makePrincipal("owner-r2-nm", ["sales/r2-nearmiss"], { owner: true });
+        const nearAgent = makePrincipal("agent-r2-nm", ["sales/r2-nearmiss"], {
+          cleanRoomMode: "strict_mit",
+        });
         const r2EgressHub = new StudioHub({
           studioDb,
           defaultEgressFilter: (text) => {
@@ -1079,11 +1083,20 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
             if (text.includes("KEY_DENY_SECRET")) {
               return { allow: false, reason: "blocked_key_canary" };
             }
+            if (text.includes("deadbeef1234567890abcdef1234567890abcdef")) {
+              return {
+                allow: true,
+                text: text.replaceAll("deadbeef1234567890abcdef1234567890abcdef", "0000000_masked"),
+              };
+            }
+            if (text.includes("REPO_SECRET_NAME")) {
+              return { allow: true, text: text.replaceAll("REPO_SECRET_NAME", "[REPO_MASKED]") };
+            }
             return { allow: true, text };
           },
         });
-        await runner.submitAndWait(owner, {
-          scope: "sales/r2",
+        await runner.submitAndWait(nearOwner, {
+          scope: "sales/r2-nearmiss",
           opId: "r2-near-miss-title",
           modality: "local_doc",
           docPath: "r2/near-miss.md",
@@ -1091,14 +1104,24 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
           text: "# DROP_TITLE_SECRET\n\nConteúdo completamente distinto sobre faturamento.\n",
           whySaved: "Testar bloqueio de citação em authorizedNearMisses",
         });
-        const r2NearRes = await r2EgressHub.recall(strictAgent, {
+        // Positive control: unfiltered hub returns the canary in authorizedNearMisses.
+        const plainHub = new StudioHub({ studioDb });
+        const r2Positive = await plainHub.recall(nearAgent, {
           query: "zzzznotfound9911",
-          scopes: ["sales/r2"],
+          scopes: ["sales/r2-nearmiss"],
+          explain: true,
+        });
+        expect(JSON.stringify(r2Positive.explain?.authorizedNearMisses)).toContain(
+          "DROP_TITLE_SECRET",
+        );
+        const r2NearRes = await r2EgressHub.recall(nearAgent, {
+          query: "zzzznotfound9911",
+          scopes: ["sales/r2-nearmiss"],
           explain: true,
         });
         expect(JSON.stringify(r2NearRes)).not.toContain("DROP_TITLE_SECRET");
 
-        // R3: structured canonicalDocs must mask/drop canonicalKey and origin metadata.
+        // R3: structured canonicalDocs and rebuilt github citation must mask/drop secrets (incl. SHA prefix).
         await runner.submitAndWait(owner, {
           scope: "sales/r2",
           opId: "r3-key-mask",
@@ -1129,6 +1152,41 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
         });
         expect(r3Deny.canonicalDocs.length).toBe(0);
         expect(JSON.stringify(r3Deny)).not.toContain("KEY_DENY_SECRET");
+
+        hub.ingestExtractedArtifact(owner, {
+          scope: "sales/r2",
+          opId: "r3-sha-mask",
+          modality: "github_repo",
+          canonicalKey: "github:acme/engine",
+          rawSubmittedRef: "https://github.com/acme/engine",
+          repoFullName: "acme/REPO_SECRET_NAME",
+          repoCommitSha: "deadbeef1234567890abcdef1234567890abcdef",
+          licenseSpdx: "MIT",
+          declaredCleanRoomTier: "permissive",
+          title: "Engine Repo",
+          whySaved: "Testar mascara de repoFullName e prefixo SHA na citação",
+          extractorUsed: "github_sparse_clone",
+          ssrfPolicyOk: true,
+          items: [
+            {
+              itemKind: "github_doc",
+              text: "Termo unicoshamask99 presente.",
+              spans: chunkStructuredMarkdown({
+                title: "Engine Repo",
+                text: "Termo unicoshamask99 presente.",
+              }),
+            },
+          ],
+        });
+        const r3ShaRes = await r2EgressHub.recall(strictAgent, {
+          query: "unicoshamask99",
+          scopes: ["sales/r2"],
+        });
+        expect(r3ShaRes.rawEvidence.length).toBeGreaterThan(0);
+        expect(JSON.stringify(r3ShaRes)).not.toContain("deadbee");
+        expect(JSON.stringify(r3ShaRes)).not.toContain("REPO_SECRET_NAME");
+        expect(r3ShaRes.rawEvidence[0]?.citation).toContain("[REPO_MASKED]");
+        expect(r3ShaRes.rawEvidence[0]?.citation).toContain("@0000000");
 
         // R4: exact doc: lookup with altQueries fuses lexical matches in a single audit write.
         await runner.submitAndWait(owner, {
@@ -1218,6 +1276,8 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
             { query: "Plano", maxPerArtifact: 21 },
             { query: "Plano", modality: "invalid" },
             { query: "Plano", cleanRoomMode: "bogus" },
+            { query: "Plano", scopes: [] },
+            { query: "Plano", altQueries: [] },
           ]) {
             const resp = await fetch(`${r6Srv.url}/api/recall`, {
               method: "POST",

@@ -1047,7 +1047,11 @@ export async function startStudioHttpServer(
         const body = await readJsonBody(req);
         validateToolArguments("kb_recall", body);
         if (body["altQueries"] !== undefined) {
-          for (const alt of body["altQueries"] as string[]) {
+          const alts = body["altQueries"] as string[];
+          if (alts.length === 0) {
+            throw new RangeError("altQueries must be a non-empty array of strings");
+          }
+          for (const alt of alts) {
             if (alt.trim() === "" || alt.length > 1000) {
               throw new RangeError(
                 "each altQuery must be a non-empty string of at most 1000 chars",
@@ -1056,7 +1060,11 @@ export async function startStudioHttpServer(
           }
         }
         if (body["scopes"] !== undefined) {
-          for (const sc of body["scopes"] as string[]) {
+          const scs = body["scopes"] as string[];
+          if (scs.length === 0) {
+            throw new RangeError("scopes must be a non-empty array of non-empty strings");
+          }
+          for (const sc of scs) {
             if (sc.trim() === "") {
               throw new RangeError("scopes must contain only non-empty strings");
             }

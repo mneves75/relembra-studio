@@ -2039,12 +2039,26 @@ export class StudioHub {
       throw new RangeError("query must be at most 1000 characters");
     }
     if (input.altQueries !== undefined) {
-      if (!Array.isArray(input.altQueries) || input.altQueries.length > 3) {
-        throw new RangeError("altQueries must be an array of at most 3 strings");
+      if (
+        !Array.isArray(input.altQueries) ||
+        input.altQueries.length === 0 ||
+        input.altQueries.length > 3
+      ) {
+        throw new RangeError("altQueries must be a non-empty array of at most 3 strings");
       }
       for (const alt of input.altQueries) {
         if (typeof alt !== "string" || alt.trim() === "" || alt.length > 1000) {
           throw new RangeError("each altQuery must be a non-empty string of at most 1000 chars");
+        }
+      }
+    }
+    if (input.scopes !== undefined) {
+      if (!Array.isArray(input.scopes) || input.scopes.length === 0) {
+        throw new RangeError("scopes must be a non-empty array of non-empty strings");
+      }
+      for (const sc of input.scopes) {
+        if (typeof sc !== "string" || sc.trim() === "") {
+          throw new RangeError("scopes must contain only non-empty strings");
         }
       }
     }
@@ -2624,14 +2638,8 @@ export class StudioHub {
     const filterSpan = async (h: SpanHit): Promise<SpanHit | undefined> => {
       const safeText = await filterText(h.text);
       const safeTitle = await filterText(h.title);
-      const safeCitation = await filterText(h.citation);
       const safeCanonicalKey = await filterText(h.canonicalKey);
-      if (
-        safeText === undefined ||
-        safeTitle === undefined ||
-        safeCitation === undefined ||
-        safeCanonicalKey === undefined
-      ) {
+      if (safeText === undefined || safeTitle === undefined || safeCanonicalKey === undefined) {
         return undefined;
       }
       const safeSection = await filterOptional(h.sectionPath);
@@ -2652,6 +2660,21 @@ export class StudioHub {
       ) {
         return undefined;
       }
+      const safeOriginalCitation = await filterText(h.citation);
+      if (safeOriginalCitation === undefined) return undefined;
+      const rebuiltCitation = buildSpanCitation({
+        modality: h.modality,
+        canonicalKey: safeCanonicalKey,
+        sectionPath: safeSection,
+        pageNumber: h.pageNumber,
+        timeStartMs: h.timeStartMs,
+        repoFullName: safeRepoFullName,
+        repoCommitSha: safeRepoCommitSha,
+        filePath: safeFile,
+        symbolName: safeSymbol,
+      });
+      const safeCitation = await filterText(rebuiltCitation);
+      if (safeCitation === undefined) return undefined;
       return {
         ...h,
         text: safeText,
