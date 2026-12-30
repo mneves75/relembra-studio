@@ -1048,12 +1048,15 @@ export class StudioMcpDispatcher {
           const promoted = await this.hub.approveFactToRelembra(principal, {
             factId,
             editedText: asOptionalString(args["editedText"]),
+            supersedesMemoryId: asOptionalString(args["supersedesMemoryId"]),
           });
           return {
             content: [
               {
                 type: "text",
-                text: `Promoted fact ${factId} to relembra memory ${promoted.memoryId}`,
+                text: promoted.supersededMemoryId
+                  ? `Promoted fact ${factId} to relembra memory ${promoted.memoryId} (superseding ${promoted.supersededMemoryId})`
+                  : `Promoted fact ${factId} to relembra memory ${promoted.memoryId}`,
               },
             ],
             structuredContent: { promoted },

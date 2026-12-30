@@ -5,6 +5,11 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import {
+  formatStudioAuditMarkdown,
+  runStudioAudit,
+  writeAuditMarkdownFile,
+} from "../audit/audit.js";
 import { IngestJobRunner } from "../connectors/runner.js";
 import { openStudioDatabase, type StudioDatabase } from "../db/database.js";
 import { assertValidWhySaved, StudioHub } from "../db/hub.js";
@@ -13,6 +18,7 @@ import { normalizeDocPath } from "../docs/path.js";
 import { exportWorkspaceMarkdown, importDirectoryToStudio } from "../docs/sync.js";
 import { runMeetingsRecallEval } from "../eval/meetings-recall.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
+import { type ExternalDbFormat, importExternalMemoryDb } from "../import/sqlite-importers.js";
 import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
 import { startMcpStdioTransport } from "../mcp/stdio.js";
 import { OrgDirectory } from "../org/directory.js";
@@ -22,6 +28,7 @@ import { startStudioHttpServer } from "../server/http.js";
 import type { Modality, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
 import { parseArgs } from "./args.js";
+import { STUDIO_AGENT_INSTRUCTIONS_TEXT } from "./instructions.js";
 import { ORG_HELP, runOrgCommand } from "./org.js";
 
 function resolvePaths({ flag, hasFlag }: ReturnType<typeof parseArgs>): {
@@ -117,6 +124,7 @@ Uso:
 
 Comandos:
   --version, -v                               Mostra a versão sem abrir o banco
+  instructions [--json]                       Mostra instruções curtas para agentes sem abrir o banco
   init [--db path | --use-relembra] [--vault dir]  Inicializa SQLite v3.1 e cofre privado
   serve [--port 4318] [--use-relembra] [--open [--browser chrome]] [--token tok]
         [--public-origin https://brain.empresa.com [--public-ui]]
@@ -139,9 +147,15 @@ Comandos:
   doc discard <draftItemId>                    Descarta rascunho aberto
   doc rollback (<artifactId> | --path p) --to-rev n --why ..
                                                Restaura revisão anterior como nova revisão
+  doc decision --slug s --title t --decision d --why .. [--context c] [--alternatives a] [--consequences k]
+                                               Salva ADR Markdown em decisions/<slug>.md
   export --out <dir> [--scope s]               Exporta documentos, dossiês e memórias em Markdown
   import-dir <dir> --why .. [--scope s] [--prefix p] [--dry-run]
                                                Importa pasta .md/.txt de forma idempotente
+  import-db --from etch|engram|claude-mem|specmem --file <db> --why .. [--scope s] [--dry-run]
+                                               Importa SQLite externo (somente leitura) para a Camada 1
+  audit [--scope s] [--scan-docs <repo>] [--md <path>]
+                                               Audita Camada 3, refs em docs e âncoras de arquivo
   supersede <memoryId> <texto> [--pinned]      Substitui memória curada ativa na Camada 3
   search <query> [--scope s] [--limit 10]      Busca lexical isolada com citações exatas
   recall <query> [--alt q ...] [--scope s] [--budget 9500] [--explain] [--json]
@@ -213,6 +227,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "instructions") {
+    const options = parseArgs(process.argv.slice(2));
+    if (options.hasFlag("json")) {
+      console.log(
+        JSON.stringify({
+          instructions: STUDIO_AGENT_INSTRUCTIONS_TEXT,
+          estimatedTokens: Math.ceil(STUDIO_AGENT_INSTRUCTIONS_TEXT.length / 4),
+        }),
+      );
+    } else {
+      console.log(STUDIO_AGENT_INSTRUCTIONS_TEXT);
+    }
+    return;
+  }
+
   const options = parseArgs(process.argv.slice(2));
   const { argv, flag, hasFlag } = options;
   const { dbPath, vaultDir } = resolvePaths(options);
@@ -235,6 +264,8 @@ async function main(): Promise<void> {
       "doc",
       "export",
       "import-dir",
+      "import-db",
+      "audit",
     ].includes(cmd)
   ) {
     throw new Error("Este comando não aceita --git-scope");
@@ -292,12 +323,20 @@ async function main(): Promise<void> {
           integrity.foreignKeys === 1 &&
           integrity.recursiveTriggers === 1 &&
           integrity.secureDelete === 1;
+        const warnings = integrity.fts5SecureDeleteSafe
+          ? []
+          : [
+              "SQLite < 3.54.0: FTS5 CVE-2026-119374 secure_delete persistence risk; rely on 4-state purge VACUUM",
+            ];
         const result = {
           ok,
           dbPath,
           vaultDir,
           integrity,
-          ...(cmd === "doctor" && { cemeteryRows: hub.getCemeteryStats(owner).length }),
+          ...(cmd === "doctor" && {
+            cemeteryRows: hub.getCemeteryStats(owner).length,
+            warnings,
+          }),
         };
         console.log(JSON.stringify(result, null, hasFlag("json") ? 0 : 2));
         if (!ok) process.exitCode = 1;
@@ -555,9 +594,61 @@ async function main(): Promise<void> {
             console.log(JSON.stringify(out, null, 2));
             return;
           }
+          case "decision": {
+            const slug = flag("slug")?.trim();
+            const title = flag("title")?.trim();
+            const decisionText =
+              flag("decision") ??
+              flag("text") ??
+              (flag("file") ? readFileSync(resolve(flag("file") as string), "utf8") : undefined);
+            const whySaved = flag("why") ?? flag("why-saved");
+            if (!slug || !/^[a-z0-9][a-z0-9-]{0,80}$/.test(slug)) {
+              throw new Error("doc decision requires --slug <lowercase-kebab>");
+            }
+            if (!title) throw new Error("doc decision requires --title <title>");
+            if (!decisionText?.trim()) {
+              throw new Error("doc decision requires --decision, --text, or --file");
+            }
+            if (!whySaved?.trim()) {
+              throw new Error("doc decision requires --why <motivo >= 12 chars>");
+            }
+            assertValidWhySaved(whySaved);
+            const expectedRevision = parseNonNegInt(flag("expected-rev"), "--expected-rev");
+            const sections = [
+              `# ${title}`,
+              "",
+              "## Context",
+              (flag("context") ?? "(not specified)").trim(),
+              "",
+              "## Decision",
+              decisionText.trim(),
+              "",
+              "## Alternatives",
+              (flag("alternatives") ?? "(not specified)").trim(),
+              "",
+              "## Consequences",
+              (flag("consequences") ?? "(not specified)").trim(),
+              "",
+            ];
+            const docPath = normalizeDocPath(`decisions/${slug}.md`);
+            const { hub, owner } = openStore();
+            const runner = new IngestJobRunner({ hub });
+            const out = await runner.submitAndWait(owner, {
+              scope,
+              opId: flag("op-id") ?? `cli_adr_${slug}_${Date.now()}`,
+              modality: "local_doc",
+              docPath,
+              title,
+              text: sections.join("\n"),
+              whySaved,
+              expectedRevision,
+            });
+            console.log(JSON.stringify({ docPath, ...out }, null, 2));
+            return;
+          }
           default:
             throw new Error(
-              `Unknown doc subcommand "${sub ?? ""}". Use list|put|history|diff|propose|drafts|publish|discard|rollback.`,
+              `Unknown doc subcommand "${sub ?? ""}". Use list|put|history|diff|propose|drafts|publish|discard|rollback|decision.`,
             );
         }
       }
@@ -604,6 +695,61 @@ async function main(): Promise<void> {
           dryRun: hasFlag("dry-run"),
         });
         console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      case "import-db": {
+        const format = flag("from") as ExternalDbFormat | undefined;
+        if (
+          format !== "etch" &&
+          format !== "engram" &&
+          format !== "claude-mem" &&
+          format !== "specmem"
+        ) {
+          throw new Error("import-db requires --from etch|engram|claude-mem|specmem");
+        }
+        const sourceFile = flag("file") ?? argv[1];
+        if (!sourceFile?.trim()) throw new Error("import-db requires --file <sqlite-db>");
+        const whySaved = flag("why") ?? flag("why-saved");
+        if (!whySaved?.trim()) throw new Error("import-db requires --why <motivo >= 12 chars>");
+        assertValidWhySaved(whySaved);
+        const resolvedSource = resolve(sourceFile);
+        const st = lstatSync(resolvedSource);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new RangeError("import-db source must be a regular SQLite file");
+        }
+        const { hub, owner } = openStore();
+        const runner = new IngestJobRunner({ hub });
+        const result = await importExternalMemoryDb(runner, owner, {
+          format,
+          sourceDbPath: resolvedSource,
+          scope,
+          whySaved,
+          dryRun: hasFlag("dry-run"),
+          replayLedgerPath: flag("out") ? resolve(flag("out") as string) : undefined,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+
+      case "audit": {
+        const scanDocs = flag("scan-docs");
+        const mdOut = flag("md");
+        const { studioDb, owner, searchScopes } = openStore();
+        const report = runStudioAudit(studioDb, owner, {
+          scopes: searchScopes,
+          scanDocsDir: scanDocs ? resolve(scanDocs) : undefined,
+        });
+        const md = formatStudioAuditMarkdown(report);
+        if (mdOut) {
+          writeAuditMarkdownFile(resolve(mdOut), md);
+        }
+        if (hasFlag("json") || !mdOut) {
+          console.log(JSON.stringify(report, null, hasFlag("json") ? 0 : 2));
+        } else {
+          console.log(md);
+        }
+        if (!report.ok) process.exitCode = 1;
         return;
       }
 
