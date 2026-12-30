@@ -1,3 +1,4 @@
+import { announce, isComposing, prepareAnnouncements } from "@ui-sdk/core";
 import {
   applyOwnerAction,
   evaluateCapture,
@@ -15,45 +16,27 @@ const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const root = document.documentElement;
 const curLang = () => (root.lang === "pt-BR" ? "pt-BR" : "en");
 
+// Portuguese comes from the page itself, so each text has one home.
+const META = {
+  "pt-BR": [document.title, metaDesc.content],
+  en: [
+    "Relembra Studio: local-first second brain for AI agents",
+    "Practical guide to Relembra Studio v0.11.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 17 MCP tools, SPDX firewall, and verifiable purge.",
+  ],
+};
 const COPY = {
   "pt-BR": {
-    title: "Relembra Studio: segundo cérebro local-first para agentes de IA",
-    desc: "Guia prático do Relembra Studio v0.11.0: transforme artigos, links, vídeos, repositórios GitHub e documentos vivos em um segundo cérebro local-first com 17 ferramentas MCP, firewall SPDX e purga verificável.",
     copied: "Copiado",
     copyFail: "Falha ao copiar",
-    layers: {
-      1: {
-        t: "Camada 1: Evidência bruta e documentos vivos",
-        s: "Guarda artigos web, PDFs/arXiv, vídeos com transcrição, repositórios GitHub e documentos versionados doc:* com motivo obrigatório (--why >= 12 caracteres).",
-        g: "Proxy anti-SSRF, firewall SPDX fail-closed e cofre AES-256-GCM (0700)",
-        c: "add, doc put/propose, kb_ingest, kb_doc, export/import-dir",
-        st: "SQLite WAL (synchronous=FULL, secure_delete=ON) + snapshots cifrados",
-      },
-      2: {
-        t: "Camada 2: Busca escopada, dossiês e matrizes",
-        s: "Recupera trechos (spans) exatos com BM25 + trigram (e RRF híbrida opcional), mantendo rascunhos fora do índice e marcando dossiês como desatualizados via triggers SQL.",
-        g: "Filtro de escopo e licença antes do ranking; dossiês auto-stale",
-        c: "search, brief, kb_search, kb_brief, kb_zoom, kb_compare, kb_dossier",
-        st: "span_fts + triggers relacionais de frescor e revisão imutável",
-      },
-      3: {
-        t: "Camada 3: Memória curada no relembra",
-        s: "Apenas o dono humano promove candidatos da pesquisa (trust: owner), fixa notas ou executa supersede; agentes podem gravar apenas note (trust: agent).",
-        g: "Reserva única por promoção; membros/agentes só propõem candidatos",
-        c: "wake, find, brief, note, retract, supersede, kb_promote_candidate",
-        st: "Tabelas Layer 3 do relembra@1.0.0-beta.22 no mesmo arquivo SQLite",
-      },
-    },
     ownerLbl: "Dono",
     agentLbl: "Agente (research/ia)",
     meta: (n, who, d, s) => {
       const rec = n === "1" ? "1 registro visível" : `${n} registros visíveis`;
-      const dr = d ? ` · ${d} ${d === 1 ? "rascunho com 0 spans fora" : "rascunhos com 0 spans fora"} da busca` : "";
+      const dr = d ? ` · ${d} ${d === 1 ? "rascunho" : "rascunhos"} fora da busca` : "";
       const hi = s ? ` · ${s} ${s === 1 ? "oculto" : "ocultos"} por isolamento de escopo` : "";
       return `${rec} como ${who}${dr}${hi}`;
     },
-    emptyQ:
-      "Nenhum trecho publicado corresponde à busca nesse escopo. Rascunhos (0 spans) não aparecem na pesquisa.",
+    emptyQ: "Nenhum trecho publicado corresponde à busca neste escopo.",
     empty: "Nenhum artefato ativo visível neste escopo.",
     draftTag: "draft · 0 spans",
     liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
@@ -63,21 +46,13 @@ const COPY = {
     promoBtn: "Aprovar fato para Camada 3",
     promoDone: "Já promovido",
     purgeBtn: "Purgar em 4 etapas",
-    verdictIdle: [
-      "Pronto para testar",
-      "Escolha um cenário acima ou preencha os campos para validar anti-SSRF, SPDX, --why e rascunhos.",
-    ],
-    receiptIdle: [
-      "Recibo e ações do dono",
-      "Use os botões de cada registro para publicar rascunhos, promover fatos à Camada 3 ou executar purga em 4 etapas.",
-    ],
     whyShort: (n) => [
       "Bloqueado · motivo insuficiente (--why)",
       `Forneça pelo menos 12 caracteres explicando por que salvar (atual: ${n}).`,
     ],
     draftOnly: [
       "Bloqueado · rascunho exige doc:*",
-      "No Studio, rascunhos (--draft) exigem o tipo Documento vivo (doc:*). Troque o tipo ou desmarque a opção.",
+      "Troque o tipo para Documento vivo (doc:*) ou desmarque a opção de rascunho.",
     ],
     docErr: {
       empty_or_long: "Caminho doc:* vazio ou acima de 240 caracteres.",
@@ -113,7 +88,7 @@ const COPY = {
     ],
     deniedPromo: [
       "Ação bloqueada (403 · owner_only)",
-      "A promoção de fatos candidatos para a Camada 3 (trust: owner) exige token de dono. Agentes usam apenas note (trust: agent) ou propõem candidatos.",
+      "Só o dono grava na Camada 3 com trust: owner. Agentes usam note (trust: agent) ou propõem candidatos.",
     ],
     deniedPurge: [
       "Ação bloqueada (403 · owner_only)",
@@ -144,43 +119,17 @@ const COPY = {
     },
   },
   en: {
-    title: "Relembra Studio: local-first second brain for AI agents",
-    desc: "Practical guide to Relembra Studio v0.11.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 17 MCP tools, SPDX firewall, and verifiable purge.",
     copied: "Copied",
     copyFail: "Copy failed",
-    layers: {
-      1: {
-        t: "Layer 1: Raw evidence and living docs",
-        s: "Stores web articles, PDFs/arXiv, captioned videos, GitHub repos, and versioned doc:* files with a mandatory reason (--why >= 12 characters).",
-        g: "Anti-SSRF proxy, fail-closed SPDX firewall, AES-256-GCM vault (0700)",
-        c: "add, doc put/propose, kb_ingest, kb_doc, export/import-dir",
-        st: "SQLite WAL (synchronous=FULL, secure_delete=ON) + encrypted snapshots",
-      },
-      2: {
-        t: "Layer 2: Scoped search, dossiers, and matrices",
-        s: "Retrieves exact spans with BM25 + trigram (and optional hybrid RRF), keeping drafts unindexed and flagging dossiers stale via SQL triggers.",
-        g: "Scope & license filter before ranking; auto-stale dossiers",
-        c: "search, brief, kb_search, kb_brief, kb_zoom, kb_compare, kb_dossier",
-        st: "span_fts + relational freshness triggers & immutable revisions",
-      },
-      3: {
-        t: "Layer 3: Curated memory in relembra",
-        s: "Only the human owner promotes research candidates (trust: owner), pins notes, or runs supersede; agents can only write note (trust: agent).",
-        g: "One reservation per promotion; members/agents can only propose",
-        c: "wake, find, brief, note, retract, supersede, kb_promote_candidate",
-        st: "relembra@1.0.0-beta.22 Layer 3 tables in the same SQLite file",
-      },
-    },
     ownerLbl: "Owner",
     agentLbl: "Agent (research/ia)",
     meta: (n, who, d, s) => {
       const rec = n === "1" ? "1 record visible" : `${n} records visible`;
-      const dr = d ? ` · ${d} ${d === 1 ? "draft" : "drafts"} with 0 spans excluded from search` : "";
+      const dr = d ? ` · ${d} ${d === 1 ? "draft" : "drafts"} not searched` : "";
       const hi = s ? ` · ${s} hidden by scope isolation` : "";
       return `${rec} as ${who}${dr}${hi}`;
     },
-    emptyQ:
-      "No published span matches that query in this scope. Drafts (0 spans) stay invisible to search.",
+    emptyQ: "No published span matches that query in this scope.",
     empty: "No active artifact visible in this scope.",
     draftTag: "draft · 0 spans",
     liveTag: (n) => (n === 1 ? "live · 1 span" : `live · ${n} spans`),
@@ -190,21 +139,13 @@ const COPY = {
     promoBtn: "Promote fact to Layer 3",
     promoDone: "Already promoted",
     purgeBtn: "Purge in 4 stages",
-    verdictIdle: [
-      "Ready to test",
-      "Pick a preset above or edit fields to test anti-SSRF, SPDX, --why, and drafts.",
-    ],
-    receiptIdle: [
-      "Receipt & owner actions",
-      "Use each record’s buttons to publish drafts, promote facts to Layer 3, or run 4-stage purge.",
-    ],
     whyShort: (n) => [
       "Blocked · reason too short (--why)",
       `Provide at least 12 characters explaining why to save (current: ${n}).`,
     ],
     draftOnly: [
       "Blocked · drafts require doc:*",
-      "In Studio, drafts (--draft) require the Living document (doc:*) type. Switch type or uncheck.",
+      "Switch the type to Living doc (doc:*) or uncheck the draft option.",
     ],
     docErr: {
       empty_or_long: "doc:* path is empty or exceeds 240 characters.",
@@ -240,7 +181,7 @@ const COPY = {
     ],
     deniedPromo: [
       "Action blocked (403 · owner_only)",
-      "Promoting candidate facts to Layer 3 (trust: owner) requires an owner token. Agents only call note (trust: agent) or propose candidates.",
+      "Only the owner writes to Layer 3 with trust: owner. Agents use note (trust: agent) or propose candidates.",
     ],
     deniedPurge: [
       "Action blocked (403 · owner_only)",
@@ -272,6 +213,17 @@ const COPY = {
   },
 };
 
+const $ = (id) => document.getElementById(id);
+const copy = () => COPY[curLang()];
+const label = (el) =>
+  el.querySelector(`:scope > [lang="${curLang()}"]`)?.textContent ?? el.textContent;
+const mk = (tag, cls, txt) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (txt !== undefined) n.textContent = txt;
+  return n;
+};
+
 function getStored(key) {
   try {
     return localStorage.getItem(key);
@@ -288,7 +240,7 @@ function setStored(key, val) {
 }
 
 function applyTheme(val) {
-  if (metaScheme) metaScheme.setAttribute("content", val ?? "light dark");
+  metaScheme.setAttribute("content", val ?? "light dark");
   for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
     m.content =
       val === "dark" || (!val && m.media.includes("dark")) ? "#0b0d12" : "#f5f6f8";
@@ -296,10 +248,8 @@ function applyTheme(val) {
 }
 
 function syncStaticAttrs(lang) {
-  const c = COPY[lang];
   const isPt = lang === "pt-BR";
-  document.title = c.title;
-  if (metaDesc) metaDesc.setAttribute("content", c.desc);
+  [document.title, metaDesc.content] = META[lang];
   for (const el of document.querySelectorAll("[data-label-pt][data-label-en]")) {
     el.setAttribute("aria-label", isPt ? el.dataset.labelPt : el.dataset.labelEn);
   }
@@ -312,47 +262,38 @@ function syncStaticAttrs(lang) {
   for (const btn of document.querySelectorAll("[data-set-lang]")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.setLang === lang));
   }
-}
-
-let activeLayer = "1";
-let verdictFn = () => COPY[curLang()].verdictIdle;
-let receiptFn = () => COPY[curLang()].receiptIdle;
-
-function renderLayer() {
-  const d = COPY[curLang()].layers[activeLayer];
-  if (!d) return;
-  for (const b of document.querySelectorAll("[data-layer]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.layer === activeLayer));
+  for (const btn of document.querySelectorAll(".copy-btn")) {
+    const head = btn.closest(".cmd-head");
+    btn.setAttribute("aria-label", `${label(btn)}: ${label(head.querySelector(".cmd-lbl"))}`);
   }
-  const set = (id, v) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = v;
+}
+
+// A message box starts with its bilingual markup. Only a person's action replaces and announces it.
+function messageBox(titleId, bodyId) {
+  const els = [$(titleId), $(bodyId)];
+  const idle = els.map((el) => [...el.childNodes]);
+  let message;
+  const render = () => {
+    if (message) message().forEach((text, i) => { els[i].textContent = text; });
   };
-  set("layer-t", d.t);
-  set("layer-s", d.s);
-  set("layer-g", d.g);
-  set("layer-c", d.c);
-  set("layer-st", d.st);
+  return {
+    render,
+    show(fn) {
+      message = fn;
+      render();
+      announce(message().join(". "));
+    },
+    reset() {
+      message = undefined;
+      els.forEach((el, i) => { el.replaceChildren(...idle[i]); });
+    },
+  };
 }
-
-function renderVerdict(state, fn) {
-  if (fn) verdictFn = fn;
-  const box = document.getElementById("sim-verdict");
-  const [t, d] = verdictFn();
-  if (box && state) box.setAttribute("data-state", state);
-  const te = document.getElementById("sim-v-title");
-  const de = document.getElementById("sim-v-detail");
-  if (te) te.textContent = t;
-  if (de) de.textContent = d;
-}
-
-function renderReceipt(fn) {
-  if (fn) receiptFn = fn;
-  const [t, b] = receiptFn();
-  const te = document.getElementById("sim-r-title");
-  const be = document.getElementById("sim-r-body");
-  if (te) te.textContent = t;
-  if (be) be.textContent = b;
+const verdict = messageBox("sim-v-title", "sim-v-detail");
+const receipt = messageBox("sim-r-title", "sim-r-body");
+function showVerdict(state, fn) {
+  $("sim-verdict").dataset.state = state;
+  verdict.show(fn);
 }
 
 function initialRecords() {
@@ -419,14 +360,6 @@ let records = initialRecords();
 let principal = "owner";
 let nextSeq = 1;
 
-const $ = (id) => document.getElementById(id);
-const mk = (tag, cls, txt) => {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (txt !== undefined) n.textContent = txt;
-  return n;
-};
-
 function ssrfText(c, code, detail) {
   const tpl = Object.hasOwn(c.ssrfErr, code) ? c.ssrfErr[code] : c.ssrfErr.ip;
   return tpl.replace("{d}", () => detail);
@@ -458,18 +391,21 @@ function makeActionBtn(label, cls, disabled, onClick) {
 function handleOwnerAction(rec, action) {
   const spec = OWNER_ACTIONS[action];
   if (applyOwnerAction(rec, action, principal) === "denied") {
-    renderReceipt(() => COPY[curLang()][spec.denied]);
+    receipt.show(() => copy()[spec.denied]);
     return;
   }
-  renderReceipt(() => {
+  receipt.show(() => {
     const lang = curLang();
     return spec.ok(COPY[lang], rec, lang);
   });
   renderResults();
+  // The pressed button was rendered again or removed.
+  ($(rec.id)?.querySelector("button:enabled") ?? $("sim-results")).focus({ preventScroll: true });
 }
 
 function buildSimItem(rec, lang, c) {
   const li = mk("li", "sim-item");
+  li.id = rec.id;
   const head = mk("div", "sim-head");
   const isDraft = rec.status === "draft";
   head.append(
@@ -499,11 +435,10 @@ function buildSimItem(rec, lang, c) {
 function renderResults() {
   const listEl = $("sim-results");
   const metaEl = $("sim-meta");
-  if (!listEl || !metaEl) return;
   const lang = curLang();
   const c = COPY[lang];
   const nf = new Intl.NumberFormat(lang);
-  const query = ($("sim-search")?.value || "").trim();
+  const query = ($("sim-search").value).trim();
   const list = visibleSimRecords(records, principal, query, lang);
   const isAgent = principal === "agent";
   const drafts = query
@@ -535,9 +470,8 @@ function setLanguage(raw, persist = true) {
     }
   }
   syncStaticAttrs(next);
-  renderLayer();
-  renderVerdict();
-  renderReceipt();
+  verdict.render();
+  receipt.render();
   renderResults();
 }
 
@@ -545,16 +479,13 @@ for (const b of document.querySelectorAll("[data-set-lang]")) {
   b.addEventListener("click", () => setLanguage(b.dataset.setLang));
 }
 
-const themeBtn = $("theme-toggle");
-if (themeBtn) {
-  themeBtn.addEventListener("click", () => {
-    const raw = getStored(THEME_KEY);
-    const stored = raw === "light" || raw === "dark" ? raw : null;
-    const res = toggleTheme(stored, darkQuery.matches ? "dark" : "light");
-    setStored(THEME_KEY, res.storedTheme);
-    applyTheme(res.storedTheme);
-  });
-}
+$("theme-toggle").addEventListener("click", () => {
+  const raw = getStored(THEME_KEY);
+  const stored = raw === "light" || raw === "dark" ? raw : null;
+  const res = toggleTheme(stored, darkQuery.matches ? "dark" : "light");
+  setStored(THEME_KEY, res.storedTheme);
+  applyTheme(res.storedTheme);
+});
 
 window.addEventListener("storage", (e) => {
   if (e.key === THEME_KEY) {
@@ -566,22 +497,16 @@ window.addEventListener("storage", (e) => {
 
 // Invoker Commands (--copy, --toggle-all) with single-path fallback
 const copyTimers = new WeakMap();
-let lastSay = "";
 function reportCopy(btn, ok) {
   const tip = btn.nextElementSibling;
   if (!tip) return;
   clearTimeout(copyTimers.get(btn));
   btn.removeAttribute("data-copied");
   btn.removeAttribute("data-failed");
-  let msg = ok ? COPY[curLang()].copied : COPY[curLang()].copyFail;
-  if (msg === lastSay) msg += "\u00A0";
-  lastSay = msg;
-  tip.textContent = "";
-  void btn.offsetWidth;
+  const msg = copy()[ok ? "copied" : "copyFail"];
+  tip.textContent = msg;
   btn.setAttribute(ok ? "data-copied" : "data-failed", "");
-  requestAnimationFrame(() => {
-    tip.textContent = msg;
-  });
+  announce(msg);
   copyTimers.set(
     btn,
     setTimeout(() => {
@@ -656,31 +581,30 @@ document.addEventListener(
   { capture: true },
 );
 
-// Mobile nav disclosure
-const mobileNav = $("mobile-nav");
-if (mobileNav instanceof HTMLDetailsElement) {
-  mobileNav.addEventListener("click", (e) => {
-    if (e.target instanceof Element && e.target.closest("a")) mobileNav.open = false;
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && mobileNav.open) {
-      mobileNav.open = false;
-      mobileNav.querySelector("summary")?.focus();
-    }
-  });
-}
+// Mobile nav: the popover owns Escape, outside presses and focus return
+const navPanel = $("nav-panel");
+navPanel.addEventListener("beforetoggle", (e) => {
+  navPanel.previousElementSibling.setAttribute("aria-expanded", String(e.newState === "open"));
+});
+navPanel.addEventListener("click", (e) => {
+  if (e.target.closest("a")) navPanel.hidePopover();
+});
 
 // Layers
-for (const b of document.querySelectorAll("[data-layer]")) {
+const layerBtns = document.querySelectorAll("[data-layer]");
+for (const b of layerBtns) {
   b.addEventListener("click", () => {
-    activeLayer = b.dataset.layer || "1";
-    renderLayer();
+    for (const x of layerBtns) x.setAttribute("aria-pressed", String(x === b));
+    for (const pane of document.querySelectorAll("[data-pane]")) {
+      pane.hidden = pane.dataset.pane !== b.dataset.layer;
+      if (!pane.hidden) announce(label(pane.querySelector("h2")));
+    }
   });
 }
 
 // Tabs
 const tablist = $("workflow-tablist");
-const tabs = tablist ? [...tablist.querySelectorAll('[role="tab"]')] : [];
+const tabs = [...tablist.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll(".tab-panels > [role='tabpanel']")];
 function selectTab(sel, scroll = true) {
   for (const t of tabs) {
@@ -698,18 +622,16 @@ for (const t of tabs) {
   t.tabIndex = t.getAttribute("aria-selected") === "true" ? 0 : -1;
   t.addEventListener("click", () => selectTab(t));
   t.addEventListener("keydown", (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const i = tabs.indexOf(t);
-    const n =
-      e.key === "ArrowRight"
-        ? (i + 1) % tabs.length
-        : e.key === "ArrowLeft"
-          ? (i - 1 + tabs.length) % tabs.length
-          : e.key === "Home"
-            ? 0
-            : e.key === "End"
-              ? tabs.length - 1
-              : -1;
-    if (n >= 0) {
+    const last = tabs.length - 1;
+    const n = {
+      ArrowRight: i === last ? 0 : i + 1,
+      ArrowLeft: i === 0 ? last : i - 1,
+      Home: 0,
+      End: last,
+    }[e.key];
+    if (n !== undefined) {
       e.preventDefault();
       selectTab(tabs[n]);
       tabs[n].focus();
@@ -743,26 +665,23 @@ function runSimSubmit() {
     nextSeq,
   );
   if (!res.ok) {
-    if (res.reason === "why_short") return renderVerdict("blocked", () => COPY[curLang()].whyShort(res.detail));
-    if (res.reason === "draft_requires_doc") return renderVerdict("blocked", () => COPY[curLang()].draftOnly);
-    if (res.reason === "doc_path") {
-      return renderVerdict("blocked", () => [COPY[curLang()].docTitle, COPY[curLang()].docErr[res.detail]]);
-    }
-    if (res.reason === "ssrf") {
-      const i = res.detail.indexOf(":");
-      const code = res.detail.slice(0, i);
-      const det = res.detail.slice(i + 1);
-      return renderVerdict("blocked", () => [COPY[curLang()].ssrfTitle, ssrfText(COPY[curLang()], code, det)]);
-    }
-    const [lic, tier] = res.detail.split(":");
-    return renderVerdict("blocked", () => COPY[curLang()].spdxMsg(lic, tier));
+    const { reason, detail } = res;
+    const [first, second] = detail.split(/:(.*)/s);
+    return showVerdict("blocked", () => {
+      const c = copy();
+      if (reason === "why_short") return c.whyShort(detail);
+      if (reason === "draft_requires_doc") return c.draftOnly;
+      if (reason === "doc_path") return [c.docTitle, c.docErr[detail]];
+      if (reason === "ssrf") return [c.ssrfTitle, ssrfText(c, first, second)];
+      return c.spdxMsg(first, second);
+    });
   }
   nextSeq += 1;
   records.unshift(res.record);
-  renderVerdict(res.state, () =>
+  showVerdict(res.state, () =>
     res.state === "draft"
-      ? COPY[curLang()].capDraft(res.record.id)
-      : COPY[curLang()].capOk(res.record.id, res.record.scope, res.record.license),
+      ? copy().capDraft(res.record.id)
+      : copy().capOk(res.record.id, res.record.scope, res.record.license),
   );
   renderResults();
 }
@@ -775,12 +694,12 @@ for (const b of document.querySelectorAll("[data-preset]")) {
     $("sim-source").value = p.source;
     $("sim-license").value = p.license;
     $("sim-scope").value = p.scope;
-    $("sim-why").value = COPY[curLang()].presets[k];
+    $("sim-why").value = copy().presets[k];
     $("sim-as-draft").checked = p.draft;
     runSimSubmit();
   });
 }
-$("sim-form")?.addEventListener("submit", (e) => {
+$("sim-form").addEventListener("submit", (e) => {
   e.preventDefault();
   runSimSubmit();
 });
@@ -791,19 +710,28 @@ for (const b of document.querySelectorAll("[data-principal]")) {
       x.setAttribute("aria-pressed", String(x === b));
     }
     renderResults();
+    announce($("sim-meta").textContent);
   });
 }
-$("sim-search")?.addEventListener("input", renderResults);
-$("sim-reset")?.addEventListener("click", () => {
-  records = initialRecords();
-  if ($("sim-search")) $("sim-search").value = "";
-  renderVerdict("idle", () => COPY[curLang()].verdictIdle);
-  renderReceipt(() => COPY[curLang()].receiptIdle);
+const search = $("sim-search");
+function runSearch() {
   renderResults();
+  announce($("sim-meta").textContent);
+}
+// An input method fires input on every keystroke of an unfinished word.
+search.addEventListener("input", (e) => {
+  if (!isComposing(e)) runSearch();
+});
+search.addEventListener("compositionend", runSearch);
+$("sim-reset").addEventListener("click", () => {
+  records = initialRecords();
+  search.value = "";
+  $("sim-verdict").dataset.state = "idle";
+  verdict.reset();
+  receipt.reset();
+  runSearch();
 });
 
+prepareAnnouncements(document);
 syncStaticAttrs(curLang());
-renderLayer();
-renderVerdict("idle");
-renderReceipt();
 renderResults();
