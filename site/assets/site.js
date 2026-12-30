@@ -21,7 +21,7 @@ const META = {
   "pt-BR": [document.title, metaDesc.content],
   en: [
     "Relembra Studio: local-first second brain for AI agents",
-    "Practical guide to Relembra Studio v0.11.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 17 MCP tools, SPDX firewall, and verifiable purge.",
+    "Practical guide to Relembra Studio v0.12.0: turn articles, links, videos, GitHub repos, and living docs into a local-first second brain with 17 MCP tools, SPDX firewall, and verifiable purge.",
   ],
 };
 const COPY = {
