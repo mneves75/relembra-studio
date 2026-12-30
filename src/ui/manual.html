@@ -458,8 +458,8 @@
           <section id="mcp" class="doc-section">
             <h2>Conectar agentes (MCP)</h2>
             <p>
-              Claude, ChatGPT, Codex e outros clientes MCP usam o mesmo acervo pelas 16 ferramentas <code>kb_ingest</code>,
-              <code>kb_status</code>, <code>kb_search</code>, <code>kb_brief</code>, <code>kb_zoom</code>,
+              Claude, ChatGPT, Codex e outros clientes MCP usam o mesmo acervo pelas 17 ferramentas <code>kb_ingest</code>,
+              <code>kb_status</code>, <code>kb_search</code>, <code>kb_recall</code>, <code>kb_brief</code>, <code>kb_zoom</code>,
               <code>kb_compare</code>, <code>kb_dossier</code>, <code>kb_refresh</code>, <code>kb_promote_candidate</code> e
               <code>kb_doc</code>, e pelas ferramentas de memória <code>wake</code>, <code>find</code>, <code>brief</code>,
               <code>note</code>, <code>retract</code> e <code>supersede</code>.
@@ -633,10 +633,12 @@ relembra-studio org member disable ana@empresa.com     # desligamento</code></pr
                   <tr><td data-label="Comando"><code>import-dir &lt;dir&gt; --scope s --why "…"</code></td><td data-label="Para quê">Importa pasta <code>.md</code>/<code>.txt</code> de forma idempotente (somente CLI).</td></tr>
                   <tr><td data-label="Comando"><code>supersede &lt;memoryId&gt; "&lt;texto&gt;"</code></td><td data-label="Para quê">Substitui uma memória curta da Camada 3 no relembra.</td></tr>
                   <tr><td data-label="Comando"><code>search &lt;consulta&gt; [--scope s | --git-scope] [--limit 10]</code></td><td data-label="Para quê">Busca com citações no escopo indicado ou em todos os escopos do dono.</td></tr>
+                  <tr><td data-label="Comando"><code>recall &lt;consulta&gt; [--alt q ...] [--scope s | --git-scope] [--explain]</code></td><td data-label="Para quê">Busca unificada nas 3 camadas em passe único, com datas reais e diagnóstico opcional.</td></tr>
+                  <tr><td data-label="Comando"><code>explain &lt;consulta&gt; [--alt q ...] [--scope s | --git-scope]</code></td><td data-label="Para quê">Diagnostica o <code>recall</code> apenas nos escopos e licenças autorizados.</td></tr>
                   <tr><td data-label="Comando"><code>brief &lt;tema&gt; [--scope s | --git-scope] [--budget 9500]</code></td><td data-label="Para quê">Monta um bloco de conhecimento para um agente.</td></tr>
                   <tr><td data-label="Comando"><code>refresh &lt;artifactId&gt;</code></td><td data-label="Para quê">Revalida um artefato na origem.</td></tr>
                   <tr><td data-label="Comando"><code>purge &lt;artifactId&gt; [--confirm CÓDIGO]</code></td><td data-label="Para quê">Planeja ou executa o apagamento verificável.</td></tr>
-                  <tr><td data-label="Comando"><code>eval [--json]</code></td><td data-label="Para quê">Roda a suíte de avaliação.</td></tr>
+                  <tr><td data-label="Comando"><code>eval [--suite default|meetings|all] [--json]</code></td><td data-label="Para quê">Roda a suíte de avaliação (<code>default</code>, <code>meetings</code> ou <code>all</code>).</td></tr>
                   <tr><td data-label="Comando"><code>doctor</code></td><td data-label="Para quê">Confere a integridade do banco. Se falhar, termina com código 1.</td></tr>
                   <tr><td data-label="Comando"><code>mcp-config [--port 4318]</code></td><td data-label="Para quê">Imprime a configuração para clientes MCP.</td></tr>
                   <tr><td data-label="Comando"><code>org …</code></td><td data-label="Para quê">Pessoas, times, concessões e tokens do Modo Empresa.</td></tr>

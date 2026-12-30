@@ -14,6 +14,7 @@ import {
   systemClock,
   type Trust,
 } from "relembra";
+import { formatIsoDateUtc } from "../docs/date.js";
 import { computeLineDiff } from "../docs/diff.js";
 import { docCanonicalKey, docPathFromCanonicalKey, normalizeDocPath } from "../docs/path.js";
 import { redactUrlSecrets } from "../security/canonicalize.js";
@@ -51,6 +52,13 @@ import type {
   PartialPurgeResumeResult,
   PurgePlan,
   PurgeReceipt,
+  RecallDossierHit,
+  RecallExplain,
+  RecallExplainNearMiss,
+  RecallInput,
+  RecallMemoryHit,
+  RecallPendingCounts,
+  RecallResult,
   ScopePolicy,
   SearchResult,
   SecurityAuditEvent,
@@ -87,6 +95,44 @@ export function assertValidWhySaved(raw: string): string {
     );
   }
   return raw.trim();
+}
+
+const EXPLICIT_SOURCE_DATE_SQL = `CASE
+  WHEN i.sent_at IS NULL THEN NULL
+  WHEN json_valid(i.metadata_json) AND json_extract(i.metadata_json, '$.hasExplicitSourceDate') = 1 THEN i.sent_at
+  WHEN json_valid(i.metadata_json) AND json_extract(i.metadata_json, '$.hasExplicitSourceDate') = 0 THEN NULL
+  WHEN i.sent_at <> i.ingested_at THEN i.sent_at
+  ELSE NULL
+END`;
+
+const RECALL_MODALITIES = new Set<string>([
+  "web_article",
+  "link",
+  "pdf_paper",
+  "video",
+  "github_repo",
+  "local_doc",
+  "agent_note",
+]);
+const RECALL_FRESHNESS = new Set<string>(["fresh_only", "all"]);
+const RECALL_CLEAN_ROOM_MODES = new Set<string>(["strict_mit", "standard", "unrestricted"]);
+
+function resolveExplicitItemSourceDate(
+  sentAt: number | null,
+  ingestedAt: number,
+  metadataJson: string | null,
+): number | null {
+  if (sentAt === null) return null;
+  if (metadataJson) {
+    try {
+      const parsed = JSON.parse(metadataJson) as { hasExplicitSourceDate?: unknown };
+      if (parsed.hasExplicitSourceDate === true) return sentAt;
+      if (parsed.hasExplicitSourceDate === false) return null;
+    } catch {
+      // Malformed legacy metadata falls back to comparing sent_at and ingested_at.
+    }
+  }
+  return sentAt !== ingestedAt ? sentAt : null;
 }
 
 export interface UnresolvedLinkInput {
@@ -663,6 +709,14 @@ export class StudioHub {
   ): StoredCapture {
     this.requireWritableScope(principal, input.scope);
     const whySaved = assertValidWhySaved(input.whySaved);
+    if (
+      input.publishedAt !== undefined &&
+      (typeof input.publishedAt !== "number" ||
+        !Number.isSafeInteger(input.publishedAt) ||
+        !Number.isFinite(new Date(input.publishedAt).getTime()))
+    ) {
+      throw new RangeError("publishedAt must be a valid epoch timestamp in ms");
+    }
     const now = this.clock.now();
     const { licenseSpdx, cleanRoomTier } = resolveSpdxAndTier(
       input.licenseSpdx,
@@ -972,8 +1026,8 @@ export class StudioHub {
                source, account_id, envelope_id, synthetic_key, id_quality, kind,
                author_raw, source_url, git_commit_sha, sent_at, ingested_at,
                text, context_header, text_hash, raw_ref, raw_sha256, parser_version,
-               license_spdx, clean_room_tier, trust
-             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               license_spdx, clean_room_tier, trust, metadata_json
+             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               itemId,
@@ -990,7 +1044,7 @@ export class StudioHub {
               safeAuthor ?? null,
               input.canonicalUrl ?? null,
               input.repoCommitSha ?? null,
-              input.publishedAt ?? now,
+              input.publishedAt ?? null,
               now,
               subItem.text,
               subItem.contextHeader ?? safeTitle,
@@ -1001,6 +1055,10 @@ export class StudioHub {
               licenseSpdx,
               cleanRoomTier,
               effectiveTrust,
+              JSON.stringify({
+                hasExplicitSourceDate:
+                  input.publishedAt !== undefined && input.publishedAt !== null,
+              }),
             );
 
           const attMap = new Map<string, string>();
@@ -1118,6 +1176,7 @@ export class StudioHub {
             .prepare(
               `UPDATE artifact
              SET title = ?, author_or_channel = COALESCE(?, author_or_channel),
+                 published_at = ?,
                  last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
                  http_status = COALESCE(?, http_status),
                  http_etag = COALESCE(?, http_etag),
@@ -1134,6 +1193,7 @@ export class StudioHub {
             .run(
               safeTitle,
               safeAuthor ?? null,
+              input.publishedAt ?? null,
               now,
               now,
               input.httpStatus ?? null,
@@ -1340,7 +1400,25 @@ export class StudioHub {
       .map(toIngestJob);
   }
 
-  async search(principal: StudioPrincipal, input: SearchQueryInput): Promise<SearchResult> {
+  private async scoreAuthorizedSpans(
+    principal: StudioPrincipal,
+    input: SearchQueryInput & {
+      readonly altQueries?: readonly string[] | undefined;
+      readonly auditDetail?: string | undefined;
+      readonly partitionCanonicalDocs?: boolean | undefined;
+    },
+  ): Promise<{
+    readonly scopes: string[];
+    readonly effectiveMode: CleanRoomMode;
+    readonly queriesUsed: string[];
+    readonly queriesEvaluated: { readonly query: string; readonly tokens: readonly string[] }[];
+    readonly abstained: boolean;
+    readonly abstainReason?: string | undefined;
+    readonly hits: SpanHit[];
+    readonly canonicalDocs: SpanHit[];
+    readonly rawEvidence: SpanHit[];
+    readonly nearMisses: SpanHit[];
+  }> {
     const scopes = this.requireReadableScopes(principal, input.scopes);
     const scopeModes = this.readScopePolicies(scopes).map((p) => p.cleanRoomMode);
     const effectiveMode = strictestCleanRoomMode([
@@ -1357,6 +1435,24 @@ export class StudioHub {
     const maxPerArtifact = input.maxPerArtifact ?? 2;
     const minScore = input.minScore ?? 0;
 
+    const rawQueries = [input.query, ...(input.altQueries ?? [])];
+    const queriesUsed: string[] = [];
+    const seenQueries = new Set<string>();
+    for (const q of rawQueries) {
+      const trimmed = q.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seenQueries.has(key)) continue;
+      seenQueries.add(key);
+      queriesUsed.push(trimmed);
+    }
+
+    const queriesEvaluated = queriesUsed.map((query) => ({
+      query,
+      tokens: tokenizeSearchQuery(query),
+    }));
+    const activeQueries = queriesEvaluated.filter((q) => q.tokens.length > 0);
+
     let exactKind: "artifact" | "doc" | undefined;
     let exactValue: string | undefined;
     const trimmedQuery = input.query.trim();
@@ -1372,15 +1468,27 @@ export class StudioHub {
       }
     }
 
-    const queryTokens = tokenizeSearchQuery(input.query);
-    if (scopes.length === 0 || (!exactKind && queryTokens.length === 0)) {
+    if (scopes.length === 0 || (!exactKind && activeQueries.length === 0)) {
+      if (scopes.length > 0) {
+        this.recordAudit({
+          actor: principal.id,
+          action: "search",
+          scope: scopes[0] as string,
+          queryHash: sha256Hex((queriesUsed.length > 0 ? queriesUsed : [input.query]).join("\0")),
+          resultCount: 0,
+          ...(input.auditDetail ? { detail: input.auditDetail } : {}),
+        });
+      }
       return {
-        query: input.query,
         scopes,
-        effectiveCleanRoomMode: effectiveMode,
+        effectiveMode,
+        queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
+        queriesEvaluated,
         abstained: true,
         abstainReason: "empty_query",
         hits: [],
+        canonicalDocs: [],
+        rawEvidence: [],
         nearMisses: [],
       };
     }
@@ -1425,6 +1533,7 @@ export class StudioHub {
               OR ${tierExpr} IN ('permissive','owner_authored')
               OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
 
+    let exactHits: SpanHit[] = [];
     if (exactKind && exactValue !== undefined) {
       const exactSql = exactKind === "artifact" ? "a.id = ?" : "a.canonical_key = ?";
       const exactLimit = Math.max(1, Math.min(limit, maxPerArtifact));
@@ -1440,6 +1549,7 @@ export class StudioHub {
              COALESCE(a.title, a.canonical_key) AS title,
              a.canonical_url,
              a.canonical_key,
+             ${input.asOf !== undefined ? EXPLICIT_SOURCE_DATE_SQL : "a.published_at"} AS published_at,
              a.repo_full_name,
              i.git_commit_sha AS repo_commit_sha,
              COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1447,6 +1557,7 @@ export class StudioHub {
              a.freshness_status,
              i.trust,
              i.revision,
+             i.ingested_at,
              s.ordinal,
              s.section_path,
              s.page_number,
@@ -1466,7 +1577,7 @@ export class StudioHub {
         )
         .all(...params, exactValue, exactLimit) as Record<string, unknown>[];
 
-      const exactHits: SpanHit[] = exactRows.map((row) => ({
+      exactHits = exactRows.map((row) => ({
         spanId: row["span_id"] as string,
         itemId: row["item_id"] as string,
         artifactId: row["artifact_id"] as string,
@@ -1504,35 +1615,54 @@ export class StudioHub {
         }),
         text: row["text"] as string,
         score: 1,
+        publishedAt: (row["published_at"] as number | null) ?? null,
+        ingestedAt: row["ingested_at"] as number,
       }));
 
-      this.recordAudit({
-        actor: principal.id,
-        action: "search",
-        scope: scopes[0] as string,
-        queryHash: sha256Hex(input.query),
-        resultCount: exactHits.length,
-      });
+      // Fast path only when no alternative queries need lexical fusion.
+      if (queriesUsed.length <= 1 || activeQueries.length === 0) {
+        this.recordAudit({
+          actor: principal.id,
+          action: "search",
+          scope: scopes[0] as string,
+          queryHash: sha256Hex((queriesUsed.length > 0 ? queriesUsed : [input.query]).join("\0")),
+          resultCount: exactHits.length,
+          ...(input.auditDetail ? { detail: input.auditDetail } : {}),
+        });
 
-      if (exactHits.length === 0) {
+        const canonicalDocs = input.partitionCanonicalDocs
+          ? exactHits.filter((h) => h.canonicalKey.startsWith("doc:"))
+          : [];
+        const rawEvidence = input.partitionCanonicalDocs
+          ? exactHits.filter((h) => !h.canonicalKey.startsWith("doc:"))
+          : [];
+
+        if (exactHits.length === 0) {
+          return {
+            scopes,
+            effectiveMode,
+            queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
+            queriesEvaluated,
+            abstained: true,
+            abstainReason: "no_matches",
+            hits: [],
+            canonicalDocs: [],
+            rawEvidence: [],
+            nearMisses: [],
+          };
+        }
         return {
-          query: input.query,
           scopes,
-          effectiveCleanRoomMode: effectiveMode,
-          abstained: true,
-          abstainReason: "no_matches",
-          hits: [],
+          effectiveMode,
+          queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
+          queriesEvaluated,
+          abstained: false,
+          hits: exactHits,
+          canonicalDocs,
+          rawEvidence,
           nearMisses: [],
         };
       }
-      return {
-        query: input.query,
-        scopes,
-        effectiveCleanRoomMode: effectiveMode,
-        abstained: false,
-        hits: exactHits,
-        nearMisses: [],
-      };
     }
 
     const candidates = this.db
@@ -1547,6 +1677,7 @@ export class StudioHub {
            COALESCE(a.title, a.canonical_key) AS title,
            a.canonical_url,
            a.canonical_key,
+           ${input.asOf !== undefined ? EXPLICIT_SOURCE_DATE_SQL : "a.published_at"} AS published_at,
            a.repo_full_name,
            i.git_commit_sha AS repo_commit_sha,
            COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1554,6 +1685,7 @@ export class StudioHub {
            a.freshness_status,
            i.trust,
            i.revision,
+           i.ingested_at,
            s.ordinal,
            s.section_path,
            s.page_number,
@@ -1576,48 +1708,25 @@ export class StudioHub {
         actor: principal.id,
         action: "search",
         scope: scopes[0] as string,
-        queryHash: sha256Hex(input.query),
+        queryHash: sha256Hex(queriesUsed.join("\0")),
         resultCount: 0,
+        ...(input.auditDetail ? { detail: input.auditDetail } : {}),
       });
       return {
-        query: input.query,
         scopes,
-        effectiveCleanRoomMode: effectiveMode,
+        effectiveMode,
+        queriesUsed,
+        queriesEvaluated,
         abstained: true,
         abstainReason: "no_candidates",
         hits: [],
+        canonicalDocs: [],
+        rawEvidence: [],
         nearMisses: [],
       };
     }
 
-    // Check FTS5 & trigram for fast candidate verification / safety proof too.
-    const ftsQuery = buildSafeFtsQuery(input.query, "or");
-    const ftsMatchIds = new Set<string>();
-    if (ftsQuery !== "" && input.asOf === undefined) {
-      try {
-        const ftsRows = this.db
-          .prepare(
-            `SELECT s.id AS span_id FROM span_fts f
-             JOIN span s ON s.seq = f.rowid
-             JOIN v_clean_room_spans vcs ON vcs.id = s.id AND vcs.scope = s.scope
-             WHERE span_fts MATCH ? AND vcs.scope IN (${phScopes})
-             ORDER BY f.rank LIMIT 200`,
-          )
-          .all(ftsQuery, ...scopes) as { span_id: string }[];
-        for (const r of ftsRows) ftsMatchIds.add(r.span_id);
-      } catch {
-        // Fallback smoothly to isolated tokenizer scoring below.
-      }
-    }
-
-    // Isolated per-scope BM25 using relembra's own documentTerms().
-    const queryParsed = queryTokens.map((t) => {
-      const dt = documentTerms(t);
-      const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
-      const stem = [...dt.stems.keys()][0] ?? exact;
-      return { exact, stem };
-    });
-
+    // Tokenize every eligible span ONCE across all query variants.
     interface ScoredCandidate {
       readonly row: Record<string, unknown>;
       readonly dl: number;
@@ -1633,37 +1742,96 @@ export class StudioHub {
       const stems = new Map<string, number>();
       for (const [k, v] of dt.exact) exact.set(k, v.kept || v.all);
       for (const [k, v] of dt.stems) stems.set(k, v.kept || v.all);
-      return { row, dl: Math.max(1, dt.lengthKept || dt.lengthAll), exact, stems, bm25: 0 };
+      return {
+        row,
+        dl: Math.max(1, dt.lengthKept || dt.lengthAll),
+        exact,
+        stems,
+        bm25: 0,
+      };
     });
 
     const n = docs.length;
     const avgdl = docs.reduce((s, d) => s + d.dl, 0) / n;
-    const idfExact = queryParsed.map((q) => {
-      const df = docs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
-      return Math.log(1 + (n - df + 0.5) / (df + 0.5));
-    });
-    const idfStem = queryParsed.map((q) => {
-      const df = docs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
-      return Math.log(1 + (n - df + 0.5) / (df + 0.5));
-    });
+    const candidateIdSet = new Set(docs.map((d) => d.row["span_id"] as string));
+    const isMultiQuery = activeQueries.length > 1;
+    const rrfLexScores = new Map<string, number>();
 
-    for (const d of docs) {
-      const norm = K1 * (1 - B + (B * d.dl) / avgdl);
-      let s = 0;
-      for (let i = 0; i < queryParsed.length; i++) {
-        const qp = queryParsed[i] as { exact: string; stem: string };
-        const ef = d.exact.get(qp.exact) ?? 0;
-        if (ef > 0) {
-          s += ((idfExact[i] as number) * ef * (K1 + 1)) / (ef + norm);
-        } else {
-          const sf = d.stems.get(qp.stem) ?? 0;
-          if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
+    for (const aq of activeQueries) {
+      const ftsQuery = buildSafeFtsQuery(aq.query, "or");
+      const ftsMatchIds = new Set<string>();
+      if (ftsQuery !== "" && input.asOf === undefined) {
+        try {
+          // Do not apply a global rank cutoff before clean-room/candidate filtering; blocked rows
+          // could otherwise alter which authorized spans receive the FTS boost.
+          const ftsRows = this.db
+            .prepare(
+              `SELECT s.id AS span_id FROM span_fts f
+               JOIN span s ON s.seq = f.rowid
+               JOIN v_clean_room_spans vcs ON vcs.id = s.id AND vcs.scope = s.scope
+               WHERE span_fts MATCH ? AND vcs.scope IN (${phScopes})`,
+            )
+            .all(ftsQuery, ...scopes) as { span_id: string }[];
+          for (const r of ftsRows) {
+            if (candidateIdSet.has(r.span_id)) ftsMatchIds.add(r.span_id);
+          }
+        } catch {
+          // Fallback smoothly to isolated tokenizer scoring below.
         }
       }
-      if (s > 0 && ftsMatchIds.has(d.row["span_id"] as string)) {
-        s *= 1.05;
+
+      const queryParsed = aq.tokens.map((t) => {
+        const dt = documentTerms(t);
+        const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
+        const stem = [...dt.stems.keys()][0] ?? exact;
+        return { exact, stem };
+      });
+      const idfExact = queryParsed.map((q) => {
+        const df = docs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+        return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+      });
+      const idfStem = queryParsed.map((q) => {
+        const df = docs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+        return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+      });
+
+      const perQueryScores: { doc: ScoredCandidate; score: number }[] = [];
+      for (const d of docs) {
+        const norm = K1 * (1 - B + (B * d.dl) / avgdl);
+        let s = 0;
+        for (let i = 0; i < queryParsed.length; i++) {
+          const qp = queryParsed[i] as { exact: string; stem: string };
+          const ef = d.exact.get(qp.exact) ?? 0;
+          if (ef > 0) {
+            s += ((idfExact[i] as number) * ef * (K1 + 1)) / (ef + norm);
+          } else {
+            const sf = d.stems.get(qp.stem) ?? 0;
+            if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
+          }
+        }
+        if (s > 0 && ftsMatchIds.has(d.row["span_id"] as string)) {
+          s *= 1.05;
+        }
+        if (!isMultiQuery) {
+          d.bm25 = s;
+        } else if (s > 0) {
+          perQueryScores.push({ doc: d, score: s });
+        }
       }
-      d.bm25 = s;
+
+      if (isMultiQuery) {
+        perQueryScores.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          const idA = a.doc.row["span_id"] as string;
+          const idB = b.doc.row["span_id"] as string;
+          return idA < idB ? -1 : 1;
+        });
+        for (const [idx, entry] of perQueryScores.entries()) {
+          const sid = entry.doc.row["span_id"] as string;
+          rrfLexScores.set(sid, (rrfLexScores.get(sid) ?? 0) + 1 / (RRF_K + idx + 1));
+          if (entry.score > entry.doc.bm25) entry.doc.bm25 = entry.score;
+        }
+      }
     }
 
     // Optional quantized int8 semantic similarity + RRF fusion
@@ -1720,7 +1888,9 @@ export class StudioHub {
             ? (semanticScores.get(spanId) ?? 0)
             : sr !== undefined && lr !== undefined
               ? 1 / (RRF_K + lr) + 1 / (RRF_K + sr)
-              : d.bm25;
+              : isMultiQuery
+                ? (rrfLexScores.get(spanId) ?? 0)
+                : d.bm25;
 
         return {
           spanId,
@@ -1760,20 +1930,42 @@ export class StudioHub {
           }),
           text: d.row["text"] as string,
           score,
+          publishedAt: (d.row["published_at"] as number | null) ?? null,
+          ingestedAt: d.row["ingested_at"] as number,
         };
       })
       .sort((a, b) => b.score - a.score || (a.spanId < b.spanId ? -1 : 1));
 
-    const passing = scoredHits.filter((h) => h.score > minScore && h.score > 0);
-    const hits: SpanHit[] = [];
-    const perArt = new Map<string, number>();
-    for (const h of passing) {
-      const cnt = perArt.get(h.artifactId) ?? 0;
-      if (cnt >= maxPerArtifact) continue;
-      perArt.set(h.artifactId, cnt + 1);
-      hits.push(h);
-      if (hits.length >= limit) break;
+    const passingRaw = scoredHits.filter((h) => h.score > minScore && h.score > 0);
+    const passing: SpanHit[] = [];
+    const seenPassing = new Set<string>();
+    for (const h of [...exactHits, ...passingRaw]) {
+      if (seenPassing.has(h.spanId)) continue;
+      seenPassing.add(h.spanId);
+      passing.push(h);
     }
+    const selectCapped = (items: readonly SpanHit[]): SpanHit[] => {
+      const out: SpanHit[] = [];
+      const perArt = new Map<string, number>();
+      for (const h of items) {
+        const cnt = perArt.get(h.artifactId) ?? 0;
+        if (cnt >= maxPerArtifact) continue;
+        perArt.set(h.artifactId, cnt + 1);
+        out.push(h);
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+
+    const canonicalDocs = input.partitionCanonicalDocs
+      ? selectCapped(passing.filter((h) => h.canonicalKey.startsWith("doc:")))
+      : [];
+    const rawEvidence = input.partitionCanonicalDocs
+      ? selectCapped(passing.filter((h) => !h.canonicalKey.startsWith("doc:")))
+      : [];
+    const hits = input.partitionCanonicalDocs
+      ? [...canonicalDocs, ...rawEvidence]
+      : selectCapped(passing);
 
     const nearMisses = hits.length === 0 ? scoredHits.slice(0, 3) : [];
     const now = this.clock.now();
@@ -1790,32 +1982,897 @@ export class StudioHub {
         actor: principal.id,
         action: "search",
         scope: scopes[0] as string,
-        queryHash: sha256Hex(input.query),
+        queryHash: sha256Hex(queriesUsed.join("\0")),
         resultCount: hits.length,
+        ...(input.auditDetail ? { detail: input.auditDetail } : {}),
       });
     });
 
     if (hits.length === 0) {
       const topScored = scoredHits[0];
       return {
-        query: input.query,
         scopes,
-        effectiveCleanRoomMode: effectiveMode,
+        effectiveMode,
+        queriesUsed,
+        queriesEvaluated,
         abstained: true,
         abstainReason:
           topScored !== undefined && topScored.score > 0 ? "below_min_score" : "no_matches",
         hits: [],
+        canonicalDocs: [],
+        rawEvidence: [],
         nearMisses,
       };
     }
 
     return {
-      query: input.query,
       scopes,
-      effectiveCleanRoomMode: effectiveMode,
+      effectiveMode,
+      queriesUsed,
+      queriesEvaluated,
       abstained: false,
       hits,
+      canonicalDocs,
+      rawEvidence,
       nearMisses: [],
+    };
+  }
+
+  async search(principal: StudioPrincipal, input: SearchQueryInput): Promise<SearchResult> {
+    const res = await this.scoreAuthorizedSpans(principal, input);
+    return {
+      query: input.query,
+      scopes: res.scopes,
+      effectiveCleanRoomMode: res.effectiveMode,
+      abstained: res.abstained,
+      ...(res.abstainReason !== undefined ? { abstainReason: res.abstainReason } : {}),
+      hits: res.hits,
+      nearMisses: res.nearMisses,
+    };
+  }
+
+  async recall(principal: StudioPrincipal, input: RecallInput): Promise<RecallResult> {
+    if (typeof input.query !== "string" || input.query.trim() === "") {
+      throw new RangeError("query must be a non-empty string");
+    }
+    if (input.query.length > 1000) {
+      throw new RangeError("query must be at most 1000 characters");
+    }
+    if (input.altQueries !== undefined) {
+      if (
+        !Array.isArray(input.altQueries) ||
+        input.altQueries.length === 0 ||
+        input.altQueries.length > 3
+      ) {
+        throw new RangeError("altQueries must be a non-empty array of at most 3 strings");
+      }
+      for (const alt of input.altQueries) {
+        if (typeof alt !== "string" || alt.trim() === "" || alt.length > 1000) {
+          throw new RangeError("each altQuery must be a non-empty string of at most 1000 chars");
+        }
+      }
+    }
+    if (input.scopes !== undefined) {
+      if (!Array.isArray(input.scopes) || input.scopes.length === 0) {
+        throw new RangeError("scopes must be a non-empty array of non-empty strings");
+      }
+      for (const sc of input.scopes) {
+        if (typeof sc !== "string" || sc.trim() === "") {
+          throw new RangeError("scopes must contain only non-empty strings");
+        }
+      }
+    }
+    const budgetBytes = input.budgetBytes ?? 9_500;
+    if (!Number.isSafeInteger(budgetBytes) || budgetBytes < 256 || budgetBytes > 1_000_000) {
+      throw new RangeError("budgetBytes must be an integer between 256 and 1000000");
+    }
+    const limit = input.limit ?? 10;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new RangeError("limit must be an integer between 1 and 50");
+    }
+    const maxPerArtifact = input.maxPerArtifact ?? 2;
+    if (!Number.isSafeInteger(maxPerArtifact) || maxPerArtifact < 1 || maxPerArtifact > 20) {
+      throw new RangeError("maxPerArtifact must be an integer between 1 and 20");
+    }
+    if (input.freshness !== undefined && !RECALL_FRESHNESS.has(input.freshness)) {
+      throw new RangeError("freshness must be 'fresh_only' or 'all'");
+    }
+    if (input.modality !== undefined && !RECALL_MODALITIES.has(input.modality)) {
+      throw new RangeError(`invalid modality: ${String(input.modality)}`);
+    }
+    if (input.cleanRoomMode !== undefined && !RECALL_CLEAN_ROOM_MODES.has(input.cleanRoomMode)) {
+      throw new RangeError(`invalid cleanRoomMode: ${String(input.cleanRoomMode)}`);
+    }
+
+    const layer1 = await this.scoreAuthorizedSpans(principal, {
+      query: input.query,
+      altQueries: input.altQueries,
+      scopes: input.scopes,
+      modality: input.modality,
+      freshness: input.freshness,
+      cleanRoomMode: input.cleanRoomMode,
+      limit,
+      maxPerArtifact: input.maxPerArtifact ?? 2,
+      mode: "lexical",
+      auditDetail: input.explain ? "recall_explain" : "recall",
+      partitionCanonicalDocs: true,
+    });
+
+    const scopes = layer1.scopes;
+    const queriesUsed = layer1.queriesUsed;
+    const activeQueries = layer1.queriesEvaluated.filter((q) => q.tokens.length > 0);
+
+    // Layer 3: load all live memories in authorized scopes, filter clean-room (bridge + pending
+    // promotion ledger) BEFORE computing BM25/RRF scores, and apply trust ordering BEFORE truncation.
+    const isSourceItemEligible = (
+      itemId: string | null,
+      row:
+        | {
+            readonly deleted_at: number | null;
+            readonly art_id: string | null;
+            readonly art_deleted_at: number | null;
+            readonly modality: Modality | null;
+            readonly kind: ItemKind | null;
+            readonly clean_room_tier: CleanRoomTier | null;
+          }
+        | undefined,
+    ): boolean => {
+      if (itemId === null) return true;
+      if (!row || row.deleted_at !== null) return false;
+      if (row.art_id !== null && row.art_deleted_at !== null) return false;
+      const isRepoLike = row.modality === "github_repo" || row.modality === "local_doc";
+      return isCleanRoomVisible(
+        layer1.effectiveMode,
+        row.clean_room_tier ?? "unknown",
+        (row.kind ?? "document") as ItemKind,
+        isRepoLike,
+      );
+    };
+
+    const bridgeCheckStmt = cachedStmt(
+      this.db,
+      `SELECT mcb.item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+              a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+       FROM memory_citation_bridge mcb
+       LEFT JOIN item i ON i.id = mcb.item_id
+       LEFT JOIN artifact a ON a.id = i.artifact_id
+       WHERE mcb.relembra_memory_id = ? AND mcb.relembra_scope = ? AND mcb.redacted_at IS NULL`,
+    );
+    const sourceItemByIdStmt = cachedStmt(
+      this.db,
+      `SELECT i.id AS item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+              a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+       FROM item i
+       LEFT JOIN artifact a ON a.id = i.artifact_id
+       WHERE i.id = ?`,
+    );
+
+    const pendingPromoItemByOpKey = new Map<string, string>();
+    const orphanMemoryIds = new Set<string>();
+    if (scopes.length > 0) {
+      const ph = scopes.map(() => "?").join(", ");
+      const pendingRows = this.db
+        .prepare(
+          `SELECT scope, proof_json
+           FROM deletion_ledger
+           WHERE scope IN (${ph})
+             AND reason = 'pending_fact_promotion'
+             AND status IN ('running', 'pending', 'failed')`,
+        )
+        .all(...scopes) as { readonly scope: string; readonly proof_json: string | null }[];
+      for (const row of pendingRows) {
+        if (!row.proof_json) continue;
+        try {
+          const parsed = JSON.parse(row.proof_json) as {
+            opId?: unknown;
+            factId?: unknown;
+            itemId?: unknown;
+            orphanMemoryId?: unknown;
+          };
+          if (typeof parsed.orphanMemoryId === "string" && parsed.orphanMemoryId.length > 0) {
+            orphanMemoryIds.add(parsed.orphanMemoryId);
+          }
+          const opId =
+            typeof parsed.opId === "string"
+              ? parsed.opId
+              : typeof parsed.factId === "string"
+                ? `promote_${parsed.factId}`
+                : undefined;
+          if (opId !== undefined && typeof parsed.itemId === "string") {
+            pendingPromoItemByOpKey.set(`${row.scope}\0${opId}`, parsed.itemId);
+          }
+        } catch {
+          // Malformed ledger entry cannot grant visibility.
+        }
+      }
+    }
+
+    type RelembraLiveMemory = Awaited<ReturnType<typeof this.relembra.recall>>[number];
+    const memoryMap = new Map<string, RelembraLiveMemory>();
+    if (scopes.length > 0 && activeQueries.length > 0) {
+      for (const sc of scopes) {
+        const recalled = await this.relembra.recall(principal, { scope: sc, limit: 100_000 });
+        for (const mem of recalled) {
+          if (mem.status === "live") memoryMap.set(mem.id, mem);
+        }
+      }
+    }
+
+    const eligibleMemories = [...memoryMap.values()].filter((mem) => {
+      if (orphanMemoryIds.has(mem.id)) return false;
+      const bridges = bridgeCheckStmt.all(mem.id, mem.scope) as {
+        readonly item_id: string;
+        readonly deleted_at: number | null;
+        readonly art_id: string | null;
+        readonly art_deleted_at: number | null;
+        readonly modality: Modality | null;
+        readonly kind: ItemKind | null;
+        readonly clean_room_tier: CleanRoomTier | null;
+      }[];
+      if (!bridges.every((b) => isSourceItemEligible(b.item_id, b))) return false;
+      const pendingItemId = pendingPromoItemByOpKey.get(
+        `${mem.scope}\0${mem.revision.provenance.opId}`,
+      );
+      if (pendingItemId !== undefined) {
+        const srcRow = sourceItemByIdStmt.get(pendingItemId) as
+          | {
+              readonly item_id: string;
+              readonly deleted_at: number | null;
+              readonly art_id: string | null;
+              readonly art_deleted_at: number | null;
+              readonly modality: Modality | null;
+              readonly kind: ItemKind | null;
+              readonly clean_room_tier: CleanRoomTier | null;
+            }
+          | undefined;
+        if (!isSourceItemEligible(pendingItemId, srcRow)) return false;
+      }
+      return true;
+    });
+
+    const memScoreMap = new Map<string, number>();
+    if (eligibleMemories.length > 0 && activeQueries.length > 0) {
+      const mDocs = eligibleMemories.map((mem) => {
+        const dt = documentTerms(mem.revision.text);
+        const exact = new Map<string, number>();
+        const stems = new Map<string, number>();
+        for (const [k, v] of dt.exact) exact.set(k, v.kept || v.all);
+        for (const [k, v] of dt.stems) stems.set(k, v.kept || v.all);
+        return { mem, dl: Math.max(1, dt.lengthKept || dt.lengthAll), exact, stems };
+      });
+      const mn = mDocs.length;
+      const mAvgdl = mDocs.reduce((s, d) => s + d.dl, 0) / mn;
+      for (const aq of activeQueries) {
+        const qp = aq.tokens.map((t) => {
+          const dt = documentTerms(t);
+          const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
+          const stem = [...dt.stems.keys()][0] ?? exact;
+          return { exact, stem };
+        });
+        const idfExact = qp.map((q) => {
+          const df = mDocs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+          return Math.log(1 + (mn - df + 0.5) / (df + 0.5));
+        });
+        const idfStem = qp.map((q) => {
+          const df = mDocs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+          return Math.log(1 + (mn - df + 0.5) / (df + 0.5));
+        });
+        const hitsForQ: { mem: RelembraLiveMemory; score: number }[] = [];
+        for (const d of mDocs) {
+          const norm = K1 * (1 - B + (B * d.dl) / mAvgdl);
+          let s = 0;
+          for (let i = 0; i < qp.length; i++) {
+            const q = qp[i] as { exact: string; stem: string };
+            const ef = d.exact.get(q.exact) ?? 0;
+            if (ef > 0) {
+              s += ((idfExact[i] as number) * ef * (K1 + 1)) / (ef + norm);
+            } else {
+              const sf = d.stems.get(q.stem) ?? 0;
+              if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
+            }
+          }
+          if (s > 0) hitsForQ.push({ mem: d.mem, score: s });
+        }
+        hitsForQ.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (b.mem.seq !== a.mem.seq) return b.mem.seq - a.mem.seq;
+          return a.mem.id < b.mem.id ? -1 : 1;
+        });
+        for (const [idx, h] of hitsForQ.entries()) {
+          const add = activeQueries.length > 1 ? 1 / (RRF_K + idx + 1) : h.score;
+          memScoreMap.set(h.mem.id, (memScoreMap.get(h.mem.id) ?? 0) + add);
+        }
+      }
+    }
+
+    const rankedMemories = eligibleMemories
+      .filter((mem) => (memScoreMap.get(mem.id) ?? 0) > 0)
+      .map((mem) => ({
+        hit: {
+          id: mem.id,
+          scope: mem.scope,
+          text: mem.revision.text,
+          revision: mem.revision.number,
+          trust: mem.revision.provenance.trust,
+          pinned: mem.pinned,
+          at: formatIsoDateUtc(mem.revision.at) ?? "",
+          score: memScoreMap.get(mem.id) ?? 0,
+        } satisfies RecallMemoryHit,
+        seq: mem.seq,
+      }))
+      .sort((a, b) => {
+        const trustDiff = TRUST_RANK[b.hit.trust] - TRUST_RANK[a.hit.trust];
+        if (trustDiff !== 0) return trustDiff;
+        if (b.hit.score !== a.hit.score) return b.hit.score - a.hit.score;
+        if (b.seq !== a.seq) return b.seq - a.seq;
+        return a.hit.id < b.hit.id ? -1 : 1;
+      })
+      .slice(0, limit)
+      .map((entry) => entry.hit);
+
+    // Layer 2: fresh dossiers strictly within authorized scopes and clean-room eligible sources.
+    let rankedDossiers: RecallDossierHit[] = [];
+    if (scopes.length > 0 && activeQueries.length > 0) {
+      const dossierItemStmt = cachedStmt(
+        this.db,
+        `SELECT i.id AS item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+                a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+         FROM item i
+         LEFT JOIN artifact a ON a.id = i.artifact_id
+         WHERE i.id = ?`,
+      );
+      const freshDossiers = this.readDossiers(scopes).filter((d) => {
+        if (d.status !== "fresh") return false;
+        for (const claim of d.claims) {
+          for (const src of claim.sources) {
+            const row = dossierItemStmt.get(src.itemId) as
+              | {
+                  readonly item_id: string;
+                  readonly deleted_at: number | null;
+                  readonly art_id: string | null;
+                  readonly art_deleted_at: number | null;
+                  readonly modality: Modality | null;
+                  readonly kind: ItemKind | null;
+                  readonly clean_room_tier: CleanRoomTier | null;
+                }
+              | undefined;
+            if (!isSourceItemEligible(src.itemId, row)) return false;
+          }
+        }
+        return true;
+      });
+      if (freshDossiers.length > 0) {
+        const dDocs = freshDossiers.map((dossier) => {
+          const text = [
+            dossier.title,
+            dossier.slug,
+            dossier.bodyMarkdown,
+            ...dossier.claims.map((c) => c.claimText),
+          ].join(" ");
+          const dt = documentTerms(text);
+          const exact = new Map<string, number>();
+          const stems = new Map<string, number>();
+          for (const [k, v] of dt.exact) exact.set(k, v.kept || v.all);
+          for (const [k, v] of dt.stems) stems.set(k, v.kept || v.all);
+          return { dossier, dl: Math.max(1, dt.lengthKept || dt.lengthAll), exact, stems };
+        });
+        const dn = dDocs.length;
+        const dAvgdl = dDocs.reduce((s, d) => s + d.dl, 0) / dn;
+        const scoreMap = new Map<string, number>();
+        for (const aq of activeQueries) {
+          const qp = aq.tokens.map((t) => {
+            const dt = documentTerms(t);
+            const exact = [...dt.exact.keys()][0] ?? t.toLowerCase();
+            const stem = [...dt.stems.keys()][0] ?? exact;
+            return { exact, stem };
+          });
+          const idfExact = qp.map((q) => {
+            const df = dDocs.filter((d) => (d.exact.get(q.exact) ?? 0) > 0).length;
+            return Math.log(1 + (dn - df + 0.5) / (df + 0.5));
+          });
+          const idfStem = qp.map((q) => {
+            const df = dDocs.filter((d) => (d.stems.get(q.stem) ?? 0) > 0).length;
+            return Math.log(1 + (dn - df + 0.5) / (df + 0.5));
+          });
+          const hitsForQ: { id: string; score: number }[] = [];
+          for (const d of dDocs) {
+            const norm = K1 * (1 - B + (B * d.dl) / dAvgdl);
+            let s = 0;
+            for (let i = 0; i < qp.length; i++) {
+              const q = qp[i] as { exact: string; stem: string };
+              const ef = d.exact.get(q.exact) ?? 0;
+              if (ef > 0) {
+                s += ((idfExact[i] as number) * ef * (K1 + 1)) / (ef + norm);
+              } else {
+                const sf = d.stems.get(q.stem) ?? 0;
+                if (sf > 0) s += 0.5 * (((idfStem[i] as number) * sf * (K1 + 1)) / (sf + norm));
+              }
+            }
+            if (s > 0) hitsForQ.push({ id: d.dossier.id, score: s });
+          }
+          hitsForQ.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+          for (const [idx, h] of hitsForQ.entries()) {
+            const add = activeQueries.length > 1 ? 1 / (RRF_K + idx + 1) : h.score;
+            scoreMap.set(h.id, (scoreMap.get(h.id) ?? 0) + add);
+          }
+        }
+        rankedDossiers = freshDossiers
+          .filter((d) => (scoreMap.get(d.id) ?? 0) > 0)
+          .map((d) => ({
+            id: d.id,
+            scope: d.scope,
+            slug: d.slug,
+            title: d.title,
+            status: "fresh" as const,
+            updatedAt: d.updatedAt,
+            excerpt: d.bodyMarkdown.replace(/\s+/g, " ").trim().slice(0, 240),
+            score: scoreMap.get(d.id) ?? 0,
+          }))
+          .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1))
+          .slice(0, 3);
+      }
+    }
+
+    // Authorized pending hints (counts only, clean-room filtered; never leak blocked or draft data).
+    let pendingCounts: RecallPendingCounts = { openDrafts: 0, proposedFacts: 0 };
+    if (scopes.length > 0) {
+      const ph = scopes.map(() => "?").join(", ");
+      const draftRows = this.db
+        .prepare(
+          `SELECT a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+           FROM item i
+           JOIN artifact a ON a.id = i.artifact_id
+           WHERE i.scope IN (${ph})
+             AND i.branch_status = 'draft'
+             AND i.deleted_at IS NULL
+             AND a.deleted_at IS NULL`,
+        )
+        .all(...scopes) as {
+        readonly modality: Modality;
+        readonly kind: ItemKind;
+        readonly clean_room_tier: CleanRoomTier;
+      }[];
+      const openDrafts = draftRows.filter((r) => {
+        const isRepoLike = r.modality === "github_repo" || r.modality === "local_doc";
+        return isCleanRoomVisible(layer1.effectiveMode, r.clean_room_tier, r.kind, isRepoLike);
+      }).length;
+
+      const factRows = this.db
+        .prepare(
+          `SELECT f.source_item_id, i.deleted_at, a.id AS art_id, a.deleted_at AS art_deleted_at,
+                  a.modality, i.kind, COALESCE(i.clean_room_tier, 'unknown') AS clean_room_tier
+           FROM fact f
+           LEFT JOIN item i ON i.id = f.source_item_id
+           LEFT JOIN artifact a ON a.id = i.artifact_id
+           WHERE f.scope IN (${ph}) AND f.status = 'proposed'`,
+        )
+        .all(...scopes) as {
+        readonly source_item_id: string | null;
+        readonly deleted_at: number | null;
+        readonly art_id: string | null;
+        readonly art_deleted_at: number | null;
+        readonly modality: Modality | null;
+        readonly kind: ItemKind | null;
+        readonly clean_room_tier: CleanRoomTier | null;
+      }[];
+      const proposedFacts = factRows.filter((r) =>
+        isSourceItemEligible(r.source_item_id, r),
+      ).length;
+      pendingCounts = { openDrafts, proposedFacts };
+    }
+
+    // Build byte-budgeted CaMeL XML and egress-filtered structured layers in strict authority order.
+    const egressFilters = this.createRecallEgressFilters(principal);
+    const rendered = await this.renderRecallXml(
+      budgetBytes,
+      {
+        curatedMemories: rankedMemories,
+        canonicalDocs: layer1.canonicalDocs,
+        dossiers: rankedDossiers,
+        rawEvidence: layer1.rawEvidence,
+        pendingCounts,
+      },
+      egressFilters,
+    );
+    const curatedMemories = rendered.curatedMemories;
+    const canonicalDocs = rendered.canonicalDocs;
+    const dossiers = rendered.dossiers;
+    const rawEvidence = rendered.rawEvidence;
+
+    const abstained =
+      curatedMemories.length === 0 &&
+      canonicalDocs.length === 0 &&
+      dossiers.length === 0 &&
+      rawEvidence.length === 0;
+    const abstainReason = abstained
+      ? activeQueries.length === 0
+        ? "empty_query"
+        : layer1.abstainReason === "no_candidates"
+          ? "no_candidates"
+          : "no_matches"
+      : undefined;
+
+    let explain: RecallExplain | undefined;
+    if (input.explain) {
+      // Check wake membership per scope of matched Layer 3 memories (strictly authorized scopes).
+      const wakeInByScope = new Map<string, Set<string>>();
+      const wakeIndexByScope = new Map<string, Set<string>>();
+      const unescapeAttr = (raw: string) =>
+        raw
+          .replaceAll("&quot;", '"')
+          .replaceAll("&lt;", "<")
+          .replaceAll("&gt;", ">")
+          .replaceAll("&amp;", "&");
+      for (const mem of curatedMemories) {
+        if (wakeInByScope.has(mem.scope)) continue;
+        const wakeRes = await this.relembra.wake(principal, {
+          scope: mem.scope,
+          budgetBytes: 9_500,
+        });
+        const inWake = new Set<string>();
+        const inIndex = new Set<string>();
+        for (const m of wakeRes.text.matchAll(/<memory id="([^"]+)"/g)) {
+          const id = unescapeAttr(m[1] ?? "");
+          if (id) inWake.add(id);
+        }
+        for (const m of wakeRes.text.matchAll(/<index id="([^"]+)"/g)) {
+          const id = unescapeAttr(m[1] ?? "");
+          if (id) inIndex.add(id);
+        }
+        wakeInByScope.set(mem.scope, inWake);
+        wakeIndexByScope.set(mem.scope, inIndex);
+      }
+
+      const layer3WakeStatus = curatedMemories.map((mem) => ({
+        memoryId: mem.id,
+        scope: mem.scope,
+        status: wakeInByScope.get(mem.scope)?.has(mem.id)
+          ? ("in_wake" as const)
+          : wakeIndexByScope.get(mem.scope)?.has(mem.id)
+            ? ("evicted_to_index" as const)
+            : ("omitted_from_wake" as const),
+      }));
+
+      const nearReason: RecallExplainNearMiss["reason"] =
+        activeQueries.length === 0 ? "empty_query" : "no_lexical_overlap";
+      const authorizedNearMisses: RecallExplainNearMiss[] = [];
+      for (const nm of layer1.nearMisses) {
+        const safe = await egressFilters.filterSpan(nm);
+        if (safe === undefined) continue;
+        authorizedNearMisses.push({
+          spanId: safe.spanId,
+          artifactId: safe.artifactId,
+          scope: safe.scope,
+          citation: safe.citation,
+          score: safe.score,
+          publishedAt: safe.publishedAt,
+          ingestedAt: safe.ingestedAt,
+          reason: safe.score > 0 ? "below_min_score" : nearReason,
+        });
+      }
+
+      const suggestedActions: string[] = [];
+      if (pendingCounts.openDrafts > 0) {
+        suggestedActions.push(
+          "Review open drafts in authorized scope(s): relembra-studio doc drafts --scope <scope> (owner publishes with doc publish)",
+        );
+      }
+      if (pendingCounts.proposedFacts > 0) {
+        suggestedActions.push(
+          "Review pending candidate facts via kb_promote_candidate action=list",
+        );
+      }
+      if (
+        layer3WakeStatus.some(
+          (w) => w.status === "evicted_to_index" || w.status === "omitted_from_wake",
+        )
+      ) {
+        suggestedActions.push(
+          "Some matching Layer 3 memories did not fit in wake; pin critical rules or raise wake budgetBytes",
+        );
+      }
+      if (abstained) {
+        suggestedActions.push(
+          "Retry with 1-3 synonym altQueries, capture/update a living doc via kb_doc put, or inspect authorized docs with kb_doc list",
+        );
+      } else if (
+        rawEvidence.length > 0 &&
+        canonicalDocs.length === 0 &&
+        curatedMemories.length === 0
+      ) {
+        suggestedActions.push(
+          "Only raw evidence matched; distill durable facts into a living doc (kb_doc put) or Layer 3 memory (note/supersede) with source date",
+        );
+      }
+
+      explain = {
+        authorizedScopes: scopes,
+        effectiveCleanRoomMode: layer1.effectiveMode,
+        queriesEvaluated: layer1.queriesEvaluated,
+        layer3WakeStatus,
+        authorizedNearMisses,
+        pendingCounts,
+        suggestedActions,
+      };
+    }
+
+    return {
+      query: input.query,
+      queriesUsed,
+      scopes,
+      effectiveCleanRoomMode: layer1.effectiveMode,
+      abstained,
+      ...(abstainReason !== undefined ? { abstainReason } : {}),
+      curatedMemories,
+      canonicalDocs,
+      dossiers,
+      rawEvidence,
+      pendingCounts,
+      renderedXml: rendered.xml,
+      ...(explain !== undefined ? { explain } : {}),
+    };
+  }
+
+  private createRecallEgressFilters(principal: StudioPrincipal) {
+    const egress = this.defaultEgress;
+    const egressPrincipal = {
+      id: principal.id,
+      readable: [...principal.readable],
+      writable: [...principal.writable],
+      promotable: [...principal.promotable],
+      owned: [...principal.owned],
+      pinnable: [...principal.pinnable],
+      trustCeiling: principal.trustCeiling,
+    };
+
+    const filterText = async (raw: string): Promise<string | undefined> => {
+      const dec = await egress(raw, egressPrincipal);
+      return dec.allow === true ? dec.text : undefined;
+    };
+
+    const filterOptional = async (raw: string | null): Promise<string | null | undefined> => {
+      if (raw === null) return null;
+      return await filterText(raw);
+    };
+
+    const filterSpan = async (h: SpanHit): Promise<SpanHit | undefined> => {
+      const safeText = await filterText(h.text);
+      const safeTitle = await filterText(h.title);
+      const safeCanonicalKey = await filterText(h.canonicalKey);
+      if (safeText === undefined || safeTitle === undefined || safeCanonicalKey === undefined) {
+        return undefined;
+      }
+      const safeSection = await filterOptional(h.sectionPath);
+      const safeFile = await filterOptional(h.filePath);
+      const safeSymbol = await filterOptional(h.symbolName);
+      const safeUrl = await filterOptional(h.canonicalUrl);
+      const safeRepoFullName = await filterOptional(h.repoFullName);
+      const safeRepoCommitSha = await filterOptional(h.repoCommitSha);
+      const safeLicenseSpdx = await filterOptional(h.licenseSpdx);
+      if (
+        safeSection === undefined ||
+        safeFile === undefined ||
+        safeSymbol === undefined ||
+        safeUrl === undefined ||
+        safeRepoFullName === undefined ||
+        safeRepoCommitSha === undefined ||
+        safeLicenseSpdx === undefined
+      ) {
+        return undefined;
+      }
+      const safeOriginalCitation = await filterText(h.citation);
+      if (safeOriginalCitation === undefined) return undefined;
+      const rebuiltCitation = buildSpanCitation({
+        modality: h.modality,
+        canonicalKey: safeCanonicalKey,
+        sectionPath: safeSection,
+        pageNumber: h.pageNumber,
+        timeStartMs: h.timeStartMs,
+        repoFullName: safeRepoFullName,
+        repoCommitSha: safeRepoCommitSha,
+        filePath: safeFile,
+        symbolName: safeSymbol,
+      });
+      const safeCitation = await filterText(rebuiltCitation);
+      if (safeCitation === undefined) return undefined;
+      return {
+        ...h,
+        text: safeText,
+        title: safeTitle,
+        citation: safeCitation,
+        canonicalKey: safeCanonicalKey,
+        sectionPath: safeSection,
+        filePath: safeFile,
+        symbolName: safeSymbol,
+        canonicalUrl: safeUrl,
+        repoFullName: safeRepoFullName,
+        repoCommitSha: safeRepoCommitSha,
+        licenseSpdx: safeLicenseSpdx,
+      };
+    };
+
+    return { egress, egressPrincipal, filterText, filterSpan };
+  }
+
+  private async renderRecallXml(
+    budgetBytes: number,
+    data: {
+      readonly curatedMemories: readonly RecallMemoryHit[];
+      readonly canonicalDocs: readonly SpanHit[];
+      readonly dossiers: readonly RecallDossierHit[];
+      readonly rawEvidence: readonly SpanHit[];
+      readonly pendingCounts: RecallPendingCounts;
+    },
+    egressFilters: ReturnType<StudioHub["createRecallEgressFilters"]>,
+  ): Promise<{
+    readonly xml: string;
+    readonly curatedMemories: RecallMemoryHit[];
+    readonly canonicalDocs: SpanHit[];
+    readonly dossiers: RecallDossierHit[];
+    readonly rawEvidence: SpanHit[];
+  }> {
+    const { egress, egressPrincipal, filterText, filterSpan } = egressFilters;
+
+    const filteredMemories: RecallMemoryHit[] = [];
+    for (const m of data.curatedMemories) {
+      const safeText = await filterText(m.text);
+      if (safeText !== undefined) filteredMemories.push({ ...m, text: safeText });
+    }
+    const filteredDocs: SpanHit[] = [];
+    for (const h of data.canonicalDocs) {
+      const safe = await filterSpan(h);
+      if (safe !== undefined) filteredDocs.push(safe);
+    }
+    const filteredDossiers: RecallDossierHit[] = [];
+    for (const d of data.dossiers) {
+      const safeTitle = await filterText(d.title);
+      const safeExcerpt = await filterText(d.excerpt);
+      if (safeTitle !== undefined && safeExcerpt !== undefined) {
+        filteredDossiers.push({ ...d, title: safeTitle, excerpt: safeExcerpt });
+      }
+    }
+    const filteredRaw: SpanHit[] = [];
+    for (const h of data.rawEvidence) {
+      const safe = await filterSpan(h);
+      if (safe !== undefined) filteredRaw.push(safe);
+    }
+
+    const memLines = filteredMemories.map(
+      (m) =>
+        `  <memory id="${escapeXmlEvidence(m.id)}" scope="${escapeXmlEvidence(m.scope)}" rev="${m.revision}" trust="${escapeXmlEvidence(m.trust)}" at="${escapeXmlEvidence(m.at)}">${escapeXmlEvidence(m.text)}</memory>`,
+    );
+    const docLines = filteredDocs.map((h) => {
+      const pub = formatIsoDateUtc(h.publishedAt);
+      const dateAttr = pub ? ` date="${escapeXmlEvidence(pub)}"` : "";
+      const ing = escapeXmlEvidence(formatIsoDateUtc(h.ingestedAt) ?? "");
+      return `  <doc span="${escapeXmlEvidence(h.spanId)}" artifact="${escapeXmlEvidence(h.artifactId)}" scope="${escapeXmlEvidence(h.scope)}" rev="${h.revision}" trust="${escapeXmlEvidence(h.trust)}"${dateAttr} ingested="${ing}" cite="${escapeXmlEvidence(h.citation)}">${escapeXmlEvidence(h.text)}</doc>`;
+    });
+    const dosLines = filteredDossiers.map((d) => {
+      const upd = escapeXmlEvidence(formatIsoDateUtc(d.updatedAt) ?? "");
+      return `  <dossier id="${escapeXmlEvidence(d.id)}" slug="${escapeXmlEvidence(d.slug)}" scope="${escapeXmlEvidence(d.scope)}" status="${d.status}" updated="${upd}">${escapeXmlEvidence(d.title)}: ${escapeXmlEvidence(d.excerpt)}</dossier>`;
+    });
+    const rawLines = filteredRaw.map((h) => {
+      const pub = formatIsoDateUtc(h.publishedAt);
+      const dateAttr = pub ? ` date="${escapeXmlEvidence(pub)}"` : "";
+      const ing = escapeXmlEvidence(formatIsoDateUtc(h.ingestedAt) ?? "");
+      return `  <evidence span="${escapeXmlEvidence(h.spanId)}" artifact="${escapeXmlEvidence(h.artifactId)}" scope="${escapeXmlEvidence(h.scope)}" trust="${escapeXmlEvidence(h.trust)}" freshness="${escapeXmlEvidence(h.freshnessStatus)}" tier="${escapeXmlEvidence(h.cleanRoomTier)}"${dateAttr} ingested="${ing}" cite="${escapeXmlEvidence(h.citation)}">${escapeXmlEvidence(h.text)}</evidence>`;
+    });
+
+    const buildXml = (
+      mCount: number,
+      dCount: number,
+      dosCount: number,
+      rCount: number,
+      includePending: boolean,
+    ): string => {
+      const parts = ["<recall_result>"];
+      if (mCount > 0) {
+        parts.push("<curated_memories>", ...memLines.slice(0, mCount), "</curated_memories>");
+      }
+      if (dCount > 0) {
+        parts.push("<canonical_docs>", ...docLines.slice(0, dCount), "</canonical_docs>");
+      }
+      if (dosCount > 0) {
+        parts.push("<dossiers>", ...dosLines.slice(0, dosCount), "</dossiers>");
+      }
+      if (rCount > 0) {
+        parts.push("<raw_evidence>", ...rawLines.slice(0, rCount), "</raw_evidence>");
+      }
+      if (
+        includePending &&
+        (data.pendingCounts.openDrafts > 0 || data.pendingCounts.proposedFacts > 0)
+      ) {
+        parts.push(
+          `<pending_hints drafts="${data.pendingCounts.openDrafts}" proposed_facts="${data.pendingCounts.proposedFacts}" />`,
+        );
+      }
+      parts.push("</recall_result>");
+      return parts.join("\n");
+    };
+
+    const tryRender = async (
+      raw: string,
+    ): Promise<{ readonly text: string; readonly modified: boolean } | undefined> => {
+      const dec = await egress(raw, egressPrincipal);
+      if (dec.allow !== true) throw new EgressDeniedError(String(dec.reason));
+      if (utf8Bytes(dec.text) > budgetBytes) return undefined;
+      return { text: dec.text, modified: dec.text !== raw };
+    };
+
+    const full = await tryRender(
+      buildXml(memLines.length, docLines.length, dosLines.length, rawLines.length, true),
+    );
+    if (full !== undefined) {
+      if (full.modified) {
+        return {
+          xml: full.text,
+          curatedMemories: [],
+          canonicalDocs: [],
+          dossiers: [],
+          rawEvidence: [],
+        };
+      }
+      return {
+        xml: full.text,
+        curatedMemories: filteredMemories,
+        canonicalDocs: filteredDocs,
+        dossiers: filteredDossiers,
+        rawEvidence: filteredRaw,
+      };
+    }
+
+    const empty = await tryRender(buildXml(0, 0, 0, 0, false));
+    if (empty === undefined) throw new BudgetError(budgetBytes);
+
+    let mCount = 0;
+    let dCount = 0;
+    let dosCount = 0;
+    let rCount = 0;
+    let best = empty;
+
+    for (let i = 1; i <= memLines.length; i++) {
+      const cand = await tryRender(buildXml(i, dCount, dosCount, rCount, false));
+      if (cand === undefined) break;
+      mCount = i;
+      best = cand;
+    }
+    for (let i = 1; i <= docLines.length; i++) {
+      const cand = await tryRender(buildXml(mCount, i, dosCount, rCount, false));
+      if (cand === undefined) break;
+      dCount = i;
+      best = cand;
+    }
+    for (let i = 1; i <= dosLines.length; i++) {
+      const cand = await tryRender(buildXml(mCount, dCount, i, rCount, false));
+      if (cand === undefined) break;
+      dosCount = i;
+      best = cand;
+    }
+    for (let i = 1; i <= rawLines.length; i++) {
+      const cand = await tryRender(buildXml(mCount, dCount, dosCount, i, false));
+      if (cand === undefined) break;
+      rCount = i;
+      best = cand;
+    }
+    if (data.pendingCounts.openDrafts > 0 || data.pendingCounts.proposedFacts > 0) {
+      const withPending = await tryRender(buildXml(mCount, dCount, dosCount, rCount, true));
+      if (withPending !== undefined) best = withPending;
+    }
+    if (best.modified) {
+      return {
+        xml: best.text,
+        curatedMemories: [],
+        canonicalDocs: [],
+        dossiers: [],
+        rawEvidence: [],
+      };
+    }
+    return {
+      xml: best.text,
+      curatedMemories: filteredMemories.slice(0, mCount),
+      canonicalDocs: filteredDocs.slice(0, dCount),
+      dossiers: filteredDossiers.slice(0, dosCount),
+      rawEvidence: filteredRaw.slice(0, rCount),
     };
   }
 
@@ -1829,10 +2886,12 @@ export class StudioHub {
       throw new RangeError("budgetBytes must be a positive integer");
     }
     const egress = egressFilter ?? this.defaultEgress;
-    const lines = hits.map(
-      (h) =>
-        `<evidence span="${escapeXmlEvidence(h.spanId)}" artifact="${escapeXmlEvidence(h.artifactId)}" scope="${escapeXmlEvidence(h.scope)}" trust="${escapeXmlEvidence(h.trust)}" freshness="${escapeXmlEvidence(h.freshnessStatus)}" tier="${escapeXmlEvidence(h.cleanRoomTier)}" cite="${escapeXmlEvidence(h.citation)}">${escapeXmlEvidence(h.text)}</evidence>`,
-    );
+    const lines = hits.map((h) => {
+      const pub = formatIsoDateUtc(h.publishedAt);
+      const dateAttr = pub ? ` date="${escapeXmlEvidence(pub)}"` : "";
+      const ing = escapeXmlEvidence(formatIsoDateUtc(h.ingestedAt) ?? "");
+      return `<evidence span="${escapeXmlEvidence(h.spanId)}" artifact="${escapeXmlEvidence(h.artifactId)}" scope="${escapeXmlEvidence(h.scope)}" trust="${escapeXmlEvidence(h.trust)}" freshness="${escapeXmlEvidence(h.freshnessStatus)}" tier="${escapeXmlEvidence(h.cleanRoomTier)}"${dateAttr} ingested="${ing}" cite="${escapeXmlEvidence(h.citation)}">${escapeXmlEvidence(h.text)}</evidence>`;
+    });
 
     const tryCount = async (count: number): Promise<string | undefined> => {
       const raw = ["<knowledge_brief>", ...lines.slice(0, count), "</knowledge_brief>"].join("\n");
@@ -1917,7 +2976,7 @@ export class StudioHub {
 
     const spanRows = this.db
       .prepare(
-        `SELECT s.*, i.kind AS item_kind, i.revision, i.git_commit_sha, i.trust, i.license_spdx AS item_license_spdx, i.clean_room_tier AS item_clean_room_tier
+        `SELECT s.*, i.kind AS item_kind, i.revision, i.ingested_at, i.git_commit_sha, i.trust, i.license_spdx AS item_license_spdx, i.clean_room_tier AS item_clean_room_tier
          FROM span s
          JOIN item i ON i.id = s.item_id
          WHERE i.artifact_id = ? AND i.deleted_at IS NULL AND i.branch_status = 'canonical'
@@ -1972,6 +3031,8 @@ export class StudioHub {
         }),
         text: r["text"] as string,
         score: 1,
+        publishedAt: artifact.publishedAt,
+        ingestedAt: r["ingested_at"] as number,
       });
     }
 
@@ -4447,6 +5508,7 @@ export class StudioHub {
     readonly itemMeta: Record<string, unknown>;
     readonly opId: string;
     readonly now: number;
+    readonly publishedAt?: number | null | undefined;
     readonly createdEnvIds: string[];
     readonly retireDraft?: {
       readonly draftItemId: string;
@@ -4515,7 +5577,7 @@ export class StudioHub {
         `${input.canonicalKey}:${input.itemKind}:${newItemId}`,
         input.itemKind,
         input.principal.id,
-        input.now,
+        input.publishedAt ?? null,
         input.now,
         input.text,
         input.title,
@@ -4526,7 +5588,10 @@ export class StudioHub {
         input.licenseSpdx,
         input.cleanRoomTier,
         input.trust,
-        JSON.stringify(input.itemMeta),
+        JSON.stringify({
+          ...input.itemMeta,
+          hasExplicitSourceDate: input.publishedAt !== null,
+        }),
       );
 
     const spans = chunkStructuredMarkdown({ title: input.title, text: input.text });
@@ -4563,13 +5628,14 @@ export class StudioHub {
     this.db
       .prepare(
         `UPDATE artifact
-         SET title = ?, last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
+         SET title = ?, published_at = ?, last_fetched_at = ?, last_checked_at = ?, freshness_status = 'fresh',
              snapshot_envelope_id = ?, snapshot_sha256 = ?, snapshot_format = 'markdown',
              current_item_id = ?, trust = ?
          WHERE id = ?`,
       )
       .run(
         input.title,
+        input.publishedAt ?? null,
         input.now,
         input.now,
         envId,
@@ -5444,6 +6510,7 @@ export class StudioHub {
           itemMeta: publishedMeta,
           opId,
           now,
+          publishedAt: null,
           createdEnvIds,
           retireDraft: {
             draftItemId: input.draftItemId,
@@ -5671,6 +6738,11 @@ export class StudioHub {
           itemMeta: meta,
           opId,
           now,
+          publishedAt: resolveExplicitItemSourceDate(
+            (targetRow["sent_at"] as number | null) ?? null,
+            targetRow["ingested_at"] as number,
+            (targetRow["metadata_json"] as string | null) ?? null,
+          ),
           createdEnvIds,
         });
 

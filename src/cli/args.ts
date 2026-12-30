@@ -2,6 +2,7 @@
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--access",
   "--agent-token",
+  "--alt",
   "--alternatives",
   "--browser",
   "--budget",
@@ -9,6 +10,7 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--consequences",
   "--context",
   "--csv",
+  "--date",
   "--db",
   "--decision",
   "--dir",
@@ -38,6 +40,7 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--scope",
   "--slug",
   "--status",
+  "--suite",
   "--supersedes",
   "--team",
   "--teams",
@@ -56,6 +59,7 @@ export function parseArgs(args: readonly string[]) {
   const argv: string[] = [];
   const flags = new Set<string>();
   const values = new Map<string, string>();
+  const multiValues = new Map<string, string[]>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
     if (!arg.startsWith("--")) {
@@ -68,6 +72,9 @@ export function parseArgs(args: readonly string[]) {
       const value = eq < 0 ? args[++i] : arg.slice(eq + 1);
       if (value === undefined) throw new Error(`Falta o valor de ${key}`);
       if (!values.has(key)) values.set(key, value);
+      const list = multiValues.get(key) ?? [];
+      list.push(value);
+      multiValues.set(key, list);
     } else if (eq < 0) {
       flags.add(key);
     } else {
@@ -77,6 +84,7 @@ export function parseArgs(args: readonly string[]) {
   return {
     argv,
     flag: (name: string) => values.get(`--${name}`),
+    flags: (name: string) => multiValues.get(`--${name}`) ?? [],
     hasFlag: (name: string) => flags.has(`--${name}`),
   };
 }

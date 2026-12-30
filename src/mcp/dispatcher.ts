@@ -47,7 +47,15 @@ interface JsonSchemaProperty {
   readonly maxLength?: number | undefined;
   readonly minimum?: number | undefined;
   readonly maximum?: number | undefined;
-  readonly items?: { readonly type?: string | undefined } | undefined;
+  readonly minItems?: number | undefined;
+  readonly maxItems?: number | undefined;
+  readonly items?:
+    | {
+        readonly type?: string | undefined;
+        readonly minLength?: number | undefined;
+        readonly maxLength?: number | undefined;
+      }
+    | undefined;
 }
 
 interface StrictToolSchema {
@@ -130,11 +138,31 @@ function validatePropertyValue(
     if (!Array.isArray(val)) {
       throw new RangeError(`Argument "${key}" in tool "${toolName}" must be an array`);
     }
+    if (spec.minItems !== undefined && val.length < spec.minItems) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must contain at least ${spec.minItems} item(s)`,
+      );
+    }
+    if (spec.maxItems !== undefined && val.length > spec.maxItems) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must contain at most ${spec.maxItems} items`,
+      );
+    }
     const itemType = spec.items?.type;
     if (itemType === "string") {
       for (const item of val) {
         if (typeof item !== "string") {
           throw new RangeError(`Argument "${key}" in tool "${toolName}" must contain only strings`);
+        }
+        if (spec.items?.minLength !== undefined && item.trim().length < spec.items.minLength) {
+          throw new RangeError(
+            `Each item of "${key}" in tool "${toolName}" must be at least ${spec.items.minLength} non-whitespace characters`,
+          );
+        }
+        if (spec.items?.maxLength !== undefined && item.length > spec.items.maxLength) {
+          throw new RangeError(
+            `Each item of "${key}" in tool "${toolName}" must be at most ${spec.items.maxLength} characters`,
+          );
         }
       }
     } else if (itemType === "object") {
@@ -147,7 +175,10 @@ function validatePropertyValue(
   }
 }
 
-function validateToolArguments(toolName: string, args: Readonly<Record<string, unknown>>): void {
+export function validateToolArguments(
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+): void {
   const schema = TOOL_SCHEMAS.get(toolName);
   if (!schema) return;
   for (const [key, val] of Object.entries(args)) {
@@ -209,6 +240,19 @@ function asPosInt(v: unknown, field: string): number {
     throw new RangeError(`${field} must be a positive integer`);
   }
   return v;
+}
+
+function asOptionalStrictStringArray(v: unknown, field: string): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new RangeError(`${field} must be an array of non-empty strings`);
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string" || item.trim() === "") {
+      throw new RangeError(`${field} must contain only non-empty strings`);
+    }
+    out.push(item);
+  }
+  return out;
 }
 
 function asOptionalStringArray(v: unknown): string[] | undefined {
@@ -380,7 +424,7 @@ export class StudioMcpDispatcher {
         protocolVersion: negotiatedVersion,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: true, cancel: true },
+          tasks: { cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         instructions: STUDIO_MCP_INSTRUCTIONS,
@@ -395,7 +439,7 @@ export class StudioMcpDispatcher {
         supportedProtocolVersions: STUDIO_MCP_SUPPORTED_VERSIONS,
         capabilities: {
           tools: { listChanged: false },
-          tasks: { list: true, cancel: true },
+          tasks: { cancel: {} },
         },
         serverInfo: { name: "relembra-studio", version: STUDIO_VERSION },
         principal: {
@@ -655,6 +699,7 @@ export class StudioMcpDispatcher {
           title: asOptionalString(args["title"]),
           text: typeof args["text"] === "string" ? args["text"] : undefined,
           authorOrChannel: asOptionalString(args["authorOrChannel"]),
+          occurredAt: asOptionalNonEmptyString(args["occurredAt"], "occurredAt"),
           taskContext: asOptionalString(args["taskContext"]),
           tags: asOptionalStringArray(args["tags"]),
         };
@@ -715,6 +760,51 @@ export class StudioMcpDispatcher {
         };
       }
 
+      case "kb_recall": {
+        const res = await this.hub.recall(principal, {
+          query: asString(args["query"], "query"),
+          altQueries: asOptionalStrictStringArray(args["altQueries"], "altQueries"),
+          scopes: asOptionalStrictStringArray(args["scopes"], "scopes"),
+          modality: asOptionalString(args["modality"]) as
+            | "web_article"
+            | "link"
+            | "pdf_paper"
+            | "video"
+            | "github_repo"
+            | "local_doc"
+            | "agent_note"
+            | undefined,
+          freshness: asOptionalString(args["freshness"]) as "fresh_only" | "all" | undefined,
+          cleanRoomMode: asOptionalString(args["cleanRoomMode"]) as
+            | "strict_mit"
+            | "standard"
+            | "unrestricted"
+            | undefined,
+          limit: asOptionalNumber(args["limit"]),
+          maxPerArtifact: asOptionalNumber(args["maxPerArtifact"]),
+          budgetBytes: asOptionalNumber(args["budgetBytes"]),
+          explain: args["explain"] === true,
+        });
+        return {
+          xmlContent: true,
+          content: [{ type: "text", text: res.renderedXml }],
+          structuredContent: {
+            query: res.query,
+            queriesUsed: res.queriesUsed,
+            scopes: res.scopes,
+            effectiveCleanRoomMode: res.effectiveCleanRoomMode,
+            abstained: res.abstained,
+            abstainReason: res.abstainReason ?? null,
+            curatedMemories: res.curatedMemories,
+            canonicalDocs: res.canonicalDocs,
+            dossiers: res.dossiers,
+            rawEvidence: res.rawEvidence,
+            pendingCounts: res.pendingCounts,
+            ...(res.explain !== undefined ? { explain: res.explain } : {}),
+          },
+        };
+      }
+
       case "kb_search": {
         const query = asString(args["query"], "query");
         const searchRes = await this.hub.search(principal, {
@@ -762,6 +852,8 @@ export class StudioMcpDispatcher {
               trust: h.trust,
               freshnessStatus: h.freshnessStatus,
               cleanRoomTier: h.cleanRoomTier,
+              publishedAt: h.publishedAt,
+              ingestedAt: h.ingestedAt,
               escapedText: h.text,
               score: h.score,
             })),

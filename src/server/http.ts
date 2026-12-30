@@ -17,8 +17,9 @@ import {
 import type { ConnectorRuntimeOptions } from "../connectors/types.js";
 import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
+import { parseStrictIsoDateToMs } from "../docs/date.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
-import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import { StudioMcpDispatcher, validateToolArguments } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
@@ -929,7 +930,19 @@ export async function startStudioHttpServer(
         if (body["asDraft"] !== undefined && typeof body["asDraft"] !== "boolean") {
           throw new RangeError("asDraft must be a boolean");
         }
+        const occurredAt =
+          body["occurredAt"] === undefined
+            ? undefined
+            : (() => {
+                const raw = trimmedString(body, "occurredAt");
+                if (!raw) throw new RangeError("occurredAt must be a non-empty string");
+                parseStrictIsoDateToMs(raw);
+                return raw;
+              })();
         if (body["asDraft"] === true) {
+          if (occurredAt !== undefined) {
+            throw new RangeError("occurredAt cannot be combined with asDraft");
+          }
           if (!docPath) {
             replyJson(400, {
               error: "RangeError",
@@ -968,6 +981,7 @@ export async function startStudioHttpServer(
           rawBytesBase64: trimmedString(body, "rawBytesBase64"),
           title: trimmedString(body, "title"),
           text: typeof body["text"] === "string" ? body["text"] : undefined,
+          occurredAt,
           whySaved: String(body["whySaved"] ?? ""),
           taskContext: typeof body["taskContext"] === "string" ? body["taskContext"] : undefined,
           tags: Array.isArray(body["tags"]) ? (body["tags"] as string[]) : undefined,
@@ -1026,6 +1040,25 @@ export async function startStudioHttpServer(
           limit: typeof body["limit"] === "number" ? body["limit"] : 15,
         });
         replyJson(200, searchRes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/recall") {
+        const body = await readJsonBody(req);
+        validateToolArguments("kb_recall", body);
+        const recallRes = await options.hub.recall(principal, {
+          query: body["query"] as string,
+          altQueries: body["altQueries"] as string[] | undefined,
+          scopes: body["scopes"] as string[] | undefined,
+          modality: body["modality"] as never,
+          freshness: (body["freshness"] as "fresh_only" | "all" | undefined) ?? "all",
+          cleanRoomMode: body["cleanRoomMode"] as never,
+          limit: body["limit"] as number | undefined,
+          maxPerArtifact: body["maxPerArtifact"] as number | undefined,
+          budgetBytes: body["budgetBytes"] as number | undefined,
+          explain: body["explain"] === true,
+        });
+        replyJson(200, recallRes);
         return;
       }
 

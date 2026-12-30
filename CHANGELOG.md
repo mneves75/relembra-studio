@@ -2,6 +2,31 @@
 
 All notable changes to **Relembra Studio** are documented in this file.
 
+## [0.12.0] - 2026-12-30
+
+Adds unified three-layer recall with source dates and non-disclosing diagnostics, merges PR #16 council improvements (`audit`, `instructions`, supersede-aware fact review, ADR & read-only SQLite importers), and refreshes the public bilingual guide (`site/`) with `@ui-sdk/core` integration.
+
+### Added
+
+- Unified single-pass `kb_recall` MCP tool (17 tools total, manifest estimated at `4,391 < 4,600` tokens), CLI `recall` / `explain`, and HTTP `POST /api/recall` with strict manifest-backed validation, up to 3 `altQueries` fused via single-pass RRF (1 audit write), trust-first authority order (`<curated_memories>` -> `<canonical_docs>` -> `<dossiers>` -> `<raw_evidence>` -> `<pending_hints>`), and non-disclosing `explain: true`.
+- Source/meeting date support (`--date` / `occurredAt`, strict ISO-8601 parsing with YAML frontmatter and filename `YYYY-MM-DD` extraction, per-revision `hasExplicitSourceDate` marker distinguishing explicit dates from legacy undated `sent_at = ingested_at` rows).
+- `eval --suite meetings` deterministic benchmark (8/8 checks, 0 leaks) on a disposable store and `scripts/verify-consuming-agent.mjs` end-to-end MCP stdio + live agent check.
+- Portable two-skill kit: `docs/skills/meeting-save-and-distill/SKILL.md` (separating raw `agent_note` evidence from `doc:*` living docs) and `docs/skills/recall-before-ask/SKILL.md`.
+- Merged PR #16 council additions: `relembra-studio audit`, `relembra-studio instructions`, supersede-aware fact review (`supersedesMemoryId`) with forward recovery (`docs/formal/FactReview.tla`), exact `art_...`/`doc:...` search fast path (fused when `altQueries` are present), read-only SQLite importers (`import-db` for `etch`, `engram`, `claude-mem`, `specmem`), and `sqliteVersion`/`fts5SecureDeleteSafe` integrity reporting.
+
+### Changed
+
+- Public bilingual guide (`site/`) design refresh and `@ui-sdk/core` integration: `announce`, `prepareAnnouncements`, and `isComposing` at runtime; native `popover` compact nav (Escape, outside press, focus return); `light-dark()` tokens with `--edge` >= 3:1 borders and >= 4.44:1 hero focus ring; `kb_recall` added to the tool list (`6 + 11 = 17`); expanded `checkPattern` checks (`tabs`, compact nav `disclosure`, FAQ toggle) across `1440×900`, `768×1024`, `375×812`, and `file://`; non-destructive focus preservation after simulator promotion.
+- Tightened `src/mcp/manifest.ts` descriptions so all 17 tools stay under the `4,600` token regression ceiling (`4,391` tokens).
+
+### Fixed
+
+- MCP `initialize` / `server/discover` advertise `capabilities.tasks: { cancel: {} }` instead of booleans for strict client schema compatibility.
+- Clean-room pre-filtering across Layer 1/2/3, bridges, pending counts, and orphan `pending_fact_promotion` rows (`running`/`pending`/`failed` with explicit `orphanMemoryId` exclusion before ranking).
+- Shared egress filtering across structured output, rendered XML, and `explain.authorizedNearMisses`, covering `canonicalKey`, `repoFullName`, `repoCommitSha`, and `licenseSpdx` with filtered citation rebuilding so masked SHA prefixes never leak.
+- HTTP `POST /api/recall` validates all fields against `STUDIO_TOOL_MANIFEST` and rejects invalid enums, non-integer numbers, out-of-range `maxPerArtifact` (1–20), and explicitly empty `scopes` / `altQueries` arrays with HTTP `400`.
+- Non-vacuous injection and abstention assertions in `src/eval/meetings-recall.ts` and `scripts/verify-consuming-agent.mjs`.
+
 ## [0.11.0] - 2026-12-24
 
 The console starts from one document, keeps its live updates after a dropped connection, and does not move while it loads. Numbers and causes are in [docs/performance.md](docs/performance.md).

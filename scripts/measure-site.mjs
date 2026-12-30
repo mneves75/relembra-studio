@@ -65,7 +65,11 @@ function startStaticServer() {
       }
       resolveStart({
         url: `http://127.0.0.1:${addr.port}/`,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () => {
+          const closed = new Promise((r) => server.close(() => r()));
+          server.closeAllConnections();
+          return closed;
+        },
       });
     });
   });
@@ -109,12 +113,64 @@ async function attachErrorCollectors(page) {
   return errors;
 }
 
+// body clips sideways overflow, so scrollWidth alone cannot see a control pushed off the screen.
+async function checkLayout(page, label) {
+  const found = await page.evaluate(() => {
+    const coarse = matchMedia("(pointer: coarse)").matches;
+    const wide = document.documentElement.clientWidth;
+    const inScroller = (el) => el.closest("pre, .tablist, .sim-list, .tbl-wrap");
+    const problems = [];
+    const bar = document.querySelector(".topbar-in");
+    if (bar.scrollWidth > bar.clientWidth) problems.push("header runs past the page margin");
+    for (const el of document.querySelectorAll("body *")) {
+      if (!el.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) continue;
+      if (el.closest(".sr, .skip, .sprite, [data-ui-sdk-announcer]")) continue;
+      const box = el.getBoundingClientRect();
+      const name = `${el.tagName}.${el.className} "${el.textContent.trim().slice(0, 30)}"`;
+      if (box.width && !inScroller(el) && (box.left < -0.5 || box.right > wide + 0.5)) {
+        problems.push(`off screen (${box.left}..${box.right}): ${name}`);
+      }
+      if (!coarse || !el.matches("a, button, summary, select, input:not([type=checkbox])"))
+        continue;
+      if (box.height < 43.5 || box.width < 43.5) {
+        problems.push(`small target (${box.width}x${box.height}): ${name}`);
+      }
+      if (el.matches("select, input") && Number.parseFloat(getComputedStyle(el).fontSize) < 16) {
+        problems.push(`input under 16px zooms on iOS: ${name}`);
+      }
+    }
+    return problems;
+  });
+  assert.deepEqual(found, [], `${label}: layout`);
+}
+
+async function announced(page, text, label) {
+  await page
+    .waitForFunction(
+      (t) =>
+        [...document.querySelectorAll("[data-ui-sdk-announcer]")].some((el) =>
+          el.textContent.includes(t),
+        ),
+      text,
+      { timeout: 2000 },
+    )
+    .catch(() => assert.fail(`${label}: "${text}" was not announced`));
+}
+
 async function checkViewport(browser, baseUrl, options) {
   const { width, height, colorScheme, locale, label, runFlows, screenshotName, slowNetwork } =
     options;
+  const touch = width < 1000;
   const isHttp = baseUrl.startsWith("http");
-  const context = await browser.newContext({ viewport: { width, height }, colorScheme, locale });
+  const context = await browser.newContext({
+    viewport: { width, height },
+    colorScheme,
+    locale,
+    hasTouch: touch,
+    isMobile: touch,
+  });
   const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
   const errors = await attachErrorCollectors(page);
   let wireBytes = 0;
   let reqCount = 0;
@@ -166,15 +222,24 @@ async function checkViewport(browser, baseUrl, options) {
     `${label}: initial CLS=${metrics.cls} ${JSON.stringify(metrics.clsEntries)}`,
   );
 
+  await checkLayout(page, label);
+
   if (screenshotName && shotDir) {
     mkdirSync(shotDir, { recursive: true });
     await page.screenshot({ path: join(shotDir, screenshotName), fullPage: true });
   }
 
   if (runFlows) {
-    // Check @ui-sdk/core tabs pattern on #workflow-tablist
+    // Roles, names, states and keys of every composite control, checked by @ui-sdk/core
     await page.evaluate(sitePatterns);
-    await page.evaluate(() => globalThis.verifySiteTabs());
+    const patterns = [
+      ["#workflow-tablist", "tabs"],
+      ["#perguntas", "disclosure"],
+      ...(width <= 1180 ? [["#mobile-nav", "disclosure"]] : []),
+    ];
+    for (const [selector, pattern] of patterns) {
+      await page.evaluate(([s, p]) => globalThis.checkSitePattern(s, p), [selector, pattern]);
+    }
 
     // Bilingual PT <-> EN toggle + URL sync on HTTP
     const otherLang = expectedLang === "pt-BR" ? "en" : "pt-BR";
@@ -198,12 +263,31 @@ async function checkViewport(browser, baseUrl, options) {
     await page.click('[data-set-lang="pt-BR"]');
     assert.equal(await page.evaluate(() => document.documentElement.lang), "pt-BR");
 
-    // Mobile/tablet navigation disclosure check (<= 1020px)
-    if (width <= 1020) {
-      await page.click("#mobile-nav > summary");
-      assert.equal(await page.getAttribute("#mobile-nav", "open"), "");
+    // Compact navigation: Escape returns focus, an outside press and a chosen link close it
+    if (width <= 1180) {
+      const navBtn = page.locator("#mobile-nav > button");
+      const navIs = async (open, how) => {
+        assert.equal(await page.isVisible("#nav-panel"), open, `${label}: nav after ${how}`);
+        assert.equal(await navBtn.getAttribute("aria-expanded"), String(open), `${label}: ${how}`);
+      };
+      await navBtn.focus();
+      await page.keyboard.press("Enter");
+      await navIs(true, "Enter");
+      await checkLayout(page, `${label} nav`);
+      await page.keyboard.press("Tab");
+      assert(
+        await page.evaluate(() => document.activeElement?.closest("#nav-panel")),
+        `${label}: Tab did not enter the nav`,
+      );
       await page.keyboard.press("Escape");
-      assert.equal(await page.getAttribute("#mobile-nav", "open"), null);
+      await navIs(false, "Escape");
+      assert(await navBtn.evaluate((el) => el === document.activeElement), `${label}: nav focus`);
+      await navBtn.click();
+      await page.mouse.click(20, height - 20);
+      await navIs(false, "outside press");
+      await navBtn.click();
+      await page.click('#nav-panel a[href="#agentes"]');
+      await navIs(false, "link");
     }
 
     // Theme toggle round-trip
@@ -219,18 +303,60 @@ async function checkViewport(browser, baseUrl, options) {
     const afterReset = await page.getAttribute('meta[name="color-scheme"]', "content");
     assert.equal(afterReset, "light dark", `${label}: theme toggle revert failed`);
 
-    // Hero layer buttons
-    await page.click('[data-layer="2"]');
-    assert((await page.textContent("#layer-t"))?.includes("Camada 2"));
-    await page.click('[data-layer="3"]');
-    assert((await page.textContent("#layer-t"))?.includes("Camada 3"));
-    await page.click('[data-layer="1"]');
+    // Hero layer buttons: the panel and the page keep their height
+    const heroHeight = () => page.evaluate(() => document.querySelector(".hero").offsetHeight);
+    const before = await heroHeight();
+    for (const n of ["2", "3", "1"]) {
+      await page.click(`[data-layer="${n}"]`);
+      assert.equal(await page.locator("[data-pane]:visible").getAttribute("data-pane"), n);
+      assert.equal(await heroHeight(), before, `${label}: hero height changed on layer ${n}`);
+    }
+    await announced(page, "Camada 1", label);
+    await page.click('[data-set-lang="en"]');
+    assert.equal(await heroHeight(), before, `${label}: hero height changed with the language`);
+    await page.click('[data-set-lang="pt-BR"]');
 
     // Bad input: short --why
     await page.fill("#sim-why", "curto");
     await page.click('#sim-form button[type="submit"]');
     assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked");
     assert((await page.textContent("#sim-v-title"))?.includes("--why"));
+    await announced(page, "motivo insuficiente", label);
+
+    // Bad input: empty fields, a wall of text, markup and every blocked path answer in both languages
+    const wall = "x".repeat(4000);
+    for (const [kind, source, why] of [
+      ["web", "", "Motivo com tamanho válido"],
+      ["web", "javascript:alert(1)", "Motivo com tamanho válido"],
+      ["web", "http://user:pw@example.org", "Motivo com tamanho válido"],
+      ["web", "http://[::1]/", "Motivo com tamanho válido"],
+      ["web", `http://${"a".repeat(60)}.local/`, "Motivo com tamanho válido"],
+      ["doc", "doc:../segredo", "Motivo com tamanho válido"],
+      ["doc", wall, "Motivo com tamanho válido"],
+      ["web", "https://example.org/a", "   "],
+    ]) {
+      await page.selectOption("#sim-kind", kind);
+      await page.fill("#sim-source", source);
+      await page.fill("#sim-why", why);
+      await page.click('#sim-form button[type="submit"]');
+      assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "blocked", source);
+      await checkLayout(page, `${label} ${source.slice(0, 20)}`);
+    }
+    await page.selectOption("#sim-kind", "web");
+    await page.fill("#sim-source", `https://example.org/${wall}`);
+    await page.fill("#sim-why", `<img src=x> ${wall} 日本語 🧠`);
+    await page.click('#sim-form button[type="submit"]');
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "ok");
+    assert.equal(await page.locator("#sim-results img").count(), 0, `${label}: markup rendered`);
+    await checkLayout(page, `${label} long capture`);
+    await page.click('[data-set-lang="en"]');
+    assert((await page.textContent("#sim-v-title"))?.includes("Captured"));
+    await checkLayout(page, `${label} long capture en`);
+    await page.click('[data-set-lang="pt-BR"]');
+    await page.locator("#sim-results button.btn-danger").first().click();
+    await page.click("#sim-reset");
+    assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "idle");
+    assert((await page.innerText("#sim-v-title")) === "Pronto para testar");
 
     // Preset: SSRF Tailscale CGNAT block
     await page.click('[data-preset="ssrf"]');
@@ -256,6 +382,29 @@ async function checkViewport(browser, baseUrl, options) {
     assert.equal(await page.getAttribute("#sim-verdict", "data-state"), "draft");
     await page.fill("#sim-search", "checklist-release");
     assert.equal(await page.locator("#sim-results .sim-empty").count(), 1);
+    await announced(page, "0 registros visíveis", label);
+    await page.fill("#sim-search", "");
+
+    // An unfinished word from an input method does not search until it is committed
+    const rows = () => page.locator("#sim-results .sim-item").count();
+    const all = await rows();
+    const compose = (type, isComposing) =>
+      page.evaluate(
+        ([t, c]) => {
+          const el = document.querySelector("#sim-search");
+          el.value = "acme";
+          el.dispatchEvent(
+            t === "input"
+              ? new InputEvent(t, { isComposing: c, bubbles: true })
+              : new CompositionEvent(t, { bubbles: true }),
+          );
+        },
+        [type, isComposing],
+      );
+    await compose("input", true);
+    assert.equal(await rows(), all, `${label}: searched during composition`);
+    await compose("compositionend", false);
+    assert.equal(await rows(), 1, `${label}: committed word was not searched`);
     await page.fill("#sim-search", "");
 
     // Agent scope isolation: cliente/acme hidden & owner-only publish blocked
@@ -269,6 +418,10 @@ async function checkViewport(browser, baseUrl, options) {
     await page.click('[data-principal="owner"]');
     await page.locator('#sim-results button:has-text("Publicar rascunho")').first().click();
     assert((await page.textContent("#sim-r-title"))?.includes("Rascunho publicado"));
+    assert(
+      await page.evaluate(() => document.activeElement?.closest("#sim-results")),
+      `${label}: focus fell to the page after publishing`,
+    );
     await page.fill("#sim-search", "checklist-release");
     assert.equal(await page.locator("#sim-results .sim-item").count(), 1);
     await page
@@ -276,15 +429,38 @@ async function checkViewport(browser, baseUrl, options) {
       .first()
       .click();
     assert((await page.textContent("#sim-r-body"))?.includes("<memory "));
+    assert(
+      await page.evaluate(
+        () =>
+          Boolean(document.activeElement?.closest("#sim-results")) &&
+          !document.activeElement?.classList.contains("btn-danger"),
+      ),
+      `${label}: promoting moved focus to the destructive Purge button or outside results`,
+    );
     await page.locator('#sim-results button:has-text("Purgar em 4 etapas")').first().click();
     assert((await page.textContent("#sim-r-body"))?.includes("[0, 0, 0]"));
     await page.click("#sim-reset");
 
-    // Tabs click + ArrowRight keyboard check
+    // Tabs: arrows, wrap-around, Home and End, and each panel fits
     await page.click("#tab-capturar");
-    await page.focus("#tab-capturar");
-    await page.keyboard.press("ArrowRight");
-    assert.equal(await page.getAttribute("#tab-docs", "aria-selected"), "true");
+    for (const [key, id] of [
+      ["ArrowRight", "docs"],
+      ["End", "exportar"],
+      ["ArrowRight", "capturar"],
+      ["ArrowLeft", "exportar"],
+      ["ArrowLeft", "camada3"],
+      ["ArrowLeft", "pesquisar"],
+      ["Home", "capturar"],
+    ]) {
+      await page.keyboard.press(key);
+      assert.equal(
+        await page.getAttribute(`#tab-${id}`, "aria-selected"),
+        "true",
+        `${label}: ${key}`,
+      );
+      assert.equal(await page.locator('.tab-panels > [role="tabpanel"]:not([hidden])').count(), 1);
+      await checkLayout(page, `${label} tab ${id}`);
+    }
 
     // FAQ expand all / collapse all
     const faqToggle = page.locator('[command="--toggle-all"][commandfor="faq-list"]');
@@ -293,12 +469,25 @@ async function checkViewport(browser, baseUrl, options) {
     await faqToggle.click();
     assert.equal(await faqToggle.getAttribute("aria-expanded"), "false");
 
+    // One question opens and closes from the keyboard
+    await page.focus("#faq-list summary");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#faq-list > details[open]").count(), 1);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#faq-list > details[open]").count(), 0);
+
     // Copy button executes (may report ok or failed in headless context without crashing)
     const mcpCopyBtn = page.locator('button[command="--copy"][commandfor="cmd-mcp-cfg"]');
     await mcpCopyBtn.click();
     await page.waitForTimeout(80);
+    assert.equal(
+      await mcpCopyBtn.getAttribute("aria-label"),
+      "Copiar: Gerar configuração MCP",
+      `${label}: copy button name`,
+    );
     const copyTip = await mcpCopyBtn.locator("xpath=following-sibling::span").textContent();
     assert(copyTip && copyTip.trim().length > 0, `${label}: copy button produced no feedback`);
+    await announced(page, copyTip.trim(), label);
 
     const postMetrics = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
@@ -334,6 +523,7 @@ async function checkViewport(browser, baseUrl, options) {
 }
 
 const desktop = { width: 1440, height: 900 };
+const tablet = { width: 768, height: 1024 };
 const mobile = { width: 375, height: 812 };
 const server = await startStaticServer();
 const fileUrl = pathToFileURL(join(siteDir, "index.html")).href;
@@ -342,14 +532,22 @@ const CASES = [
   ["http-desktop-light-pt", server.url, desktop, "pt-BR", "light", true, true, "desktop-pt.png"],
   ["http-desktop-light-en", server.url, desktop, "en-US", "light", true, true, "desktop-en.png"],
   ["http-desktop-dark-pt", server.url, desktop, "pt-BR", "dark", false, false, "desktop-dark.png"],
+  ["http-tablet-light-pt", server.url, tablet, "pt-BR", "light", true, true, "tablet-pt.png"],
+  ["http-tablet-dark-en", server.url, tablet, "en-US", "dark", false, true, "tablet-dark-en.png"],
   ["http-mobile-light-pt", server.url, mobile, "pt-BR", "light", true, true, "mobile-pt.png"],
-  ["http-mobile-light-en", server.url, mobile, "en-US", "light", true, false, "mobile-en.png"],
+  ["http-mobile-light-en", server.url, mobile, "en-US", "light", true, true, "mobile-en.png"],
   ["file-desktop-light-pt", fileUrl, desktop, "pt-BR", "light", false, true, ""],
+  ["file-tablet-light-pt", fileUrl, tablet, "pt-BR", "light", false, true, ""],
+  ["file-mobile-dark-en", fileUrl, mobile, "en-US", "dark", false, true, "mobile-dark-en.png"],
 ];
+const only = process.env.SITE_CASES || "";
+const cases = CASES.filter(([label]) => label.includes(only));
+assert(cases.length > 0, `SITE_CASES=${only} matches no case`);
+const started = performance.now();
 const browser = await chromium.launch({ channel: "chrome" });
 try {
-  const results = await Promise.all(
-    CASES.map(([label, url, size, locale, colorScheme, slowNetwork, runFlows, screenshotName]) =>
+  const settled = await Promise.allSettled(
+    cases.map(([label, url, size, locale, colorScheme, slowNetwork, runFlows, screenshotName]) =>
       checkViewport(browser, url, {
         ...size,
         label,
@@ -361,7 +559,14 @@ try {
       }),
     ),
   );
-  console.log(JSON.stringify({ ok: true, results }));
+  settled.forEach((r, i) => {
+    if (r.status === "rejected") console.error(cases[i]?.[0], r.reason);
+  });
+  const failed = settled.filter((r) => r.status === "rejected").length;
+  assert.equal(failed, 0, "failed cases, listed above");
+  const results = settled.map((r) => r.value);
+  const seconds = Math.round((performance.now() - started) / 1000);
+  console.log(JSON.stringify({ ok: true, seconds, results }));
 } finally {
   await browser.close();
   await server.close();

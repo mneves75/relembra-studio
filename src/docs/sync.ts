@@ -18,6 +18,7 @@ import { assertValidWhySaved, type StudioHub } from "../db/hub.js";
 import { scanAndRedactSecrets } from "../security/secrets.js";
 import type { DirectoryImportResult, MarkdownExportResult, StudioPrincipal } from "../types.js";
 import { STUDIO_VERSION } from "../version.js";
+import { extractDocumentDateMs } from "./date.js";
 import { docCanonicalKey, normalizeDocPath } from "./path.js";
 
 const MAX_IMPORT_FILE_BYTES = 4 * 1024 * 1024;
@@ -603,6 +604,7 @@ export async function importDirectoryToStudio(
     }
 
     const expectedRev = liveRow?.revision ?? 0;
+    const publishedAt = extractDocumentDateMs(text, docPath);
     const opId = `import_${randomUUID()}`;
     const submitted = await runner.submitAndWait(principal, {
       scope: options.scope,
@@ -612,6 +614,7 @@ export async function importDirectoryToStudio(
       expectedRevision: expectedRev,
       title: docPath,
       text,
+      ...(publishedAt !== undefined ? { publishedAt } : {}),
       whySaved,
     });
     if (submitted.job.state !== "completed") {
