@@ -502,11 +502,16 @@ export const STUDIO_HUB_TOOLS: readonly StudioToolSchema[] = [
         query: { type: "string", minLength: 1, maxLength: 1000 },
         altQueries: {
           type: "array",
-          items: { type: "string" },
+          items: { type: "string", minLength: 1, maxLength: 1000 },
+          minItems: 1,
           maxItems: 3,
           description: "Up to 3 alternative lexical phrasing/synonym queries fused via RRF",
         },
-        scopes: { type: "array", items: { type: "string" } },
+        scopes: {
+          type: "array",
+          minItems: 1,
+          items: { type: "string", minLength: 1 },
+        },
         modality: {
           type: "string",
           enum: [

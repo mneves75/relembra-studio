@@ -47,8 +47,15 @@ interface JsonSchemaProperty {
   readonly maxLength?: number | undefined;
   readonly minimum?: number | undefined;
   readonly maximum?: number | undefined;
+  readonly minItems?: number | undefined;
   readonly maxItems?: number | undefined;
-  readonly items?: { readonly type?: string | undefined } | undefined;
+  readonly items?:
+    | {
+        readonly type?: string | undefined;
+        readonly minLength?: number | undefined;
+        readonly maxLength?: number | undefined;
+      }
+    | undefined;
 }
 
 interface StrictToolSchema {
@@ -131,6 +138,11 @@ function validatePropertyValue(
     if (!Array.isArray(val)) {
       throw new RangeError(`Argument "${key}" in tool "${toolName}" must be an array`);
     }
+    if (spec.minItems !== undefined && val.length < spec.minItems) {
+      throw new RangeError(
+        `Argument "${key}" in tool "${toolName}" must contain at least ${spec.minItems} item(s)`,
+      );
+    }
     if (spec.maxItems !== undefined && val.length > spec.maxItems) {
       throw new RangeError(
         `Argument "${key}" in tool "${toolName}" must contain at most ${spec.maxItems} items`,
@@ -141,6 +153,16 @@ function validatePropertyValue(
       for (const item of val) {
         if (typeof item !== "string") {
           throw new RangeError(`Argument "${key}" in tool "${toolName}" must contain only strings`);
+        }
+        if (spec.items?.minLength !== undefined && item.trim().length < spec.items.minLength) {
+          throw new RangeError(
+            `Each item of "${key}" in tool "${toolName}" must be at least ${spec.items.minLength} non-whitespace characters`,
+          );
+        }
+        if (spec.items?.maxLength !== undefined && item.length > spec.items.maxLength) {
+          throw new RangeError(
+            `Each item of "${key}" in tool "${toolName}" must be at most ${spec.items.maxLength} characters`,
+          );
         }
       }
     } else if (itemType === "object") {

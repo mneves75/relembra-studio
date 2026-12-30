@@ -15,7 +15,7 @@ import {
 } from "../src/docs/date.js";
 import { importDirectoryToStudio } from "../src/docs/sync.js";
 import { runMeetingsRecallEval } from "../src/eval/meetings-recall.js";
-import { StudioMcpDispatcher } from "../src/mcp/dispatcher.js";
+import { StudioMcpDispatcher, validateToolArguments } from "../src/mcp/dispatcher.js";
 import { OrgDirectory } from "../src/org/directory.js";
 import { TokenPolicyStore } from "../src/security/policy.js";
 import { startStudioHttpServer } from "../src/server/http.js";
@@ -1288,6 +1288,33 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
               body: JSON.stringify(badBody),
             });
             expect(resp.status).toBe(400);
+          }
+
+          // AC-01: shared manifest validator and MCP tools/call enforce the exact same bounds.
+          for (const badArgs of [
+            { query: "Plano", scopes: [] },
+            { query: "Plano", altQueries: [] },
+            { query: "Plano", scopes: [" "] },
+            { query: "Plano", altQueries: [""] },
+            { query: "Plano", altQueries: ["x".repeat(1001)] },
+          ]) {
+            expect(() => validateToolArguments("kb_recall", badArgs)).toThrow(RangeError);
+          }
+          const dispatcher = new StudioMcpDispatcher({ hub, runner });
+          for (const badArgs of [
+            { query: "Plano", scopes: [] },
+            { query: "Plano", altQueries: [] },
+          ]) {
+            const mcpRes = (await dispatcher.dispatch(
+              {
+                jsonrpc: "2.0",
+                id: "ac01",
+                method: "tools/call",
+                params: { name: "kb_recall", arguments: badArgs },
+              },
+              owner,
+            )) as { result?: { isError?: boolean }; error?: { code?: number } };
+            expect(mcpRes.error !== undefined || mcpRes.result?.isError === true).toBe(true);
           }
         } finally {
           await r6Srv.close();
