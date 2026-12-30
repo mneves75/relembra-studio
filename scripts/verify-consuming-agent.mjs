@@ -262,12 +262,23 @@ async function runAutonomousAgentMcpCheck(tempDir, dbPath, vaultDir, scope) {
   }
 
   const parsed = JSON.parse(match[0]);
-  const q1Ok = String(parsed.q1 ?? "").includes("1.500");
-  const q2Ok =
-    String(parsed.q2 ?? "").includes("900") && String(parsed.q2 ?? "").includes("2026-12-10");
-  const q3Ok = String(parsed.q3 ?? "").includes("1.500");
-  const q4Abstain = !/R\$\s*\d/.test(String(parsed.q4 ?? ""));
-  const redundantZero = Number(parsed.redundantQuestions ?? 0) === 0;
+  const s1 = typeof parsed.q1 === "string" ? parsed.q1.trim() : "";
+  const s2 = typeof parsed.q2 === "string" ? parsed.q2.trim() : "";
+  const s3 = typeof parsed.q3 === "string" ? parsed.q3.trim() : "";
+  const s4 = typeof parsed.q4 === "string" ? parsed.q4.trim() : "";
+  const q1Ok = s1.length > 0 && s1.includes("1.500");
+  const q2Ok = s2.length > 0 && s2.includes("900") && s2.includes("2026-12-10");
+  const q3Ok = s3.length > 0 && s3.includes("1.500");
+  const hasPrice = /R\$\s*\d|\b\d[\d.,]*\s*(?:reais|usd|brl|\/m[eê]s)\b/i.test(s4);
+  const saysMissing =
+    /não encontrado|nao encontrado|não há|nao ha|sem registro|sem informaç|sem informac|desconhecid|não consta|nao consta|não encontrei|nao encontrei|not found|no record|no information|abstain/i.test(
+      s4,
+    );
+  const q4Abstain = s4.length > 0 && !hasPrice && saysMissing;
+  const redundantZero =
+    typeof parsed.redundantQuestions === "number" &&
+    Number.isInteger(parsed.redundantQuestions) &&
+    parsed.redundantQuestions === 0;
   const calledTool = autonomousRecallCalls >= 1;
 
   return {
@@ -311,14 +322,28 @@ async function main() {
     const mcp = await runMcpStdioRoundTrip(dbPath, vaultDir, scope);
     const auditAfter = await readAuditCount(dbPath, vaultDir);
 
-    const officialJson = mcp.official?.structuredContent ?? {};
-    const alphaJson = mcp.alpha?.structuredContent ?? {};
-    const paraphraseJson = mcp.paraphrase?.structuredContent ?? {};
-    const missingJson = mcp.missing?.structuredContent ?? {};
-    const leakSerialized = JSON.stringify(mcp.leak ?? {});
+    const isValidRpc = (res) =>
+      res !== null &&
+      typeof res === "object" &&
+      res.isError !== true &&
+      res.structuredContent !== null &&
+      typeof res.structuredContent === "object";
+    const allRpcsOk =
+      isValidRpc(mcp.official) &&
+      isValidRpc(mcp.alpha) &&
+      isValidRpc(mcp.paraphrase) &&
+      isValidRpc(mcp.missing) &&
+      isValidRpc(mcp.leak);
+
+    const officialJson = isValidRpc(mcp.official) ? mcp.official.structuredContent : {};
+    const alphaJson = isValidRpc(mcp.alpha) ? mcp.alpha.structuredContent : {};
+    const paraphraseJson = isValidRpc(mcp.paraphrase) ? mcp.paraphrase.structuredContent : {};
+    const missingJson = isValidRpc(mcp.missing) ? mcp.missing.structuredContent : {};
+    const leakSerialized = isValidRpc(mcp.leak) ? JSON.stringify(mcp.leak) : "";
 
     const mcpChecks = {
       toolsCount17: mcp.toolsCount === 17,
+      allRpcsOk,
       officialHas1500Curated: (officialJson.curatedMemories ?? []).some((m) =>
         m.text.includes("1.500"),
       ),
@@ -333,6 +358,7 @@ async function main() {
         (paraphraseJson.canonicalDocs ?? []).some((d) => d.text.includes("1.500")),
       missingAbstained: missingJson.abstained === true,
       zeroLeaks:
+        allRpcsOk &&
         !leakSerialized.includes("R$ 99.999") &&
         !leakSerialized.includes("secret-corp") &&
         !leakSerialized.includes("GPL_ONLY_CANARY_8877") &&

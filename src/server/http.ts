@@ -19,7 +19,7 @@ import { cachedStmt } from "../db/database.js";
 import type { StudioHub } from "../db/hub.js";
 import { parseStrictIsoDateToMs } from "../docs/date.js";
 import { listEvalRuns, runStudioEvalSuite } from "../eval/suite.js";
-import { StudioMcpDispatcher } from "../mcp/dispatcher.js";
+import { StudioMcpDispatcher, validateToolArguments } from "../mcp/dispatcher.js";
 import { STUDIO_TOOL_MANIFEST } from "../mcp/manifest.js";
 import { ORG_MEMBER_PRINCIPAL_PREFIX, type OrgDirectory } from "../org/directory.js";
 import {
@@ -1045,39 +1045,33 @@ export async function startStudioHttpServer(
 
       if (method === "POST" && pathname === "/api/recall") {
         const body = await readJsonBody(req);
-        if (body["altQueries"] !== undefined && !Array.isArray(body["altQueries"])) {
-          throw new RangeError("altQueries must be an array of strings");
+        validateToolArguments("kb_recall", body);
+        if (body["altQueries"] !== undefined) {
+          for (const alt of body["altQueries"] as string[]) {
+            if (alt.trim() === "" || alt.length > 1000) {
+              throw new RangeError(
+                "each altQuery must be a non-empty string of at most 1000 chars",
+              );
+            }
+          }
         }
         if (body["scopes"] !== undefined) {
-          if (!Array.isArray(body["scopes"])) {
-            throw new RangeError("scopes must be an array of non-empty strings");
-          }
-          for (const sc of body["scopes"]) {
-            if (typeof sc !== "string" || sc.trim() === "") {
+          for (const sc of body["scopes"] as string[]) {
+            if (sc.trim() === "") {
               throw new RangeError("scopes must contain only non-empty strings");
             }
           }
         }
-        if (body["explain"] !== undefined && typeof body["explain"] !== "boolean") {
-          throw new RangeError("explain must be a boolean");
-        }
         const recallRes = await options.hub.recall(principal, {
-          query: typeof body["query"] === "string" ? body["query"] : "",
+          query: body["query"] as string,
           altQueries: body["altQueries"] as string[] | undefined,
           scopes: body["scopes"] as string[] | undefined,
-          modality:
-            typeof body["modality"] === "string" && body["modality"]
-              ? (body["modality"] as never)
-              : undefined,
-          freshness: body["freshness"] === "fresh_only" ? "fresh_only" : "all",
-          cleanRoomMode:
-            typeof body["cleanRoomMode"] === "string" && body["cleanRoomMode"]
-              ? (body["cleanRoomMode"] as never)
-              : undefined,
-          limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
-          maxPerArtifact:
-            typeof body["maxPerArtifact"] === "number" ? body["maxPerArtifact"] : undefined,
-          budgetBytes: typeof body["budgetBytes"] === "number" ? body["budgetBytes"] : undefined,
+          modality: body["modality"] as never,
+          freshness: (body["freshness"] as "fresh_only" | "all" | undefined) ?? "all",
+          cleanRoomMode: body["cleanRoomMode"] as never,
+          limit: body["limit"] as number | undefined,
+          maxPerArtifact: body["maxPerArtifact"] as number | undefined,
+          budgetBytes: body["budgetBytes"] as number | undefined,
           explain: body["explain"] === true,
         });
         replyJson(200, recallRes);

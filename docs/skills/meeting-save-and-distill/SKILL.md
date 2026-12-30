@@ -15,7 +15,8 @@ Use this workflow whenever a meeting note, sales call summary, or decision log i
    - Always supply a concrete `whySaved` (>= 12 chars) explaining why the record belongs in memory.
 
 2. **Separate raw meeting evidence from official rules.**
-   - Store the full note as raw Layer 1 evidence (`modality: "agent_note"` or via `import-dir` under a meetings prefix).
+   - Store the full raw note as Layer 1 evidence via `kb_ingest` with `modality: "agent_note"` (or `relembra-studio add --text/--file --date YYYY-MM-DD`, **without** `docPath`) so `kb_recall` ranks it under `<raw_evidence>`.
+   - `relembra-studio import-dir` creates `doc:*` living documents ranked under `<canonical_docs>` (which agents treat as approved reference docs), so reserve `import-dir` strictly for curated/reviewed docs — never unreviewed raw meeting dumps or one-off client exceptions.
    - Before updating any canonical doc or Layer 3 memory, classify each fact:
      - **Official / recurring rule** (e.g., list price with effective date, SLA, approved decision): distill it.
      - **One-off exception** (e.g., a temporary discount granted to one client): keep it labeled with the client name, duration, and date. **Never** overwrite the official table or global rule with an exception.

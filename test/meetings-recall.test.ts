@@ -1015,6 +1015,223 @@ describe("Council plan-v2: source dates, kb_recall, safe explain, and meetings e
           })
         ).hits[0];
         expect(asOfHit?.publishedAt).toBe(sameClock);
+
+        // R1: recall hides orphan memories left in pending/failed before reconciliation runs.
+        const orphanNote = await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          text: "ORPHAN_PENDING_CANARY price 777",
+          opId: "r1-orphan-pending",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        const orphanFailedNote = await hub.relembra.note(owner, {
+          scope: "sales/r2",
+          text: "ORPHAN_FAILED_CANARY price 888",
+          opId: "r1-orphan-failed",
+          provenance: { ...owner.provenance, trust: "owner" },
+        });
+        const tNow = Date.now();
+        studioDb.db
+          .prepare(
+            `INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json)
+             VALUES (?, 'sales/r2', ?, 'pending_fact_promotion', ?, ?)`,
+          )
+          .run(
+            "del_r1_pending",
+            tNow,
+            "pending",
+            JSON.stringify({
+              factId: "fct_r1_p",
+              itemId: "itm_purged_p",
+              opId: "r1-orphan-pending",
+              orphanMemoryId: orphanNote.id,
+            }),
+          );
+        studioDb.db
+          .prepare(
+            `INSERT INTO deletion_ledger(id, scope, requested_at, reason, status, proof_json)
+             VALUES (?, 'sales/r2', ?, 'pending_fact_promotion', ?, ?)`,
+          )
+          .run(
+            "del_r1_failed",
+            tNow,
+            "failed",
+            JSON.stringify({
+              factId: "fct_r1_f",
+              itemId: "itm_purged_f",
+              opId: "r1-orphan-failed",
+              orphanMemoryId: orphanFailedNote.id,
+            }),
+          );
+        const r1Res = await hub.recall(owner, { query: "ORPHAN", scopes: ["sales/r2"] });
+        expect(r1Res.curatedMemories.some((m) => m.id === orphanNote.id)).toBe(false);
+        expect(r1Res.curatedMemories.some((m) => m.id === orphanFailedNote.id)).toBe(false);
+
+        // R2: explain.authorizedNearMisses must apply egress filter to citation/title.
+        const r2EgressHub = new StudioHub({
+          studioDb,
+          defaultEgressFilter: (text) => {
+            if (text.includes("DROP_TITLE_SECRET")) {
+              return { allow: false, reason: "blocked_title_canary" };
+            }
+            if (text.includes("KEY_MASK_SECRET")) {
+              return { allow: true, text: text.replaceAll("KEY_MASK_SECRET", "[KEY_MASKED]") };
+            }
+            if (text.includes("KEY_DENY_SECRET")) {
+              return { allow: false, reason: "blocked_key_canary" };
+            }
+            return { allow: true, text };
+          },
+        });
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r2-near-miss-title",
+          modality: "local_doc",
+          docPath: "r2/near-miss.md",
+          title: "DROP_TITLE_SECRET",
+          text: "# DROP_TITLE_SECRET\n\nConteúdo completamente distinto sobre faturamento.\n",
+          whySaved: "Testar bloqueio de citação em authorizedNearMisses",
+        });
+        const r2NearRes = await r2EgressHub.recall(strictAgent, {
+          query: "zzzznotfound9911",
+          scopes: ["sales/r2"],
+          explain: true,
+        });
+        expect(JSON.stringify(r2NearRes)).not.toContain("DROP_TITLE_SECRET");
+
+        // R3: structured canonicalDocs must mask/drop canonicalKey and origin metadata.
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r3-key-mask",
+          modality: "local_doc",
+          docPath: "KEY_MASK_SECRET/plano.md",
+          title: "Key Mask Doc",
+          text: "# Key Mask Doc\n\nTermo unicoalphamask42 presente.\n",
+          whySaved: "Testar mascara em canonicalKey estruturado",
+        });
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r3-key-deny",
+          modality: "local_doc",
+          docPath: "KEY_DENY_SECRET/plano.md",
+          title: "Key Deny Doc",
+          text: "# Key Deny Doc\n\nTermo unicobetadeny42 presente.\n",
+          whySaved: "Testar descarte em canonicalKey estruturado",
+        });
+        const r3Mask = await r2EgressHub.recall(strictAgent, {
+          query: "unicoalphamask42",
+          scopes: ["sales/r2"],
+        });
+        expect(JSON.stringify(r3Mask)).not.toContain("KEY_MASK_SECRET");
+        expect(r3Mask.canonicalDocs[0]?.canonicalKey).toContain("[KEY_MASKED]");
+        const r3Deny = await r2EgressHub.recall(strictAgent, {
+          query: "unicobetadeny42",
+          scopes: ["sales/r2"],
+        });
+        expect(r3Deny.canonicalDocs.length).toBe(0);
+        expect(JSON.stringify(r3Deny)).not.toContain("KEY_DENY_SECRET");
+
+        // R4: exact doc: lookup with altQueries fuses lexical matches in a single audit write.
+        await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r4-alt-hit",
+          modality: "local_doc",
+          docPath: "comercial/mensal.md",
+          title: "Plano Mensal",
+          text: "# Plano Mensal\n\nA mensalidade oficial custa R$ 1.500.\n",
+          whySaved: "Testar fusão de consulta exata ausente com altQueries",
+        });
+        const r4Before = (
+          studioDb.db.prepare("SELECT COUNT(*) AS n FROM audit_read").get() as { n: number }
+        ).n;
+        const r4Res = await hub.recall(strictAgent, {
+          query: "doc:ausente.md",
+          altQueries: ["mensalidade"],
+          scopes: ["sales/r2"],
+        });
+        const r4After = (
+          studioDb.db.prepare("SELECT COUNT(*) AS n FROM audit_read").get() as { n: number }
+        ).n;
+        expect(r4After - r4Before).toBe(1);
+        expect(r4Res.canonicalDocs.some((d) => d.text.includes("1.500"))).toBe(true);
+
+        // R5: legacy undated item (sent_at = ingested_at, metadata_json = NULL) stays null on asOf/rollback.
+        const legacyDoc = await runner.submitAndWait(owner, {
+          scope: "sales/r2",
+          opId: "r5-legacy-undated",
+          modality: "local_doc",
+          docPath: "legacy/sem-data.md",
+          title: "Legacy Undated",
+          text: "# Legacy\n\nToken legacynodate77 sem data explícita.\n",
+          whySaved: "Testar compatibilidade com sent_at legado sem metadata_json",
+        });
+        const legacyItem = studioDb.db
+          .prepare("SELECT id, ingested_at FROM item WHERE artifact_id = ?")
+          .get(legacyDoc.artifact?.id ?? "") as { id: string; ingested_at: number };
+        studioDb.db
+          .prepare("UPDATE item SET sent_at = ?, metadata_json = NULL WHERE id = ?")
+          .run(legacyItem.ingested_at, legacyItem.id);
+        studioDb.db
+          .prepare("UPDATE artifact SET published_at = NULL WHERE id = ?")
+          .run(legacyDoc.artifact?.id ?? "");
+        const r5AsOf = (
+          await hub.search(owner, {
+            query: "legacynodate77",
+            scopes: ["sales/r2"],
+            asOf: legacyItem.ingested_at + 1000,
+          })
+        ).hits[0];
+        expect(r5AsOf?.publishedAt).toBeNull();
+        hub.proposeDocumentDraft(owner, {
+          scope: "sales/r2",
+          docPath: "legacy/sem-data.md",
+          text: "# Legacy Rev 2\n\nAlteração.\n",
+          whySaved: "Criar rev 2 para testar rollback para rev 1 legada",
+          expectedRevision: 1,
+          opId: "r5-legacy-draft",
+        });
+        const r5Draft = hub.listDocumentDrafts(owner, {
+          artifactId: legacyDoc.artifact?.id,
+        })[0];
+        hub.publishDocumentDraft(owner, { draftItemId: r5Draft?.itemId ?? "" });
+        const r5Rolled = hub.rollbackArtifactRevision(owner, {
+          artifactId: legacyDoc.artifact?.id,
+          toRevision: 1,
+          whySaved: "Rollback para rev 1 legada sem data explícita",
+        });
+        expect(r5Rolled.artifact.publishedAt).toBeNull();
+
+        // R6: POST /api/recall rejects invalid enums, string numbers, and out-of-range maxPerArtifact.
+        const r6Tokens = new TokenPolicyStore();
+        const r6Tok = "tok_r6_owner_123456";
+        r6Tokens.register(r6Tok, owner);
+        const r6Srv = await startStudioHttpServer({
+          hub,
+          tokenStore: r6Tokens,
+          host: "127.0.0.1",
+          port: 0,
+        });
+        try {
+          for (const badBody of [
+            { query: "Plano", freshness: "fresh" },
+            { query: "Plano", budgetBytes: "256" },
+            { query: "Plano", maxPerArtifact: 0 },
+            { query: "Plano", maxPerArtifact: 21 },
+            { query: "Plano", modality: "invalid" },
+            { query: "Plano", cleanRoomMode: "bogus" },
+          ]) {
+            const resp = await fetch(`${r6Srv.url}/api/recall`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${r6Tok}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(badBody),
+            });
+            expect(resp.status).toBe(400);
+          }
+        } finally {
+          await r6Srv.close();
+        }
       } finally {
         await studioDb.close();
       }

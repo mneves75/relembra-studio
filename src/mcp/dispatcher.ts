@@ -153,7 +153,10 @@ function validatePropertyValue(
   }
 }
 
-function validateToolArguments(toolName: string, args: Readonly<Record<string, unknown>>): void {
+export function validateToolArguments(
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+): void {
   const schema = TOOL_SCHEMAS.get(toolName);
   if (!schema) return;
   for (const [key, val] of Object.entries(args)) {

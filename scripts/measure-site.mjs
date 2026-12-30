@@ -429,6 +429,14 @@ async function checkViewport(browser, baseUrl, options) {
       .first()
       .click();
     assert((await page.textContent("#sim-r-body"))?.includes("<memory "));
+    assert(
+      await page.evaluate(
+        () =>
+          Boolean(document.activeElement?.closest("#sim-results")) &&
+          !document.activeElement?.classList.contains("btn-danger"),
+      ),
+      `${label}: promoting moved focus to the destructive Purge button or outside results`,
+    );
     await page.locator('#sim-results button:has-text("Purgar em 4 etapas")').first().click();
     assert((await page.textContent("#sim-r-body"))?.includes("[0, 0, 0]"));
     await page.click("#sim-reset");

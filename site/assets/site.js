@@ -399,8 +399,10 @@ function handleOwnerAction(rec, action) {
     return spec.ok(COPY[lang], rec, lang);
   });
   renderResults();
-  // The pressed button was rendered again or removed.
-  ($(rec.id)?.querySelector("button:enabled") ?? $("sim-results")).focus({ preventScroll: true });
+  const item = $(rec.id);
+  const next = item?.querySelector("button:enabled:not(.btn-danger)") ?? item;
+  if (next === item && item) item.tabIndex = -1;
+  (next ?? $("sim-results")).focus({ preventScroll: true });
 }
 
 function buildSimItem(rec, lang, c) {

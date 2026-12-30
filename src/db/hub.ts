@@ -97,6 +97,44 @@ export function assertValidWhySaved(raw: string): string {
   return raw.trim();
 }
 
+const EXPLICIT_SOURCE_DATE_SQL = `CASE
+  WHEN i.sent_at IS NULL THEN NULL
+  WHEN json_valid(i.metadata_json) AND json_extract(i.metadata_json, '$.hasExplicitSourceDate') = 1 THEN i.sent_at
+  WHEN json_valid(i.metadata_json) AND json_extract(i.metadata_json, '$.hasExplicitSourceDate') = 0 THEN NULL
+  WHEN i.sent_at <> i.ingested_at THEN i.sent_at
+  ELSE NULL
+END`;
+
+const RECALL_MODALITIES = new Set<string>([
+  "web_article",
+  "link",
+  "pdf_paper",
+  "video",
+  "github_repo",
+  "local_doc",
+  "agent_note",
+]);
+const RECALL_FRESHNESS = new Set<string>(["fresh_only", "all"]);
+const RECALL_CLEAN_ROOM_MODES = new Set<string>(["strict_mit", "standard", "unrestricted"]);
+
+function resolveExplicitItemSourceDate(
+  sentAt: number | null,
+  ingestedAt: number,
+  metadataJson: string | null,
+): number | null {
+  if (sentAt === null) return null;
+  if (metadataJson) {
+    try {
+      const parsed = JSON.parse(metadataJson) as { hasExplicitSourceDate?: unknown };
+      if (parsed.hasExplicitSourceDate === true) return sentAt;
+      if (parsed.hasExplicitSourceDate === false) return null;
+    } catch {
+      // Malformed legacy metadata falls back to comparing sent_at and ingested_at.
+    }
+  }
+  return sentAt !== ingestedAt ? sentAt : null;
+}
+
 export interface UnresolvedLinkInput {
   readonly rawTarget: string;
   readonly targetKind: "wikilink" | "url" | "github_repo" | "arxiv" | "doi" | "path";
@@ -988,8 +1026,8 @@ export class StudioHub {
                source, account_id, envelope_id, synthetic_key, id_quality, kind,
                author_raw, source_url, git_commit_sha, sent_at, ingested_at,
                text, context_header, text_hash, raw_ref, raw_sha256, parser_version,
-               license_spdx, clean_room_tier, trust
-             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               license_spdx, clean_room_tier, trust, metadata_json
+             ) VALUES (?, ?, ?, ?, ?, ?, 'canonical', ?, ?, ?, ?, 'synthetic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               itemId,
@@ -1017,6 +1055,10 @@ export class StudioHub {
               licenseSpdx,
               cleanRoomTier,
               effectiveTrust,
+              JSON.stringify({
+                hasExplicitSourceDate:
+                  input.publishedAt !== undefined && input.publishedAt !== null,
+              }),
             );
 
           const attMap = new Map<string, string>();
@@ -1491,6 +1533,7 @@ export class StudioHub {
               OR ${tierExpr} IN ('permissive','owner_authored')
               OR (${tierExpr} IN ('weak_copyleft','strong_copyleft') AND i.kind = 'github_release'))`;
 
+    let exactHits: SpanHit[] = [];
     if (exactKind && exactValue !== undefined) {
       const exactSql = exactKind === "artifact" ? "a.id = ?" : "a.canonical_key = ?";
       const exactLimit = Math.max(1, Math.min(limit, maxPerArtifact));
@@ -1506,7 +1549,7 @@ export class StudioHub {
              COALESCE(a.title, a.canonical_key) AS title,
              a.canonical_url,
              a.canonical_key,
-             ${input.asOf !== undefined ? "i.sent_at" : "a.published_at"} AS published_at,
+             ${input.asOf !== undefined ? EXPLICIT_SOURCE_DATE_SQL : "a.published_at"} AS published_at,
              a.repo_full_name,
              i.git_commit_sha AS repo_commit_sha,
              COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1534,7 +1577,7 @@ export class StudioHub {
         )
         .all(...params, exactValue, exactLimit) as Record<string, unknown>[];
 
-      const exactHits: SpanHit[] = exactRows.map((row) => ({
+      exactHits = exactRows.map((row) => ({
         spanId: row["span_id"] as string,
         itemId: row["item_id"] as string,
         artifactId: row["artifact_id"] as string,
@@ -1576,47 +1619,50 @@ export class StudioHub {
         ingestedAt: row["ingested_at"] as number,
       }));
 
-      this.recordAudit({
-        actor: principal.id,
-        action: "search",
-        scope: scopes[0] as string,
-        queryHash: sha256Hex((queriesUsed.length > 0 ? queriesUsed : [input.query]).join("\0")),
-        resultCount: exactHits.length,
-        ...(input.auditDetail ? { detail: input.auditDetail } : {}),
-      });
+      // Fast path only when no alternative queries need lexical fusion.
+      if (queriesUsed.length <= 1 || activeQueries.length === 0) {
+        this.recordAudit({
+          actor: principal.id,
+          action: "search",
+          scope: scopes[0] as string,
+          queryHash: sha256Hex((queriesUsed.length > 0 ? queriesUsed : [input.query]).join("\0")),
+          resultCount: exactHits.length,
+          ...(input.auditDetail ? { detail: input.auditDetail } : {}),
+        });
 
-      const canonicalDocs = input.partitionCanonicalDocs
-        ? exactHits.filter((h) => h.canonicalKey.startsWith("doc:"))
-        : [];
-      const rawEvidence = input.partitionCanonicalDocs
-        ? exactHits.filter((h) => !h.canonicalKey.startsWith("doc:"))
-        : [];
+        const canonicalDocs = input.partitionCanonicalDocs
+          ? exactHits.filter((h) => h.canonicalKey.startsWith("doc:"))
+          : [];
+        const rawEvidence = input.partitionCanonicalDocs
+          ? exactHits.filter((h) => !h.canonicalKey.startsWith("doc:"))
+          : [];
 
-      if (exactHits.length === 0) {
+        if (exactHits.length === 0) {
+          return {
+            scopes,
+            effectiveMode,
+            queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
+            queriesEvaluated,
+            abstained: true,
+            abstainReason: "no_matches",
+            hits: [],
+            canonicalDocs: [],
+            rawEvidence: [],
+            nearMisses: [],
+          };
+        }
         return {
           scopes,
           effectiveMode,
           queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
           queriesEvaluated,
-          abstained: true,
-          abstainReason: "no_matches",
-          hits: [],
-          canonicalDocs: [],
-          rawEvidence: [],
+          abstained: false,
+          hits: exactHits,
+          canonicalDocs,
+          rawEvidence,
           nearMisses: [],
         };
       }
-      return {
-        scopes,
-        effectiveMode,
-        queriesUsed: queriesUsed.length > 0 ? queriesUsed : [input.query],
-        queriesEvaluated,
-        abstained: false,
-        hits: exactHits,
-        canonicalDocs,
-        rawEvidence,
-        nearMisses: [],
-      };
     }
 
     const candidates = this.db
@@ -1631,7 +1677,7 @@ export class StudioHub {
            COALESCE(a.title, a.canonical_key) AS title,
            a.canonical_url,
            a.canonical_key,
-           ${input.asOf !== undefined ? "i.sent_at" : "a.published_at"} AS published_at,
+           ${input.asOf !== undefined ? EXPLICIT_SOURCE_DATE_SQL : "a.published_at"} AS published_at,
            a.repo_full_name,
            i.git_commit_sha AS repo_commit_sha,
            COALESCE(i.license_spdx, a.license_spdx) AS license_spdx,
@@ -1890,7 +1936,14 @@ export class StudioHub {
       })
       .sort((a, b) => b.score - a.score || (a.spanId < b.spanId ? -1 : 1));
 
-    const passing = scoredHits.filter((h) => h.score > minScore && h.score > 0);
+    const passingRaw = scoredHits.filter((h) => h.score > minScore && h.score > 0);
+    const passing: SpanHit[] = [];
+    const seenPassing = new Set<string>();
+    for (const h of [...exactHits, ...passingRaw]) {
+      if (seenPassing.has(h.spanId)) continue;
+      seenPassing.add(h.spanId);
+      passing.push(h);
+    }
     const selectCapped = (items: readonly SpanHit[]): SpanHit[] => {
       const out: SpanHit[] = [];
       const perArt = new Map<string, number>();
@@ -2003,6 +2056,19 @@ export class StudioHub {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
       throw new RangeError("limit must be an integer between 1 and 50");
     }
+    const maxPerArtifact = input.maxPerArtifact ?? 2;
+    if (!Number.isSafeInteger(maxPerArtifact) || maxPerArtifact < 1 || maxPerArtifact > 20) {
+      throw new RangeError("maxPerArtifact must be an integer between 1 and 20");
+    }
+    if (input.freshness !== undefined && !RECALL_FRESHNESS.has(input.freshness)) {
+      throw new RangeError("freshness must be 'fresh_only' or 'all'");
+    }
+    if (input.modality !== undefined && !RECALL_MODALITIES.has(input.modality)) {
+      throw new RangeError(`invalid modality: ${String(input.modality)}`);
+    }
+    if (input.cleanRoomMode !== undefined && !RECALL_CLEAN_ROOM_MODES.has(input.cleanRoomMode)) {
+      throw new RangeError(`invalid cleanRoomMode: ${String(input.cleanRoomMode)}`);
+    }
 
     const layer1 = await this.scoreAuthorizedSpans(principal, {
       query: input.query,
@@ -2068,21 +2134,38 @@ export class StudioHub {
     );
 
     const pendingPromoItemByOpKey = new Map<string, string>();
+    const orphanMemoryIds = new Set<string>();
     if (scopes.length > 0) {
       const ph = scopes.map(() => "?").join(", ");
       const pendingRows = this.db
         .prepare(
           `SELECT scope, proof_json
            FROM deletion_ledger
-           WHERE scope IN (${ph}) AND reason = 'pending_fact_promotion' AND status = 'running'`,
+           WHERE scope IN (${ph})
+             AND reason = 'pending_fact_promotion'
+             AND status IN ('running', 'pending', 'failed')`,
         )
         .all(...scopes) as { readonly scope: string; readonly proof_json: string | null }[];
       for (const row of pendingRows) {
         if (!row.proof_json) continue;
         try {
-          const parsed = JSON.parse(row.proof_json) as { opId?: unknown; itemId?: unknown };
-          if (typeof parsed.opId === "string" && typeof parsed.itemId === "string") {
-            pendingPromoItemByOpKey.set(`${row.scope}\0${parsed.opId}`, parsed.itemId);
+          const parsed = JSON.parse(row.proof_json) as {
+            opId?: unknown;
+            factId?: unknown;
+            itemId?: unknown;
+            orphanMemoryId?: unknown;
+          };
+          if (typeof parsed.orphanMemoryId === "string" && parsed.orphanMemoryId.length > 0) {
+            orphanMemoryIds.add(parsed.orphanMemoryId);
+          }
+          const opId =
+            typeof parsed.opId === "string"
+              ? parsed.opId
+              : typeof parsed.factId === "string"
+                ? `promote_${parsed.factId}`
+                : undefined;
+          if (opId !== undefined && typeof parsed.itemId === "string") {
+            pendingPromoItemByOpKey.set(`${row.scope}\0${opId}`, parsed.itemId);
           }
         } catch {
           // Malformed ledger entry cannot grant visibility.
@@ -2102,6 +2185,7 @@ export class StudioHub {
     }
 
     const eligibleMemories = [...memoryMap.values()].filter((mem) => {
+      if (orphanMemoryIds.has(mem.id)) return false;
       const bridges = bridgeCheckStmt.all(mem.id, mem.scope) as {
         readonly item_id: string;
         readonly deleted_at: number | null;
@@ -2364,13 +2448,18 @@ export class StudioHub {
     }
 
     // Build byte-budgeted CaMeL XML and egress-filtered structured layers in strict authority order.
-    const rendered = await this.renderRecallXml(principal, budgetBytes, {
-      curatedMemories: rankedMemories,
-      canonicalDocs: layer1.canonicalDocs,
-      dossiers: rankedDossiers,
-      rawEvidence: layer1.rawEvidence,
-      pendingCounts,
-    });
+    const egressFilters = this.createRecallEgressFilters(principal);
+    const rendered = await this.renderRecallXml(
+      budgetBytes,
+      {
+        curatedMemories: rankedMemories,
+        canonicalDocs: layer1.canonicalDocs,
+        dossiers: rankedDossiers,
+        rawEvidence: layer1.rawEvidence,
+        pendingCounts,
+      },
+      egressFilters,
+    );
     const curatedMemories = rendered.curatedMemories;
     const canonicalDocs = rendered.canonicalDocs;
     const dossiers = rendered.dossiers;
@@ -2432,16 +2521,21 @@ export class StudioHub {
 
       const nearReason: RecallExplainNearMiss["reason"] =
         activeQueries.length === 0 ? "empty_query" : "no_lexical_overlap";
-      const authorizedNearMisses: RecallExplainNearMiss[] = layer1.nearMisses.map((nm) => ({
-        spanId: nm.spanId,
-        artifactId: nm.artifactId,
-        scope: nm.scope,
-        citation: nm.citation,
-        score: nm.score,
-        publishedAt: nm.publishedAt,
-        ingestedAt: nm.ingestedAt,
-        reason: nm.score > 0 ? "below_min_score" : nearReason,
-      }));
+      const authorizedNearMisses: RecallExplainNearMiss[] = [];
+      for (const nm of layer1.nearMisses) {
+        const safe = await egressFilters.filterSpan(nm);
+        if (safe === undefined) continue;
+        authorizedNearMisses.push({
+          spanId: safe.spanId,
+          artifactId: safe.artifactId,
+          scope: safe.scope,
+          citation: safe.citation,
+          score: safe.score,
+          publishedAt: safe.publishedAt,
+          ingestedAt: safe.ingestedAt,
+          reason: safe.score > 0 ? "below_min_score" : nearReason,
+        });
+      }
 
       const suggestedActions: string[] = [];
       if (pendingCounts.openDrafts > 0) {
@@ -2505,23 +2599,7 @@ export class StudioHub {
     };
   }
 
-  private async renderRecallXml(
-    principal: StudioPrincipal,
-    budgetBytes: number,
-    data: {
-      readonly curatedMemories: readonly RecallMemoryHit[];
-      readonly canonicalDocs: readonly SpanHit[];
-      readonly dossiers: readonly RecallDossierHit[];
-      readonly rawEvidence: readonly SpanHit[];
-      readonly pendingCounts: RecallPendingCounts;
-    },
-  ): Promise<{
-    readonly xml: string;
-    readonly curatedMemories: RecallMemoryHit[];
-    readonly canonicalDocs: SpanHit[];
-    readonly dossiers: RecallDossierHit[];
-    readonly rawEvidence: SpanHit[];
-  }> {
+  private createRecallEgressFilters(principal: StudioPrincipal) {
     const egress = this.defaultEgress;
     const egressPrincipal = {
       id: principal.id,
@@ -2538,22 +2616,39 @@ export class StudioHub {
       return dec.allow === true ? dec.text : undefined;
     };
 
+    const filterOptional = async (raw: string | null): Promise<string | null | undefined> => {
+      if (raw === null) return null;
+      return await filterText(raw);
+    };
+
     const filterSpan = async (h: SpanHit): Promise<SpanHit | undefined> => {
       const safeText = await filterText(h.text);
       const safeTitle = await filterText(h.title);
       const safeCitation = await filterText(h.citation);
-      if (safeText === undefined || safeTitle === undefined || safeCitation === undefined) {
+      const safeCanonicalKey = await filterText(h.canonicalKey);
+      if (
+        safeText === undefined ||
+        safeTitle === undefined ||
+        safeCitation === undefined ||
+        safeCanonicalKey === undefined
+      ) {
         return undefined;
       }
-      const safeSection = h.sectionPath === null ? null : await filterText(h.sectionPath);
-      const safeFile = h.filePath === null ? null : await filterText(h.filePath);
-      const safeSymbol = h.symbolName === null ? null : await filterText(h.symbolName);
-      const safeUrl = h.canonicalUrl === null ? null : await filterText(h.canonicalUrl);
+      const safeSection = await filterOptional(h.sectionPath);
+      const safeFile = await filterOptional(h.filePath);
+      const safeSymbol = await filterOptional(h.symbolName);
+      const safeUrl = await filterOptional(h.canonicalUrl);
+      const safeRepoFullName = await filterOptional(h.repoFullName);
+      const safeRepoCommitSha = await filterOptional(h.repoCommitSha);
+      const safeLicenseSpdx = await filterOptional(h.licenseSpdx);
       if (
-        (h.sectionPath !== null && safeSection === undefined) ||
-        (h.filePath !== null && safeFile === undefined) ||
-        (h.symbolName !== null && safeSymbol === undefined) ||
-        (h.canonicalUrl !== null && safeUrl === undefined)
+        safeSection === undefined ||
+        safeFile === undefined ||
+        safeSymbol === undefined ||
+        safeUrl === undefined ||
+        safeRepoFullName === undefined ||
+        safeRepoCommitSha === undefined ||
+        safeLicenseSpdx === undefined
       ) {
         return undefined;
       }
@@ -2562,12 +2657,38 @@ export class StudioHub {
         text: safeText,
         title: safeTitle,
         citation: safeCitation,
-        sectionPath: safeSection ?? null,
-        filePath: safeFile ?? null,
-        symbolName: safeSymbol ?? null,
-        canonicalUrl: safeUrl ?? null,
+        canonicalKey: safeCanonicalKey,
+        sectionPath: safeSection,
+        filePath: safeFile,
+        symbolName: safeSymbol,
+        canonicalUrl: safeUrl,
+        repoFullName: safeRepoFullName,
+        repoCommitSha: safeRepoCommitSha,
+        licenseSpdx: safeLicenseSpdx,
       };
     };
+
+    return { egress, egressPrincipal, filterText, filterSpan };
+  }
+
+  private async renderRecallXml(
+    budgetBytes: number,
+    data: {
+      readonly curatedMemories: readonly RecallMemoryHit[];
+      readonly canonicalDocs: readonly SpanHit[];
+      readonly dossiers: readonly RecallDossierHit[];
+      readonly rawEvidence: readonly SpanHit[];
+      readonly pendingCounts: RecallPendingCounts;
+    },
+    egressFilters: ReturnType<StudioHub["createRecallEgressFilters"]>,
+  ): Promise<{
+    readonly xml: string;
+    readonly curatedMemories: RecallMemoryHit[];
+    readonly canonicalDocs: SpanHit[];
+    readonly dossiers: RecallDossierHit[];
+    readonly rawEvidence: SpanHit[];
+  }> {
+    const { egress, egressPrincipal, filterText, filterSpan } = egressFilters;
 
     const filteredMemories: RecallMemoryHit[] = [];
     for (const m of data.curatedMemories) {
@@ -5444,7 +5565,10 @@ export class StudioHub {
         input.licenseSpdx,
         input.cleanRoomTier,
         input.trust,
-        JSON.stringify(input.itemMeta),
+        JSON.stringify({
+          ...input.itemMeta,
+          hasExplicitSourceDate: input.publishedAt !== null,
+        }),
       );
 
     const spans = chunkStructuredMarkdown({ title: input.title, text: input.text });
@@ -6591,7 +6715,11 @@ export class StudioHub {
           itemMeta: meta,
           opId,
           now,
-          publishedAt: (targetRow["sent_at"] as number | null) ?? null,
+          publishedAt: resolveExplicitItemSourceDate(
+            (targetRow["sent_at"] as number | null) ?? null,
+            targetRow["ingested_at"] as number,
+            (targetRow["metadata_json"] as string | null) ?? null,
+          ),
           createdEnvIds,
         });
 
